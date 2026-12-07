@@ -18,18 +18,22 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
+            archive: "zip"
             cross: "false"
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: ""
+            archive: "tar.gz"
             cross: "false"
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             ext: ""
+            archive: "tar.gz"
             cross: "aarch64"
           - os: ubuntu-latest
             target: riscv64gc-unknown-linux-gnu
             ext: ""
+            archive: "tar.gz"
             cross: "riscv64"
     runs-on: ${{ matrix.os }}
     steps:
@@ -52,34 +56,80 @@ jobs:
       - name: Build release binaries
         shell: bash
         env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
           CC_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-gcc
+          CXX_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-g++
           AR_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-ar
         run: |
           cargo build --manifest-path rust/Cargo.toml --release \
             --target ${{ matrix.target }} \
             -p iotdb-datanode -p iotdb-confignode -p iotdb-tools
 
-      - name: Package archive & SHA256SUMS
+      - name: Package archive & SHA256
         shell: bash
         run: |
-          DIST="uu-iotdb-${{ matrix.target }}"
-          mkdir -p "$DIST/sbin" "$DIST/conf" "$DIST/ext/udf" "$DIST/ext/trigger" "$DIST/ext/pipe"
+          VER="${{ github.ref_name }}"
+          DIST="uu-iotdb-${VER}-${{ matrix.target }}"
+          mkdir -p "$DIST/sbin" "$DIST/conf" "$DIST/deploy" "$DIST/ext/udf" "$DIST/ext/trigger" "$DIST/ext/pipe"
           for bin in iotdb-datanode iotdb-confignode iotdb-tools; do
             cp "rust/target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "$DIST/sbin/"
           done
           cp iotdb-core/node-commons/src/assembly/resources/conf/iotdb-system.properties "$DIST/conf/"
-          cp LICENSE NOTICE README.md "$DIST/" 2>/dev/null || true
-          tar -czf "${DIST}.tar.gz" "$DIST"
-          sha256sum "${DIST}.tar.gz" > "${DIST}.tar.gz.sha256"
+          cp -r rust/deploy/* "$DIST/deploy/" 2>/dev/null || true
+          cp LICENSE NOTICE README.md CHANGELOG.md "$DIST/" 2>/dev/null || true
 
-      - name: Upload Release Artifacts
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a -tzip "${DIST}.zip" "$DIST"
+            sha256sum "${DIST}.zip" > "${DIST}.zip.sha256"
+          else
+            tar -czf "${DIST}.tar.gz" "$DIST"
+            sha256sum "${DIST}.tar.gz" > "${DIST}.tar.gz.sha256"
+          fi
+
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: uu-iotdb-${{ matrix.target }}
           path: |
-            uu-iotdb-${{ matrix.target }}.tar.gz
-            uu-iotdb-${{ matrix.target }}.tar.gz.sha256
+            uu-iotdb-*.zip
+            uu-iotdb-*.tar.gz
+            uu-iotdb-*.sha256
+
+  publish-release:
+    needs: [build-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all architecture release bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          cat *.sha256 | sort > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create or update GitHub Release and attach all architecture binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "UU-IoTDB $TAG" \
+              --generate-notes
+          fi
