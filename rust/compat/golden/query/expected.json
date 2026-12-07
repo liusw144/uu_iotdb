@@ -1,0 +1,620 @@
+[
+    {
+        "id":  "01_time_eq_multipage",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1500,
+                                          300
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "02_time_neq_limit",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1010,
+                                          -43
+                                      ],
+                                      [
+                                          1020,
+                                          -36
+                                      ],
+                                      [
+                                          1030,
+                                          -29
+                                      ],
+                                      [
+                                          1040,
+                                          -22
+                                      ],
+                                      [
+                                          1050,
+                                          -15
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "03_time_lt",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1000,
+                                          -50
+                                      ],
+                                      [
+                                          1010,
+                                          -43
+                                      ],
+                                      [
+                                          1020,
+                                          -36
+                                      ],
+                                      [
+                                          1030,
+                                          -29
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "04_time_lte",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1000,
+                                          -50
+                                      ],
+                                      [
+                                          1010,
+                                          -43
+                                      ],
+                                      [
+                                          1020,
+                                          -36
+                                      ],
+                                      [
+                                          1030,
+                                          -29
+                                      ],
+                                      [
+                                          1040,
+                                          -22
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "05_time_gt",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1960,
+                                          622
+                                      ],
+                                      [
+                                          1970,
+                                          629
+                                      ],
+                                      [
+                                          1980,
+                                          636
+                                      ],
+                                      [
+                                          1990,
+                                          643
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "06_time_gte",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1950,
+                                          615
+                                      ],
+                                      [
+                                          1960,
+                                          622
+                                      ],
+                                      [
+                                          1970,
+                                          629
+                                      ],
+                                      [
+                                          1980,
+                                          636
+                                      ],
+                                      [
+                                          1990,
+                                          643
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "07_time_between",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1200,
+                                          90
+                                      ],
+                                      [
+                                          1210,
+                                          97
+                                      ],
+                                      [
+                                          1220,
+                                          104
+                                      ],
+                                      [
+                                          1230,
+                                          111
+                                      ],
+                                      [
+                                          1240,
+                                          118
+                                      ],
+                                      [
+                                          1250,
+                                          125
+                                      ],
+                                      [
+                                          1260,
+                                          132
+                                      ],
+                                      [
+                                          1270,
+                                          139
+                                      ],
+                                      [
+                                          1280,
+                                          146
+                                      ],
+                                      [
+                                          1290,
+                                          153
+                                      ],
+                                      [
+                                          1300,
+                                          160
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "08_time_not_between",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1000,
+                                          -50
+                                      ],
+                                      [
+                                          1010,
+                                          -43
+                                      ],
+                                      [
+                                          1020,
+                                          -36
+                                      ],
+                                      [
+                                          1030,
+                                          -29
+                                      ],
+                                      [
+                                          1040,
+                                          -22
+                                      ],
+                                      [
+                                          1960,
+                                          622
+                                      ],
+                                      [
+                                          1970,
+                                          629
+                                      ],
+                                      [
+                                          1980,
+                                          636
+                                      ],
+                                      [
+                                          1990,
+                                          643
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "09_time_in",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1000,
+                                          -50
+                                      ],
+                                      [
+                                          1500,
+                                          300
+                                      ],
+                                      [
+                                          1990,
+                                          643
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "10_time_not_in_offset_limit",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1050,
+                                          -15
+                                      ],
+                                      [
+                                          1060,
+                                          -8
+                                      ],
+                                      [
+                                          1070,
+                                          -1
+                                      ],
+                                      [
+                                          1080,
+                                          6
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "11_val_gt_pruning",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1930,
+                                          601
+                                      ],
+                                      [
+                                          1940,
+                                          608
+                                      ],
+                                      [
+                                          1950,
+                                          615
+                                      ],
+                                      [
+                                          1960,
+                                          622
+                                      ],
+                                      [
+                                          1970,
+                                          629
+                                      ],
+                                      [
+                                          1980,
+                                          636
+                                      ],
+                                      [
+                                          1990,
+                                          643
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "12_val_between_pagination",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1250,
+                                          125
+                                      ],
+                                      [
+                                          1260,
+                                          132
+                                      ],
+                                      [
+                                          1270,
+                                          139
+                                      ],
+                                      [
+                                          1280,
+                                          146
+                                      ],
+                                      [
+                                          1290,
+                                          153
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "13_and_time_and_val",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1100,
+                                          20
+                                      ],
+                                      [
+                                          1110,
+                                          27
+                                      ],
+                                      [
+                                          1120,
+                                          34
+                                      ],
+                                      [
+                                          1130,
+                                          41
+                                      ],
+                                      [
+                                          1140,
+                                          48
+                                      ],
+                                      [
+                                          1150,
+                                          55
+                                      ],
+                                      [
+                                          1160,
+                                          62
+                                      ],
+                                      [
+                                          1170,
+                                          69
+                                      ],
+                                      [
+                                          1180,
+                                          76
+                                      ],
+                                      [
+                                          1190,
+                                          83
+                                      ],
+                                      [
+                                          1200,
+                                          90
+                                      ],
+                                      [
+                                          1210,
+                                          97
+                                      ],
+                                      [
+                                          1220,
+                                          104
+                                      ],
+                                      [
+                                          1230,
+                                          111
+                                      ],
+                                      [
+                                          1240,
+                                          118
+                                      ],
+                                      [
+                                          1250,
+                                          125
+                                      ],
+                                      [
+                                          1260,
+                                          132
+                                      ],
+                                      [
+                                          1270,
+                                          139
+                                      ],
+                                      [
+                                          1280,
+                                          146
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "14_or_time_or_val",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1000,
+                                          -50
+                                      ],
+                                      [
+                                          1010,
+                                          -43
+                                      ],
+                                      [
+                                          1020,
+                                          -36
+                                      ],
+                                      [
+                                          1960,
+                                          622
+                                      ],
+                                      [
+                                          1970,
+                                          629
+                                      ],
+                                      [
+                                          1980,
+                                          636
+                                      ],
+                                      [
+                                          1990,
+                                          643
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "15_not_time_between",
+        "result":  {
+                       "device":  "root.bench.multipage",
+                       "measurement":  "val",
+                       "type":  "INT32",
+                       "points":  [
+                                      [
+                                          1000,
+                                          -50
+                                      ],
+                                      [
+                                          1010,
+                                          -43
+                                      ],
+                                      [
+                                          1980,
+                                          636
+                                      ],
+                                      [
+                                          1990,
+                                          643
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "16_nonaligned_double_gt",
+        "result":  {
+                       "device":  "root.sg.d1",
+                       "measurement":  "s_f64",
+                       "type":  "DOUBLE",
+                       "points":  [
+                                      [
+                                          1,
+                                          "1.5"
+                                      ],
+                                      [
+                                          5,
+                                          "42.25"
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "17_aligned_is_null",
+        "result":  {
+                       "device":  "root.sg.aligned_d1",
+                       "measurement":  "temp",
+                       "type":  "FLOAT",
+                       "points":  [
+                                      [
+                                          20,
+                                          null
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "18_aligned_string_eq",
+        "result":  {
+                       "device":  "root.sg.aligned_d1",
+                       "measurement":  "note",
+                       "type":  "STRING",
+                       "points":  [
+                                      [
+                                          10,
+                                          "ok"
+                                      ],
+                                      [
+                                          30,
+                                          "ok"
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "19_aligned_bool_eq",
+        "result":  {
+                       "device":  "root.sg.aligned_d1",
+                       "measurement":  "status",
+                       "type":  "BOOLEAN",
+                       "points":  [
+                                      [
+                                          10,
+                                          true
+                                      ],
+                                      [
+                                          40,
+                                          true
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "20_aligned_date_gte",
+        "result":  {
+                       "device":  "root.types.all_d1",
+                       "measurement":  "c_date",
+                       "type":  "DATE",
+                       "points":  [
+                                      [
+                                          2,
+                                          "2026-12-03"
+                                      ]
+                                  ]
+                   }
+    },
+    {
+        "id":  "21_aligned_double_neq_with_nan",
+        "result":  {
+                       "device":  "root.types.all_d1",
+                       "measurement":  "c_f64",
+                       "type":  "DOUBLE",
+                       "points":  [
+                                      [
+                                          2,
+                                          "NaN"
+                                      ]
+                                  ]
+                   }
+    }
+]

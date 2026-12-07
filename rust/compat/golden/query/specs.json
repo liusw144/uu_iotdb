@@ -1,0 +1,212 @@
+[
+  {
+    "id": "01_time_eq_multipage",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_eq", "value": 1500 }
+    }
+  },
+  {
+    "id": "02_time_neq_limit",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_neq", "value": 1000 },
+      "offset": 0,
+      "limit": 5
+    }
+  },
+  {
+    "id": "03_time_lt",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_lt", "value": 1040 }
+    }
+  },
+  {
+    "id": "04_time_lte",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_lte", "value": 1040 }
+    }
+  },
+  {
+    "id": "05_time_gt",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_gt", "value": 1950 }
+    }
+  },
+  {
+    "id": "06_time_gte",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_gte", "value": 1950 }
+    }
+  },
+  {
+    "id": "07_time_between",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_between", "min": 1200, "max": 1300 }
+    }
+  },
+  {
+    "id": "08_time_not_between",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_not_between", "min": 1050, "max": 1950 }
+    }
+  },
+  {
+    "id": "09_time_in",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_in", "values": [1000, 1500, 1990, 9999] }
+    }
+  },
+  {
+    "id": "10_time_not_in_offset_limit",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "time_not_in", "values": [1000, 1010, 1020] },
+      "offset": 2,
+      "limit": 4
+    }
+  },
+  {
+    "id": "11_val_gt_pruning",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "val_gt", "type": "INT32", "value": 600 }
+    }
+  },
+  {
+    "id": "12_val_between_pagination",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": { "op": "val_between", "type": "INT32", "min": 100, "max": 200 },
+      "offset": 3,
+      "limit": 5
+    }
+  },
+  {
+    "id": "13_and_time_and_val",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": {
+        "op": "and",
+        "left": { "op": "time_gte", "value": 1100 },
+        "right": { "op": "val_lte", "type": "INT32", "value": 150 }
+      }
+    }
+  },
+  {
+    "id": "14_or_time_or_val",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": {
+        "op": "or",
+        "left": { "op": "time_lt", "value": 1030 },
+        "right": { "op": "val_gt", "type": "INT32", "value": 620 }
+      }
+    }
+  },
+  {
+    "id": "15_not_time_between",
+    "file": "multi_page_large.tsfile",
+    "query": {
+      "device": "root.bench.multipage",
+      "measurement": "val",
+      "filter": {
+        "op": "not",
+        "filter": { "op": "time_between", "min": 1020, "max": 1970 }
+      }
+    }
+  },
+  {
+    "id": "16_nonaligned_double_gt",
+    "file": "nonaligned_basic.tsfile",
+    "query": {
+      "device": "root.sg.d1",
+      "measurement": "s_f64",
+      "filter": { "op": "val_gt", "type": "DOUBLE", "value": 1.0 }
+    }
+  },
+  {
+    "id": "17_aligned_is_null",
+    "file": "aligned_with_nulls.tsfile",
+    "query": {
+      "device": "root.sg.aligned_d1",
+      "measurement": "temp",
+      "filter": { "op": "val_is_null" }
+    }
+  },
+  {
+    "id": "18_aligned_string_eq",
+    "file": "aligned_with_nulls.tsfile",
+    "query": {
+      "device": "root.sg.aligned_d1",
+      "measurement": "note",
+      "filter": {
+        "op": "and",
+        "left": { "op": "val_is_not_null" },
+        "right": { "op": "val_eq", "type": "STRING", "value": "ok" }
+      }
+    }
+  },
+  {
+    "id": "19_aligned_bool_eq",
+    "file": "aligned_with_nulls.tsfile",
+    "query": {
+      "device": "root.sg.aligned_d1",
+      "measurement": "status",
+      "filter": { "op": "val_eq", "type": "BOOLEAN", "value": true }
+    }
+  },
+  {
+    "id": "20_aligned_date_gte",
+    "file": "all_data_types.tsfile",
+    "query": {
+      "device": "root.types.all_d1",
+      "measurement": "c_date",
+      "filter": { "op": "val_gte", "type": "DATE", "value": "2026-12-02" }
+    }
+  },
+  {
+    "id": "21_aligned_double_neq_with_nan",
+    "file": "all_data_types.tsfile",
+    "query": {
+      "device": "root.types.all_d1",
+      "measurement": "c_f64",
+      "filter": { "op": "val_neq", "type": "DOUBLE", "value": 2.718281828 }
+    }
+  }
+]

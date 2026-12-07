@@ -1,0 +1,1 @@
+CREATE TABLE tb (time TIMESTAMP TIME, s int64 FIELD)

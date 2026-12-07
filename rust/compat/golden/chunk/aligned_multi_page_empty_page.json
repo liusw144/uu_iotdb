@@ -1,0 +1,69 @@
+{
+    "aligned":  true,
+    "schemas":  [
+                    {
+                        "compression":  "UNCOMPRESSED",
+                        "measurement":  "c1",
+                        "encoding":  "TS_2DIFF",
+                        "type":  "INT64"
+                    },
+                    {
+                        "compression":  "UNCOMPRESSED",
+                        "measurement":  "c2",
+                        "encoding":  "RLE",
+                        "type":  "INT32"
+                    }
+                ],
+    "rows":  [
+                 [
+                     1,
+                     [
+                         null,
+                         10
+                     ]
+                 ],
+                 [
+                     2,
+                     [
+                         null,
+                         20
+                     ]
+                 ],
+                 [
+                     3,
+                     [
+                         null,
+                         30
+                     ]
+                 ],
+                 [
+                     4,
+                     [
+                         1000,
+                         null
+                     ]
+                 ],
+                 [
+                     5,
+                     [
+                         2000,
+                         null
+                     ]
+                 ],
+                 [
+                     6,
+                     [
+                         3000,
+                         null
+                     ]
+                 ],
+                 [
+                     7,
+                     [
+                         4000,
+                         70
+                     ]
+                 ]
+             ],
+    "max_points_in_page":  3
+}

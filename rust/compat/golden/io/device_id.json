@@ -1,0 +1,216 @@
+{
+  "path_devices" : [ {
+    "segments" : [ "root" ],
+    "toString" : "root",
+    "tableName" : "root",
+    "isTableModel" : true,
+    "hashCode" : 3506433,
+    "serializedSize" : 6,
+    "input" : "root"
+  }, {
+    "segments" : [ "root", "a" ],
+    "toString" : "root.a",
+    "tableName" : "root",
+    "isTableModel" : true,
+    "hashCode" : 108699520,
+    "serializedSize" : 8,
+    "input" : "root.a"
+  }, {
+    "segments" : [ "root.a", "b" ],
+    "toString" : "root.a.b",
+    "tableName" : "root.a",
+    "isTableModel" : false,
+    "hashCode" : 1380055150,
+    "serializedSize" : 10,
+    "input" : "root.a.b"
+  }, {
+    "segments" : [ "root.a.b", "c" ],
+    "toString" : "root.a.b.c",
+    "tableName" : "root.a.b",
+    "isTableModel" : false,
+    "hashCode" : -912864709,
+    "serializedSize" : 12,
+    "input" : "root.a.b.c"
+  }, {
+    "segments" : [ "root.a.b", "c", "d" ],
+    "toString" : "root.a.b.c.d",
+    "tableName" : "root.a.b",
+    "isTableModel" : false,
+    "hashCode" : 1765965193,
+    "serializedSize" : 14,
+    "input" : "root.a.b.c.d"
+  }, {
+    "segments" : [ "root.sg", "`d.1`" ],
+    "toString" : "root.sg.`d.1`",
+    "tableName" : "root.sg",
+    "isTableModel" : false,
+    "hashCode" : -76291750,
+    "serializedSize" : 15,
+    "input" : "root.sg.`d.1`"
+  }, {
+    "segments" : [ "root.`sg.1`.abc", "`123`", "`123L`" ],
+    "toString" : "root.`sg.1`.abc.`123`.`123L`",
+    "tableName" : "root.`sg.1`.abc",
+    "isTableModel" : false,
+    "hashCode" : -252770496,
+    "serializedSize" : 30,
+    "input" : "root.`sg.1`.`abc`.`123`.`123L`"
+  }, {
+    "segments" : [ "root.inf.`dev-1`", "中文设备" ],
+    "toString" : "root.inf.`dev-1`.中文设备",
+    "tableName" : "root.inf.`dev-1`",
+    "isTableModel" : false,
+    "hashCode" : 1982307766,
+    "serializedSize" : 31,
+    "input" : "root.`inf`.`dev-1`.中文设备"
+  }, {
+    "segments" : [ "root.sg", "`\uD83D\uDE80`" ],
+    "toString" : "root.sg.`\uD83D\uDE80`",
+    "tableName" : "root.sg",
+    "isTableModel" : false,
+    "hashCode" : -110150818,
+    "serializedSize" : 16,
+    "input" : "root.sg.`\uD83D\uDE80`"
+  }, {
+    "segments" : [ "root.sg", "`�`" ],
+    "toString" : "root.sg.`�`",
+    "tableName" : "root.sg",
+    "isTableModel" : false,
+    "hashCode" : -165850812,
+    "serializedSize" : 15,
+    "input" : "root.sg.`�`"
+  } ],
+  "table_devices" : [ {
+    "segments" : [ "t_sensor" ],
+    "toString" : "t_sensor",
+    "tableName" : "t_sensor",
+    "isTableModel" : true,
+    "hashCode" : 2105058820,
+    "serializedSize" : 10,
+    "input_segments" : [ "t_sensor" ]
+  }, {
+    "segments" : [ "t_sensor", "plant_1", "dev_01" ],
+    "toString" : "t_sensor.plant_1.dev_01",
+    "tableName" : "t_sensor",
+    "isTableModel" : true,
+    "hashCode" : 566303666,
+    "serializedSize" : 25,
+    "input_segments" : [ "t_sensor", "plant_1", "dev_01" ]
+  }, {
+    "segments" : [ "t_sensor", null, "dev_01" ],
+    "toString" : "t_sensor.null.dev_01",
+    "tableName" : "t_sensor",
+    "isTableModel" : true,
+    "hashCode" : -1303238801,
+    "serializedSize" : 18,
+    "input_segments" : [ "t_sensor", null, "dev_01", null, null ]
+  }, {
+    "segments" : [ "t_sensor", "plant_1", null, "slot_2" ],
+    "toString" : "t_sensor.plant_1.null.slot_2",
+    "tableName" : "t_sensor",
+    "isTableModel" : true,
+    "hashCode" : -2083361334,
+    "serializedSize" : 26,
+    "input_segments" : [ "t_sensor", "plant_1", null, "slot_2" ]
+  }, {
+    "segments" : [ "t_sensor", "\uD83D\uDE80" ],
+    "toString" : "t_sensor.\uD83D\uDE80",
+    "tableName" : "t_sensor",
+    "isTableModel" : true,
+    "hashCode" : 834087007,
+    "serializedSize" : 15,
+    "input_segments" : [ "t_sensor", "\uD83D\uDE80" ]
+  }, {
+    "segments" : [ "t_sensor", "�" ],
+    "toString" : "t_sensor.�",
+    "tableName" : "t_sensor",
+    "isTableModel" : true,
+    "hashCode" : 832379513,
+    "serializedSize" : 14,
+    "input_segments" : [ "t_sensor", "�" ]
+  } ],
+  "sorted_sa_indices" : [ 0, 1, 6, 2, 3, 4, 7, 5, 8, 9, 10, 12, 13, 11, 14, 15 ],
+  "prefix_checks" : [ {
+    "prefix" : "root.a",
+    "entire" : false,
+    "result" : true
+  }, {
+    "prefix" : "root.a",
+    "entire" : true,
+    "result" : false
+  }, {
+    "prefix" : "root.a.b",
+    "entire" : true,
+    "result" : true
+  }, {
+    "prefix" : "root.a.b.c",
+    "entire" : true,
+    "result" : true
+  }, {
+    "prefix" : "root.a.b.x",
+    "entire" : false,
+    "result" : false
+  } ],
+  "plain_devices" : [ {
+    "input" : "root",
+    "tableName" : "root",
+    "hashCode" : 3506402
+  }, {
+    "input" : "root.sg",
+    "tableName" : "root",
+    "hashCode" : 1380054752
+  }, {
+    "input" : "root.sg.d1",
+    "tableName" : "root.sg",
+    "hashCode" : 1784206875
+  }, {
+    "input" : "root.a.b.c.d",
+    "tableName" : "root.a.b",
+    "hashCode" : 550261044
+  }, {
+    "input" : "root.sg.\uD83D\uDE80",
+    "tableName" : "root.sg",
+    "hashCode" : 1785976753
+  }, {
+    "input" : "root.sg.�",
+    "tableName" : "root.sg",
+    "hashCode" : -912210833
+  } ],
+  "sorted_plain_indices" : [ 0, 3, 1, 2, 4, 5 ],
+  "paths" : [ {
+    "input" : "root.sg.d1.s1",
+    "needSplit" : true,
+    "fullPath" : "root.sg.d1.s1",
+    "measurement" : "s1",
+    "deviceStr" : "root.sg.d1",
+    "hashCode" : -1208194351
+  }, {
+    "input" : "root.sg.d1",
+    "needSplit" : false,
+    "fullPath" : "root.sg.d1",
+    "measurement" : null,
+    "deviceStr" : "root.sg.d1",
+    "hashCode" : 1784206875
+  }, {
+    "input" : "root.`sg.1`.`d.1`.`s.1`",
+    "needSplit" : true,
+    "fullPath" : "root.`sg.1`.`d.1`.`s.1`",
+    "measurement" : "`s.1`",
+    "deviceStr" : "root.`sg.1`.`d.1`",
+    "hashCode" : -1708809668
+  }, {
+    "input" : "root.`123`.`abc`",
+    "needSplit" : true,
+    "fullPath" : "root.`123`.abc",
+    "measurement" : "abc",
+    "deviceStr" : "root.`123`",
+    "hashCode" : -544291530
+  }, {
+    "input" : "s_only",
+    "needSplit" : true,
+    "fullPath" : ".s_only",
+    "measurement" : "s_only",
+    "deviceStr" : "",
+    "hashCode" : 1258999206
+  } ]
+}

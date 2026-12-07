@@ -1,0 +1,147 @@
+[
+  {
+    "id": "insert_row_nonaligned_basic",
+    "kind": "INSERT_ROW",
+    "device": "root.sg.d1",
+    "aligned": false,
+    "time": 1000,
+    "search_index": 42,
+    "schemas": [
+      { "name": "s_bool", "type": "BOOLEAN", "encoding": "RLE", "compression": "LZ4" },
+      { "name": "s_i32", "type": "INT32", "encoding": "TS_2DIFF", "compression": "LZ4" },
+      { "name": "s_f64", "type": "DOUBLE", "encoding": "GORILLA", "compression": "ZSTD" },
+      { "name": "s_txt", "type": "TEXT", "encoding": "PLAIN", "compression": "SNAPPY" }
+    ],
+    "values": [true, -123, "3.25", "hello"]
+  },
+  {
+    "id": "insert_row_aligned_all_types_with_nulls",
+    "kind": "INSERT_ROW",
+    "device": "root.sg.aligned_d1",
+    "aligned": true,
+    "time": 2000,
+    "search_index": 101,
+    "schemas": [
+      { "name": "c_bool", "type": "BOOLEAN", "encoding": "RLE", "compression": "UNCOMPRESSED" },
+      { "name": "c_i32", "type": "INT32", "encoding": "ZIGZAG", "compression": "LZ4" },
+      { "name": "c_i64", "type": "INT64", "encoding": "TS_2DIFF", "compression": "LZ4" },
+      { "name": "c_f32", "type": "FLOAT", "encoding": "GORILLA", "compression": "LZ4" },
+      { "name": "c_f64", "type": "DOUBLE", "encoding": "GORILLA", "compression": "LZ4" },
+      { "name": "c_txt", "type": "TEXT", "encoding": "PLAIN", "compression": "GZIP" },
+      { "name": "c_str", "type": "STRING", "encoding": "DICTIONARY", "compression": "ZSTD" },
+      { "name": "c_blob", "type": "BLOB", "encoding": "PLAIN", "compression": "LZMA2" },
+      { "name": "c_date", "type": "DATE", "encoding": "TS_2DIFF", "compression": "LZ4" },
+      { "name": "c_ts", "type": "TIMESTAMP", "encoding": "TS_2DIFF", "compression": "LZ4" }
+    ],
+    "values": [false, null, 9876543210, "1.5", null, "text_val", "str_val", "0xdeadbeef", "2026-12-06", 1700000000000]
+  },
+  {
+    "id": "insert_tablet_nonaligned_no_nulls",
+    "kind": "INSERT_TABLET",
+    "device": "root.sg.d2",
+    "aligned": false,
+    "search_index": 7,
+    "schemas": [
+      { "name": "s1", "type": "INT32", "encoding": "TS_2DIFF", "compression": "LZ4" },
+      { "name": "s2", "type": "FLOAT", "encoding": "GORILLA", "compression": "LZ4" }
+    ],
+    "times": [10, 20, 30],
+    "columns": [
+      [1, 2, 3],
+      ["1.25", "2.5", "-3.75"]
+    ]
+  },
+  {
+    "id": "insert_tablet_aligned_with_nulls",
+    "kind": "INSERT_TABLET",
+    "device": "root.sg.aligned_d2",
+    "aligned": true,
+    "search_index": 88,
+    "schemas": [
+      { "name": "a_bool", "type": "BOOLEAN", "encoding": "RLE", "compression": "LZ4" },
+      { "name": "a_i64", "type": "INT64", "encoding": "TS_2DIFF", "compression": "LZ4" },
+      { "name": "a_str", "type": "STRING", "encoding": "PLAIN", "compression": "ZSTD" },
+      { "name": "a_blob", "type": "BLOB", "encoding": "PLAIN", "compression": "LZ4" },
+      { "name": "a_date", "type": "DATE", "encoding": "TS_2DIFF", "compression": "LZ4" }
+    ],
+    "times": [100, 200, 300, 400],
+    "columns": [
+      [true, null, false, true],
+      [10, 20, null, 40],
+      ["alpha", "beta", "gamma", null],
+      ["0x0102", null, "0xff", "0x"],
+      ["2026-01-01", "2026-06-15", null, "2026-12-31"]
+    ]
+  },
+  {
+    "id": "insert_rows_multi",
+    "kind": "INSERT_ROWS",
+    "search_index": 500,
+    "rows": [
+      {
+        "device": "root.sg.d1",
+        "aligned": false,
+        "time": 1,
+        "schemas": [
+          { "name": "s1", "type": "INT32", "encoding": "PLAIN", "compression": "UNCOMPRESSED" }
+        ],
+        "values": [10]
+      },
+      {
+        "device": "root.sg.d2",
+        "aligned": true,
+        "time": 2,
+        "schemas": [
+          { "name": "s1", "type": "DOUBLE", "encoding": "GORILLA", "compression": "LZ4" },
+          { "name": "s2", "type": "STRING", "encoding": "PLAIN", "compression": "LZ4" }
+        ],
+        "values": [null, "ok"]
+      }
+    ]
+  },
+  {
+    "id": "relational_insert_row_table",
+    "kind": "RELATIONAL_INSERT_ROW",
+    "device": "env_metrics",
+    "aligned": true,
+    "time": 100,
+    "search_index": 2001,
+    "schemas": [
+      { "name": "region", "type": "STRING", "encoding": "PLAIN", "compression": "UNCOMPRESSED" },
+      { "name": "host", "type": "STRING", "encoding": "PLAIN", "compression": "UNCOMPRESSED" },
+      { "name": "cpu", "type": "DOUBLE", "encoding": "GORILLA", "compression": "LZ4" },
+      { "name": "mem_used", "type": "INT64", "encoding": "TS_2DIFF", "compression": "LZ4" }
+    ],
+    "categories": ["TAG", "TAG", "FIELD", "FIELD"],
+    "values": ["cn-north", "h1", "0.45", null]
+  },
+  {
+    "id": "relational_insert_tablet_table",
+    "kind": "RELATIONAL_INSERT_TABLET",
+    "device": "env_metrics",
+    "aligned": true,
+    "search_index": 2002,
+    "schemas": [
+      { "name": "region", "type": "STRING", "encoding": "PLAIN", "compression": "UNCOMPRESSED" },
+      { "name": "host", "type": "STRING", "encoding": "PLAIN", "compression": "UNCOMPRESSED" },
+      { "name": "cpu", "type": "DOUBLE", "encoding": "GORILLA", "compression": "LZ4" },
+      { "name": "mem_used", "type": "INT64", "encoding": "TS_2DIFF", "compression": "LZ4" }
+    ],
+    "categories": ["TAG", "TAG", "FIELD", "FIELD"],
+    "times": [100, 150, 200],
+    "columns": [
+      ["cn-north", "cn-east", "cn-north"],
+      ["h1", "h2", "h1"],
+      ["0.45", "0.21", "0.62"],
+      [8192, 4096, null]
+    ]
+  },
+  {
+    "id": "delete_data_tree",
+    "kind": "DELETE_DATA",
+    "search_index": 999,
+    "paths": ["root.sg.d1.s1", "root.sg.d2.*"],
+    "start_time": 100,
+    "end_time": 500
+  }
+]

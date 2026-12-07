@@ -1,0 +1,21 @@
+// Ported from: iotdb-core/consensus/src/main/java/org/apache/iotdb/consensus/
+//! Apache IoTDB 2.0.12 consensus layer (`SimpleConsensus`, Raft, `IoTConsensus`).
+
+pub mod iot;
+pub mod raft;
+pub mod simple;
+pub mod traits;
+pub mod types;
+
+pub use iot::{
+    InMemoryIoTRouter, IoTConsensusNode, IoTLogEntry, IoTRpcRequest, IoTRpcResponse, IoTTransport,
+};
+pub use raft::{
+    InMemoryRaftRouter, RaftLogEntry, RaftLogPayload, RaftNode, RaftRole, RaftRpcRequest,
+    RaftRpcResponse, RaftTransport, TcpRaftServer,
+};
+pub use simple::SimpleConsensus;
+pub use traits::{Consensus, StateMachine, StateMachineRegistry};
+pub use types::{
+    ConsensusGroupId, ConsensusGroupType, ConsensusRequest, ConsensusResponse, EndPoint, Peer,
+};

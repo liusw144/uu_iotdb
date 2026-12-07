@@ -1,0 +1,452 @@
+// Ported from:
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/read/QueryDataSource.java#QueryDataSource
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/read/reader/common/MergeReaderPriority.java#MergeReaderPriority
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/read/reader/common/PriorityMergeReader.java#PriorityMergeReader
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/execution/operator/source/SeriesScanUtil.java#SeriesScanUtil
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use iotdb_common::Result;
+use tsfile::device_id::DeviceID;
+use tsfile::filter::Filter;
+use tsfile::reader::query::Pagination;
+use tsfile::reader::{TsFileSequenceReader, TsValue};
+
+use crate::memtable::{PrimitiveMemTable, TimeRange};
+use crate::modification::ModificationFile;
+use crate::tsfile_resource::{TsFileName, TsFileResource};
+use crate::tvlist::AlignedRow;
+
+/// Priority for resolving duplicate timestamps across TsFiles and MemTables
+/// (`MergeReaderPriority.java`). Higher `(version, offset)` wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MergeReaderPriority {
+    pub version: i64,
+    pub offset: i64,
+}
+
+impl MergeReaderPriority {
+    pub const fn new(version: i64, offset: i64) -> Self {
+        Self { version, offset }
+    }
+}
+
+struct HeapItem {
+    time: i64,
+    priority: MergeReaderPriority,
+    stream_idx: usize,
+    value: TsValue,
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.time == other.time
+            && self.priority == other.priority
+            && self.stream_idx == other.stream_idx
+    }
+}
+
+impl Eq for HeapItem {}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // BinaryHeap is a max-heap; reverse `time` so smallest timestamp pops first,
+        // and keep `priority` normal so highest priority pops first for equal timestamps!
+        other
+            .time
+            .cmp(&self.time)
+            .then_with(|| self.priority.cmp(&other.priority))
+            .then_with(|| self.stream_idx.cmp(&other.stream_idx))
+    }
+}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merges multiple sorted `(timestamp, TsValue)` streams by timestamp ascending,
+/// resolving duplicate timestamps by keeping the highest [`MergeReaderPriority`]
+/// (`PriorityMergeReader.java`).
+pub struct PriorityMergeReader {
+    streams: Vec<(MergeReaderPriority, std::vec::IntoIter<(i64, TsValue)>)>,
+    heap: BinaryHeap<HeapItem>,
+}
+
+impl PriorityMergeReader {
+    pub fn new() -> Self {
+        Self {
+            streams: Vec::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    pub fn add_stream(&mut self, priority: MergeReaderPriority, points: Vec<(i64, TsValue)>) {
+        let mut iter = points.into_iter();
+        if let Some((time, value)) = iter.next() {
+            let stream_idx = self.streams.len();
+            self.streams.push((priority, iter));
+            self.heap.push(HeapItem {
+                time,
+                priority,
+                stream_idx,
+                value,
+            });
+        }
+    }
+
+    fn advance_stream(&mut self, stream_idx: usize) {
+        let priority = self.streams[stream_idx].0;
+        if let Some((time, value)) = self.streams[stream_idx].1.next() {
+            self.heap.push(HeapItem {
+                time,
+                priority,
+                stream_idx,
+                value,
+            });
+        }
+    }
+
+    /// Consumes all streams into a strictly ascending, deduplicated `Vec<(i64, TsValue)>`.
+    pub fn collect_all(mut self) -> Vec<(i64, TsValue)> {
+        let mut out = Vec::new();
+        while let Some(top) = self.heap.pop() {
+            let t = top.time;
+            let winner_val = top.value;
+            self.advance_stream(top.stream_idx);
+
+            // Discard all lower-priority entries at the same timestamp `t`.
+            while let Some(peek) = self.heap.peek() {
+                if peek.time != t {
+                    break;
+                }
+                let dup = self.heap.pop().unwrap();
+                self.advance_stream(dup.stream_idx);
+            }
+            out.push((t, winner_val));
+        }
+        out
+    }
+}
+
+impl Default for PriorityMergeReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct AlignedHeapItem {
+    time: i64,
+    priority: MergeReaderPriority,
+    stream_idx: usize,
+    values: Vec<Option<TsValue>>,
+}
+
+impl PartialEq for AlignedHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.time == other.time
+            && self.priority == other.priority
+            && self.stream_idx == other.stream_idx
+    }
+}
+
+impl Eq for AlignedHeapItem {}
+
+impl Ord for AlignedHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .time
+            .cmp(&self.time)
+            .then_with(|| self.priority.cmp(&other.priority))
+            .then_with(|| self.stream_idx.cmp(&other.stream_idx))
+    }
+}
+
+impl PartialOrd for AlignedHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merges multiple sorted aligned multi-column streams, resolving duplicate timestamps
+/// column-by-column (highest [`MergeReaderPriority`] non-null value wins per column).
+pub struct AlignedPriorityMergeReader {
+    col_count: usize,
+    streams: Vec<(MergeReaderPriority, std::vec::IntoIter<AlignedRow>)>,
+    heap: BinaryHeap<AlignedHeapItem>,
+}
+
+impl AlignedPriorityMergeReader {
+    pub fn new(col_count: usize) -> Self {
+        Self {
+            col_count,
+            streams: Vec::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    pub fn add_stream(&mut self, priority: MergeReaderPriority, rows: Vec<AlignedRow>) {
+        let mut iter = rows.into_iter();
+        if let Some(row) = iter.next() {
+            let stream_idx = self.streams.len();
+            self.streams.push((priority, iter));
+            self.heap.push(AlignedHeapItem {
+                time: row.time,
+                priority,
+                stream_idx,
+                values: row.values,
+            });
+        }
+    }
+
+    fn advance_stream(&mut self, stream_idx: usize) {
+        let priority = self.streams[stream_idx].0;
+        if let Some(row) = self.streams[stream_idx].1.next() {
+            self.heap.push(AlignedHeapItem {
+                time: row.time,
+                priority,
+                stream_idx,
+                values: row.values,
+            });
+        }
+    }
+
+    pub fn collect_all(mut self) -> Vec<AlignedRow> {
+        let mut out = Vec::new();
+        while let Some(top) = self.heap.pop() {
+            let t = top.time;
+            let mut merged = top.values;
+            merged.resize(self.col_count, None);
+            self.advance_stream(top.stream_idx);
+
+            while let Some(peek) = self.heap.peek() {
+                if peek.time != t {
+                    break;
+                }
+                let dup = self.heap.pop().unwrap();
+                for (c, cell) in merged.iter_mut().enumerate() {
+                    if cell.is_none() {
+                        if let Some(v) = dup.values.get(c).and_then(|x| x.as_ref()) {
+                            *cell = Some(v.clone());
+                        }
+                    }
+                }
+                self.advance_stream(dup.stream_idx);
+            }
+
+            if merged.iter().any(Option::is_some) {
+                out.push(AlignedRow {
+                    time: t,
+                    values: merged,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Query data source combining sequence TsFiles, unsequence TsFiles, and active/flushing MemTables
+/// (`QueryDataSource.java`).
+pub struct QueryDataSource<'a> {
+    pub seq_resources: Vec<&'a TsFileResource>,
+    pub unseq_resources: Vec<&'a TsFileResource>,
+    /// MemTables ordered from oldest to newest (last entry has highest priority).
+    pub memtables: Vec<&'a PrimitiveMemTable>,
+    /// Optional TTL cutoff: points with `timestamp < ttl_lower_bound` are invisible.
+    pub ttl_lower_bound: Option<i64>,
+}
+
+impl<'a> QueryDataSource<'a> {
+    pub fn new(
+        seq_resources: Vec<&'a TsFileResource>,
+        unseq_resources: Vec<&'a TsFileResource>,
+        memtables: Vec<&'a PrimitiveMemTable>,
+    ) -> Self {
+        Self {
+            seq_resources,
+            unseq_resources,
+            memtables,
+            ttl_lower_bound: None,
+        }
+    }
+
+    pub fn with_ttl_lower_bound(mut self, ttl_lower_bound: Option<i64>) -> Self {
+        self.ttl_lower_bound = ttl_lower_bound;
+        self
+    }
+}
+
+/// Executes single-series and aligned-device scans over a [`QueryDataSource`].
+pub struct SeriesScan;
+
+impl SeriesScan {
+    /// Scans a single `(device, measurement)` series across all sequence TsFiles, unsequence TsFiles,
+    /// and MemTables, applying `.mods2` deletions, optional `time_filter`, and TTL cutoff.
+    pub fn scan_series(
+        source: &QueryDataSource<'_>,
+        device: &DeviceID,
+        measurement: &str,
+        time_filter: Option<&Filter>,
+    ) -> Result<Vec<(i64, TsValue)>> {
+        let mut merger = PriorityMergeReader::new();
+
+        // 1. Sequence and unsequence TsFiles.
+        for (idx, res) in source
+            .seq_resources
+            .iter()
+            .chain(source.unseq_resources.iter())
+            .enumerate()
+        {
+            let Some((dev_start, dev_end)) = res.time_index.device_time_range(device) else {
+                continue;
+            };
+            if let Some(ttl) = source.ttl_lower_bound {
+                if dev_end < ttl {
+                    continue;
+                }
+            }
+            if let Some(f) = time_filter {
+                if !filter_may_match_time_range(f, dev_start, dev_end) {
+                    continue;
+                }
+            }
+            if !res.tsfile_path.exists() {
+                continue;
+            }
+
+            let deletions = load_series_deletions(res, device, measurement)?;
+            let reader = TsFileSequenceReader::open(&res.tsfile_path)?;
+            let qres = match reader.query_series(
+                device,
+                measurement,
+                time_filter,
+                Pagination::unlimited(),
+            ) {
+                Ok(r) => r,
+                Err(_) => continue, // measurement not present in this file
+            };
+
+            let mut pts = Vec::with_capacity(qres.points.len());
+            for (t, v_opt) in qres.points {
+                let Some(v) = v_opt else {
+                    continue;
+                };
+                if let Some(ttl) = source.ttl_lower_bound {
+                    if t < ttl {
+                        continue;
+                    }
+                }
+                if deletions.iter().any(|r| r.contains(t)) {
+                    continue;
+                }
+                pts.push((t, v));
+            }
+            if !pts.is_empty() {
+                merger.add_stream(file_priority(res, idx as i64), pts);
+            }
+        }
+
+        // 2. Active/flushing MemTables (strictly higher priority than all flushed files).
+        for (mt_idx, mt) in source.memtables.iter().enumerate() {
+            let mut pts = Vec::new();
+            if let Some(snap) = mt.query_non_aligned(device, measurement, &[]) {
+                for (t, v) in snap.points {
+                    if keep_point(t, &v, time_filter, source.ttl_lower_bound) {
+                        pts.push((t, v));
+                    }
+                }
+            } else if let Some(asnap) = mt.query_aligned(device, Some(&[measurement]), &[]) {
+                for row in asnap.rows {
+                    if let Some(Some(v)) = row.values.into_iter().next() {
+                        if keep_point(row.time, &v, time_filter, source.ttl_lower_bound) {
+                            pts.push((row.time, v));
+                        }
+                    }
+                }
+            }
+            if !pts.is_empty() {
+                merger.add_stream(MergeReaderPriority::new(i64::MAX, mt_idx as i64), pts);
+            }
+        }
+
+        Ok(merger.collect_all())
+    }
+
+    /// Scans multiple measurements of an aligned (or non-aligned) device into aligned rows.
+    pub fn scan_device_rows(
+        source: &QueryDataSource<'_>,
+        device: &DeviceID,
+        measurements: &[&str],
+        time_filter: Option<&Filter>,
+    ) -> Result<Vec<AlignedRow>> {
+        if measurements.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Scan each measurement independently (preserving per-column mods & priority) and merge by time.
+        let mut merger = AlignedPriorityMergeReader::new(measurements.len());
+        for (col_idx, &meas) in measurements.iter().enumerate() {
+            let series = Self::scan_series(source, device, meas, time_filter)?;
+            let rows: Vec<AlignedRow> = series
+                .into_iter()
+                .map(|(t, v)| {
+                    let mut vals = vec![None; measurements.len()];
+                    vals[col_idx] = Some(v);
+                    AlignedRow {
+                        time: t,
+                        values: vals,
+                    }
+                })
+                .collect();
+            merger.add_stream(MergeReaderPriority::new(1, col_idx as i64), rows);
+        }
+        Ok(merger.collect_all())
+    }
+}
+
+fn file_priority(res: &TsFileResource, fallback_idx: i64) -> MergeReaderPriority {
+    let parsed = res
+        .tsfile_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(TsFileName::parse);
+    match parsed {
+        Some(name) => MergeReaderPriority::new(name.version, name.time),
+        None => MergeReaderPriority::new(fallback_idx, 0),
+    }
+}
+
+fn load_series_deletions(
+    res: &TsFileResource,
+    device: &DeviceID,
+    measurement: &str,
+) -> Result<Vec<TimeRange>> {
+    let mf = ModificationFile::for_tsfile(&res.tsfile_path);
+    let entries = mf.read_all()?;
+    let mut ranges = Vec::new();
+    for e in entries {
+        if e.affects_series(device, measurement) {
+            ranges.push(e.time_range());
+        }
+    }
+    Ok(ranges)
+}
+
+fn filter_may_match_time_range(filter: &Filter, start_time: i64, end_time: i64) -> bool {
+    filter.satisfy_start_end_time(start_time, end_time)
+}
+
+fn keep_point(t: i64, v: &TsValue, filter: Option<&Filter>, ttl_lower_bound: Option<i64>) -> bool {
+    if let Some(ttl) = ttl_lower_bound {
+        if t < ttl {
+            return false;
+        }
+    }
+    if let Some(f) = filter {
+        if !f.satisfy_point(t, Some(v)) {
+            return false;
+        }
+    }
+    true
+}

@@ -1,0 +1,22 @@
+[package]
+name = "iotdb-wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Apache IoTDB 2.0.12 compatible Write-Ahead Log (WAL) file format and engine"
+
+[features]
+default = []
+java-compat = ["tsfile/java-compat"]
+
+[dependencies]
+bytes.workspace = true
+iotdb-common.workspace = true
+iotdb-plan-serde.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tsfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

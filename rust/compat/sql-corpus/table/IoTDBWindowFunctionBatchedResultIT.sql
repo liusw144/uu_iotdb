@@ -1,0 +1,11 @@
+CREATE DATABASE test
+USE test
+CREATE TABLE batched_rank (device STRING TAG, value INT32 FIELD)
+INSERT INTO batched_rank VALUES (2021-01-01T00:00:01, 'd1', 1)
+INSERT INTO batched_rank VALUES (2021-01-01T00:00:02, 'd1', 2)
+INSERT INTO batched_rank VALUES (2021-01-01T00:00:03, 'd1', 3)
+INSERT INTO batched_rank VALUES (2021-01-01T00:00:04, 'd1', 4)
+INSERT INTO batched_rank VALUES (2021-01-01T00:00:05, 'd1', 5)
+FLUSH
+CLEAR ATTRIBUTE CACHE
+SELECT value, rank() OVER (PARTITION BY device ORDER BY value) AS rk FROM batched_rank ORDER BY value

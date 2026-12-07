@@ -1,0 +1,2 @@
+create show topics
+flush

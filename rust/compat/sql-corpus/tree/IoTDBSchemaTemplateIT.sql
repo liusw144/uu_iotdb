@@ -1,0 +1,132 @@
+CREATE DATABASE root.sg1
+CREATE DATABASE root.sg2
+CREATE DATABASE root.sg3
+CREATE DEVICE TEMPLATE t1 (s1 INT64, s2 DOUBLE)
+CREATE DEVICE TEMPLATE t2 aligned (s1 INT64, s2 DOUBLE)
+CREATE DEVICE TEMPLATE t3 aligned (s1 INT64)
+CREATE DEVICE TEMPLATE str1 (s1 TEXT encoding=GORILLA compressor=SNAPPY, s2 INT32)
+CREATE DEVICE TEMPLATE t1 (s1 INT64 encoding=RLE compressor=SNAPPY, s2 INT32)
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SET DEVICE TEMPLATE t2 TO root.sg1.d2
+SET DEVICE TEMPLATE t3 TO root.sg1.d3
+DROP DEVICE TEMPLATE t1
+SHOW TIMESERIES root.sg1.**
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d1
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d2
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d3
+SHOW TIMESERIES root.sg1.**
+COUNT TIMESERIES root.sg1.**
+SHOW DEVICES root.sg1.**
+UNSET DEVICE TEMPLATE t1 FROM root.sg1.d1
+CREATE DEVICE TEMPLATE t1 (s1 INT64 encoding=RLE compressor=SNAPPY, s2 INT32)
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SET DEVICE TEMPLATE t2 TO root.sg1.d2
+SHOW TIMESERIES root.sg1.**
+INSERT INTO root.sg1.d1(time,s1) VALUES (1,1)
+INSERT INTO root.sg1.d2(time,s1) ALIGNED VALUES (1,1)
+SHOW TIMESERIES root.sg1.**
+COUNT TIMESERIES root.sg1.**
+SHOW DEVICES root.sg1.**
+UNSET DEVICE TEMPLATE t1 FROM root.sg1.d1
+SHOW DEVICE TEMPLATES
+DROP DEVICE TEMPLATE t2
+SHOW DEVICE TEMPLATES
+SHOW NODES IN DEVICE TEMPLATE t1
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SET DEVICE TEMPLATE t1 TO root.sg1.d2
+SET DEVICE TEMPLATE t1 TO root.sg2.d1
+SET DEVICE TEMPLATE t1 TO root.sg2.d2
+SET DEVICE TEMPLATE t2 TO root.sg3.d1
+SET DEVICE TEMPLATE t2 TO root.sg3.d2
+INSERT INTO root.sg3.d2.verify(time, show) ALIGNED VALUES (1, 1)
+SHOW PATHS USING DEVICE TEMPLATE t1
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d2
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg2.d1
+SHOW PATHS SET DEVICE TEMPLATE t1
+SHOW PATHS SET DEVICE TEMPLATE t2
+SHOW PATHS USING DEVICE TEMPLATE t1
+SHOW PATHS USING DEVICE TEMPLATE t2
+CREATE DATABASE root.test.sg_satosg
+SET DEVICE TEMPLATE t1 TO root.test.sg_satosg
+INSERT INTO root.test.sg_satosg(time, s1) VALUES (1, 1)
+INSERT INTO root.test.sg_satosg(time, s1) VALUES (2, 2)
+SHOW TIMESERIES root.test.sg_satosg.**
+SELECT COUNT(s1) from root.test.sg_satosg
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SET DEVICE TEMPLATE t2 TO root.sg1.d2
+CREATE TIMESERIES root.sg3.d1.s1 INT64
+INSERT INTO root.sg1.d1(time,s1) VALUES (1,1)
+INSERT INTO root.sg1.d2(time,s1) ALIGNED VALUES (1,1)
+INSERT INTO root.sg3.d1(time,s1) VALUES (1,1)
+SELECT s1 FROM root.**
+DELETE TIMESERIES root.**.s1
+SHOW TIMESERIES root.**.s1
+SELECT s1 FROM root.**
+CREATE DEVICE TEMPLATE t4 (s3 INT64, s4 DOUBLE)
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SET DEVICE TEMPLATE t4 TO root.sg1.d2
+INSERT INTO root.sg1.d1(time,s1) VALUES (1,1)
+INSERT INTO root.sg1.d2(time,s3) VALUES (1,1)
+SELECT s1 FROM root.**
+SHOW TIMESERIES root.**.s1
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+INSERT INTO root.sg1.d1(time,s1,s2) VALUES (1,1,1)
+INSERT INTO root.sg1.d1(time,s1,s2) VALUES (2,1,1)
+INSERT INTO root.sg1.d1(time,s1,s2,s3) VALUES (2,1,1,1)
+count timeseries root.sg1.**
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SHOW PATHS SET DEVICE TEMPLATE t1
+UNSET DEVICE TEMPLATE t1 FROM root.sg1.d1
+SHOW PATHS SET DEVICE TEMPLATE t1
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SHOW PATHS SET DEVICE TEMPLATE t1
+CREATE TIMESERIES root.sg1.d1.s INT32
+UNSET DEVICE TEMPLATE t1 FROM root.sg1.d1
+SHOW PATHS SET DEVICE TEMPLATE t1
+CREATE TIMESERIES root.sg1.d1.s INT32
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+DELETE TIMESERIES root.sg1.d1.s
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SHOW PATHS SET DEVICE TEMPLATE t1
+SET DEVICE TEMPLATE t1 TO root.sg1.d2.tmp.m
+CREATE TIMESERIES root.sg1.d2 INT32
+CREATE TIMESERIES root.sg1.d2.s(tmp) INT32
+CREATE TIMESERIES root.sg1.d2.s INT32
+SET DEVICE TEMPLATE t1 TO root.sg1
+SET DEVICE TEMPLATE t2 TO root.sg2
+SET DEVICE TEMPLATE t3 TO root.sg3
+create timeseries using device template on root.sg1.d1
+create timeseries using device template on root.sg2.d2
+create timeseries using device template on root.sg3.d3
+SHOW TIMESERIES root.sg*.*.s*
+SHOW TIMESERIES root.sg1.d1.s*
+create device template e_t
+SET DEVICE TEMPLATE e_t TO root.sg1
+show nodes in device template e_t
+show paths set device template e_t
+alter device template e_t add(s1 int32)
+insert into root.sg1.d(time, s2, s3) values(1, 1, 1)
+SHOW TIMESERIES root.sg*.*.s*
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+SET DEVICE TEMPLATE t2 TO root.sg1.d2
+SET DEVICE TEMPLATE t3 TO root.sg1.d3
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d1
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d2
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d3
+COUNT TIMESERIES root.sg1.** group by level=2
+SET DEVICE TEMPLATE t1 TO root.sg1.d1
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.d1
+ALTER timeseries root.sg1.d1.s1 UPSERT tags(s0_tag1=s0_tag1, s0_tag2=s0_tag2) attributes(s0_attr1=s0_attr1, s0_attr2=s0_attr2)
+ALTER timeseries root.sg1.d1.s1 UPSERT ALIAS=s0Alias
+CREATE DEVICE TEMPLATE e_t
+SET DEVICE TEMPLATE e_t TO root.sg1.t.d1
+insert into root.sg1.t.d2(timestamp,s1) values(now(),false)
+CREATE TIMESERIES OF DEVICE TEMPLATE ON root.sg1.t.d1
+show nodes in device template e_t
+show paths set device template e_t
+DEACTIVATE DEVICE TEMPLATE FROM root.sg1.t.d1
+UNSET DEVICE TEMPLATE e_t FROM root.sg1.t.d1
+show paths set device template e_t
+SET DEVICE TEMPLATE t1 TO root.sg1
+create timeSeries using device template on root.sg1.d1
+create timeSeries using device template on root.sg1.d1.s1

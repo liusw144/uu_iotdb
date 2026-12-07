@@ -1,0 +1,8 @@
+{
+  "entries" : [ {
+    "type" : "TREE_DELETION",
+    "path" : "root.restest.d1.s1",
+    "start_time" : 1000,
+    "end_time" : 1500
+  } ]
+}

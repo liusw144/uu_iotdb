@@ -1,0 +1,2 @@
+show topics
+show subscriptions

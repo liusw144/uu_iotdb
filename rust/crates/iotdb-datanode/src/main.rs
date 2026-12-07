@@ -1,0 +1,92 @@
+// Ported from: iotdb-core/datanode/src/main/java/org/apache/iotdb/db/service/DataNode.java
+//! Standalone Apache IoTDB 2.0.12 Rust DataNode server binary.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use clap::Parser;
+use iotdb_common::{IoTDBConfig, Properties};
+use iotdb_datanode::{ClientRpcServer, MetricsRegistry};
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "iotdb-datanode",
+    version,
+    about = "Apache IoTDB 2.0.12 Rust DataNode"
+)]
+struct Args {
+    /// Path to `iotdb-system.properties` configuration file
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Host address to bind RPC server (overrides config)
+    #[arg(long)]
+    host: Option<String>,
+    /// Port to bind client RPC service (default 6667, overrides config)
+    #[arg(long)]
+    port: Option<u16>,
+    /// Data directory for persistent metadata & storage (overrides config)
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Prometheus metrics port (0 disables metrics HTTP server)
+    #[arg(long, default_value_t = 0)]
+    metrics_port: u16,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let mut cfg_host = "127.0.0.1".to_string();
+    let mut cfg_port: u16 = 6667;
+    if let Some(ref cfg_path) = args.config {
+        let props = Properties::from_file(cfg_path)?;
+        let _cfg = IoTDBConfig::from_properties(&props)?;
+        info!("Loaded configuration from {}", cfg_path.display());
+        if let Some(h) = props.get("dn_rpc_address") {
+            cfg_host = h.to_string();
+        }
+        if let Some(p) = props.get("dn_rpc_port").and_then(|s| s.parse::<u16>().ok()) {
+            cfg_port = p;
+        }
+    }
+
+    let host = args.host.unwrap_or(cfg_host);
+    let port = args.port.unwrap_or(cfg_port);
+    let data_dir = args.data_dir.unwrap_or_else(|| PathBuf::from("data"));
+
+    let addr = format!("{host}:{port}");
+    let listener = TcpListener::bind(&addr).await?;
+    let server = Arc::new(ClientRpcServer::open(&data_dir)?);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    if args.metrics_port > 0 {
+        let m_addr = format!("{host}:{}", args.metrics_port);
+        let m_listener = TcpListener::bind(&m_addr).await?;
+        let metrics = Arc::new(MetricsRegistry::new(Arc::clone(&server.catalog)));
+        let m_rx = rx.clone();
+        tokio::spawn(async move {
+            let _ = metrics.serve(m_listener, m_rx).await;
+        });
+    }
+
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = tx.send(true);
+    });
+
+    let res = Arc::clone(&server).serve(listener, rx).await;
+    // Graceful shutdown: flush active MemTables to TsFiles
+    if let Err(e) = server.storage.flush_all() {
+        warn!("Error flushing StorageEngine on shutdown: {e}");
+    }
+    res
+}

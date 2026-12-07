@@ -1,0 +1,30 @@
+{
+  "version" : "V3",
+  "entries" : [ {
+    "memtable_id" : 1,
+    "node" : {
+      "kind" : "INSERT_ROW",
+      "device" : "root.waltest.d2",
+      "aligned" : true,
+      "time" : 1000,
+      "columns" : [ {
+        "name" : "m1",
+        "type" : "BOOLEAN",
+        "value" : true
+      }, {
+        "name" : "m2",
+        "type" : "INT64",
+        "value" : 123456789
+      }, {
+        "name" : "m3",
+        "type" : "STRING",
+        "value" : "aligned-row"
+      } ]
+    }
+  }, {
+    "memtable_id" : -1,
+    "node" : {
+      "kind" : "CONTINUOUS_SAME_SEARCH_INDEX_SEPARATOR"
+    }
+  } ]
+}

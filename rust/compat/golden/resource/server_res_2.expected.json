@@ -1,0 +1,12 @@
+{
+  "version" : 1,
+  "min_start_time" : 1500,
+  "max_end_time" : 2500,
+  "max_plan_index" : -9223372036854775808,
+  "min_plan_index" : 9223372036854775807,
+  "devices" : [ {
+    "device" : "root.restest.d2",
+    "start_time" : 1500,
+    "end_time" : 2500
+  } ]
+}

@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tsfile",
+    "crates/iotdb-common",
+    "crates/iotdb-plan-serde",
+    "crates/iotdb-wal",
+    "crates/iotdb-storage",
+    "crates/iotdb-schema",
+    "crates/iotdb-consensus",
+    "crates/iotdb-confignode",
+    "crates/iotdb-thrift",
+    "crates/iotdb-sql",
+    "crates/iotdb-query",
+    "crates/iotdb-plugin-host",
+    "crates/iotdb-datanode",
+    "crates/iotdb-tools",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/apache/iotdb"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Internal crates
+tsfile = { path = "crates/tsfile" }
+iotdb-common = { path = "crates/iotdb-common" }
+iotdb-plan-serde = { path = "crates/iotdb-plan-serde" }
+iotdb-wal = { path = "crates/iotdb-wal" }
+iotdb-storage = { path = "crates/iotdb-storage" }
+iotdb-schema = { path = "crates/iotdb-schema" }
+iotdb-consensus = { path = "crates/iotdb-consensus" }
+iotdb-confignode = { path = "crates/iotdb-confignode" }
+iotdb-thrift = { path = "crates/iotdb-thrift" }
+iotdb-sql = { path = "crates/iotdb-sql" }
+iotdb-query = { path = "crates/iotdb-query" }
+iotdb-plugin-host = { path = "crates/iotdb-plugin-host" }
+
+# Core dependencies
+anyhow = "1.0.105"
+arrow-array = "54"
+arrow-schema = "54"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+datafusion = { version = "46", default-features = false, features = ["nested_expressions", "unicode_expressions", "datetime_expressions"] }
+flate2 = "1.1.11"
+lz4_flex = "0.14.2"
+parking_lot = "0.13.0"
+redb = "2.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+snap = "1.1.2"
+sqlparser = "0.55"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+xz2 = "0.1.7"
+zstd = "0.14.5"
+
+# Dev / testing dependencies
+criterion = "0.5"
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

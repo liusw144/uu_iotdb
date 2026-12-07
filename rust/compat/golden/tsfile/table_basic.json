@@ -1,0 +1,56 @@
+{
+  "version" : 4,
+  "devices" : [ {
+    "device" : "env_metrics.cn-east.h2",
+    "aligned" : true,
+    "series" : [ {
+      "measurement" : "cpu",
+      "type" : "DOUBLE",
+      "encoding" : "GORILLA",
+      "compression" : "LZ4",
+      "points" : [ [ 150, "0.21" ] ]
+    }, {
+      "measurement" : "mem_used",
+      "type" : "INT64",
+      "encoding" : "TS_2DIFF",
+      "compression" : "LZ4",
+      "points" : [ [ 150, 4096 ] ]
+    } ]
+  }, {
+    "device" : "env_metrics.cn-north.h1",
+    "aligned" : true,
+    "series" : [ {
+      "measurement" : "cpu",
+      "type" : "DOUBLE",
+      "encoding" : "GORILLA",
+      "compression" : "LZ4",
+      "points" : [ [ 100, "0.45" ], [ 200, "0.62" ] ]
+    }, {
+      "measurement" : "mem_used",
+      "type" : "INT64",
+      "encoding" : "TS_2DIFF",
+      "compression" : "LZ4",
+      "points" : [ [ 100, 8192 ], [ 200, null ] ]
+    } ]
+  } ],
+  "tables" : [ {
+    "name" : "env_metrics",
+    "columns" : [ {
+      "name" : "region",
+      "category" : "TAG",
+      "type" : "STRING"
+    }, {
+      "name" : "host",
+      "category" : "TAG",
+      "type" : "STRING"
+    }, {
+      "name" : "cpu",
+      "category" : "FIELD",
+      "type" : "DOUBLE"
+    }, {
+      "name" : "mem_used",
+      "category" : "FIELD",
+      "type" : "INT64"
+    } ]
+  } ]
+}

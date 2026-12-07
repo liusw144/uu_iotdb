@@ -1,0 +1,166 @@
+{
+  "entries" : [ {
+    "name" : "boolean_basic",
+    "type" : "BOOLEAN",
+    "count" : 3,
+    "startTime" : 100,
+    "endTime" : 300,
+    "statsSize" : 10,
+    "serializedSize" : 27
+  }, {
+    "name" : "int32_large_count_and_extremes",
+    "type" : "INT32",
+    "count" : 152,
+    "startTime" : 500,
+    "endTime" : 5000,
+    "statsSize" : 24,
+    "serializedSize" : 42
+  }, {
+    "name" : "date_basic",
+    "type" : "DATE",
+    "count" : 3,
+    "startTime" : 10,
+    "endTime" : 30,
+    "statsSize" : 24,
+    "serializedSize" : 41
+  }, {
+    "name" : "int64_basic",
+    "type" : "INT64",
+    "count" : 3,
+    "startTime" : 100,
+    "endTime" : 200,
+    "statsSize" : 40,
+    "serializedSize" : 57
+  }, {
+    "name" : "timestamp_basic",
+    "type" : "TIMESTAMP",
+    "count" : 3,
+    "startTime" : 1,
+    "endTime" : 3,
+    "statsSize" : 40,
+    "serializedSize" : 57
+  }, {
+    "name" : "float_basic",
+    "type" : "FLOAT",
+    "count" : 3,
+    "startTime" : 10,
+    "endTime" : 30,
+    "statsSize" : 24,
+    "serializedSize" : 41
+  }, {
+    "name" : "double_merged_cross_type",
+    "type" : "DOUBLE",
+    "count" : 5,
+    "startTime" : 10,
+    "endTime" : 70,
+    "statsSize" : 40,
+    "serializedSize" : 57
+  }, {
+    "name" : "text_unseq_merged",
+    "type" : "TEXT",
+    "count" : 4,
+    "startTime" : 5,
+    "endTime" : 20,
+    "statsSize" : 27,
+    "serializedSize" : 44
+  }, {
+    "name" : "string_unsigned_lex_order",
+    "type" : "STRING",
+    "count" : 4,
+    "startTime" : 10,
+    "endTime" : 40,
+    "statsSize" : 27,
+    "serializedSize" : 44
+  }, {
+    "name" : "blob_basic",
+    "type" : "BLOB",
+    "count" : 2,
+    "startTime" : 100,
+    "endTime" : 250,
+    "statsSize" : 0,
+    "serializedSize" : 17
+  }, {
+    "name" : "object_basic",
+    "type" : "OBJECT",
+    "count" : 1,
+    "startTime" : 42,
+    "endTime" : 42,
+    "statsSize" : 0,
+    "serializedSize" : 17
+  }, {
+    "name" : "time_vector_basic",
+    "type" : "VECTOR",
+    "count" : 3,
+    "startTime" : 1000,
+    "endTime" : 3000,
+    "statsSize" : 0,
+    "serializedSize" : 17
+  } ],
+  "can_merge_pairs" : [ {
+    "from" : "BOOLEAN",
+    "to" : "BOOLEAN"
+  }, {
+    "from" : "INT32",
+    "to" : "INT32"
+  }, {
+    "from" : "INT32",
+    "to" : "INT64"
+  }, {
+    "from" : "INT32",
+    "to" : "FLOAT"
+  }, {
+    "from" : "INT32",
+    "to" : "DOUBLE"
+  }, {
+    "from" : "INT32",
+    "to" : "TIMESTAMP"
+  }, {
+    "from" : "INT64",
+    "to" : "INT64"
+  }, {
+    "from" : "INT64",
+    "to" : "DOUBLE"
+  }, {
+    "from" : "INT64",
+    "to" : "TIMESTAMP"
+  }, {
+    "from" : "FLOAT",
+    "to" : "FLOAT"
+  }, {
+    "from" : "FLOAT",
+    "to" : "DOUBLE"
+  }, {
+    "from" : "DOUBLE",
+    "to" : "DOUBLE"
+  }, {
+    "from" : "TEXT",
+    "to" : "TEXT"
+  }, {
+    "from" : "VECTOR",
+    "to" : "VECTOR"
+  }, {
+    "from" : "UNKNOWN",
+    "to" : "UNKNOWN"
+  }, {
+    "from" : "TIMESTAMP",
+    "to" : "INT64"
+  }, {
+    "from" : "TIMESTAMP",
+    "to" : "DOUBLE"
+  }, {
+    "from" : "TIMESTAMP",
+    "to" : "TIMESTAMP"
+  }, {
+    "from" : "DATE",
+    "to" : "DATE"
+  }, {
+    "from" : "BLOB",
+    "to" : "BLOB"
+  }, {
+    "from" : "STRING",
+    "to" : "STRING"
+  }, {
+    "from" : "OBJECT",
+    "to" : "OBJECT"
+  } ]
+}

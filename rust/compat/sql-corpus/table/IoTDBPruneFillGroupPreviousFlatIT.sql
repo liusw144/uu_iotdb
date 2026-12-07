@@ -1,0 +1,8 @@
+CREATE DATABASE test
+USE test
+CREATE TABLE m1(device_id STRING TAG, s1 INT64 FIELD)
+INSERT INTO m1(time, device_id, s1) values(2024-09-24T06:15:46.565+00:00, 'd1', 2)
+INSERT INTO m1(time, device_id, s1) values(2024-09-24T07:16:15.297+00:00, 'd1', 10)
+INSERT INTO m1(time, device_id, s1) values(2024-09-24T08:16:21.907+00:00, 'd2', 20)
+SELECT date_bin_gapfill(1h, time) AS h, device_id, avg(s1) AS v FROM m1 WHERE time >= 2024-09-24T04:00:00.000+00:00 AND time < 2024-09-24T12:00:00.00+00:00 GROUP BY 1, 2 FILL METHOD PREVIOUS TIME_COLUMN 1 FILL_GROUP 2 ORDER BY 1, 2
+SELECT h AS tm, sum(v) AS sv FROM ( SELECT date_bin_gapfill(1h, time) AS h, device_id, avg(s1) AS v FROM m1 WHERE time >= 2024-09-24T04:00:00.000+00:00 AND time < 2024-09-24T12:00:00.00+00:00 GROUP BY 1, 2 FILL METHOD PREVIOUS TIME_COLUMN 1 FILL_GROUP 2 ) t GROUP BY h ORDER BY h

@@ -1,0 +1,10 @@
+{
+  "ms1_len" : 22,
+  "ms2_len" : 63,
+  "table_schema_len" : 114,
+  "tsm_single_len" : 71,
+  "tsm_multi_len" : 194,
+  "meas_node_len" : 32,
+  "dev_node_len" : 58,
+  "tsfile_meta_len" : 259
+}

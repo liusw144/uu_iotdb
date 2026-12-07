@@ -1,0 +1,12 @@
+[package]
+name = "iotdb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Apache IoTDB 2.0.12 table-model SQL parser and AST"
+
+[dependencies]
+iotdb-common.workspace = true
+sqlparser.workspace = true
+tsfile.workspace = true

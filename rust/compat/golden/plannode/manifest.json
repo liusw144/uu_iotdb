@@ -1,0 +1,33 @@
+[ {
+  "id" : "insert_row_nonaligned_basic",
+  "kind" : "INSERT_ROW",
+  "bytes" : 128
+}, {
+  "id" : "insert_row_aligned_all_types_with_nulls",
+  "kind" : "INSERT_ROW",
+  "bytes" : 275
+}, {
+  "id" : "insert_tablet_nonaligned_no_nulls",
+  "kind" : "INSERT_TABLET",
+  "bytes" : 108
+}, {
+  "id" : "insert_tablet_aligned_with_nulls",
+  "kind" : "INSERT_TABLET",
+  "bytes" : 268
+}, {
+  "id" : "insert_rows_multi",
+  "kind" : "INSERT_ROWS",
+  "bytes" : 121
+}, {
+  "id" : "relational_insert_row_table",
+  "kind" : "RELATIONAL_INSERT_ROW",
+  "bytes" : 138
+}, {
+  "id" : "relational_insert_tablet_table",
+  "kind" : "RELATIONAL_INSERT_TABLET",
+  "bytes" : 234
+}, {
+  "id" : "delete_data_tree",
+  "kind" : "DELETE_DATA",
+  "bytes" : 63
+} ]

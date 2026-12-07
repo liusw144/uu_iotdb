@@ -1,0 +1,21 @@
+CREATE DATABASE root.db
+CREATE DEVICE TEMPLATE t1 (s1 INT64 ENCODING=PLAIN, s2 DOUBLE ENCODING=RLE)
+SET DEVICE TEMPLATE t1 to root.db
+CREATE TIMESERIES USING DEVICE TEMPLATE on root.db.d1
+ALTER DEVICE TEMPLATE t1 ADD(s3 INT64 ENCODING=RLE, s4 DOUBLE ENCODING=GORILLA)
+ALTER DEVICE TEMPLATE t1 ADD(s5 INT64 ENCODING=RLE, s5 DOUBLE ENCODING=GORILLA)
+show timeseries root.db.**
+CREATE DATABASE root.db
+CREATE DEVICE TEMPLATE t1 (s1 INT64 ENCODING=PLAIN, s2 DOUBLE ENCODING=RLE)
+SET DEVICE TEMPLATE t1 to root.db
+INSERT INTO root.db.d1(time, s1, s3) values(1, 1, 1)
+INSERT INTO root.db.d2(time, s4, s5) values(1, 1, 1)
+INSERT INTO root.db1.d1(time, s2, s3) values(1, 1, 1)
+INSERT INTO root.db.d1(time, s1, s6) values(1, 1, 1), (2, 2, null), (3, 3, 3)
+show timeseries root.db*.**
+CREATE DATABASE root.db
+CREATE DEVICE TEMPLATE t1 (s1 INT64 ENCODING=PLAIN, s2 DOUBLE ENCODING=RLE)
+SET DEVICE TEMPLATE t1 to root.db
+INSERT INTO root.db.d1(time, s1, s2) values(1, 1, 1)
+SELECT s1, s2 into root.::(t1, t2) from root.db.d1
+show timeseries root.db.**

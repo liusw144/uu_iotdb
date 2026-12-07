@@ -1,0 +1,99 @@
+{
+  "page_headers" : [ {
+    "name" : "int64_stats",
+    "written" : 60,
+    "actual" : 60,
+    "serializedSize" : 61,
+    "serializedPageSize" : 180
+  }, {
+    "name" : "text_stats",
+    "written" : 34,
+    "actual" : 34,
+    "serializedSize" : 34,
+    "serializedPageSize" : 90034
+  }, {
+    "name" : "double_single",
+    "written" : 59,
+    "actual" : 59,
+    "serializedSize" : 59,
+    "serializedPageSize" : 67
+  }, {
+    "name" : "empty_page",
+    "written" : 1,
+    "actual" : 1,
+    "serializedSize" : 2,
+    "serializedPageSize" : 1
+  } ],
+  "chunk_headers" : [ {
+    "measurementID" : "s1",
+    "dataSize" : 100,
+    "dataType" : "INT32",
+    "compression" : "LZ4",
+    "encoding" : "TS_2DIFF",
+    "numOfPages" : 3,
+    "mask" : 0,
+    "chunkType" : 1,
+    "serializedSize" : 8
+  }, {
+    "measurementID" : "temperature",
+    "dataSize" : 20000,
+    "dataType" : "DOUBLE",
+    "compression" : "SNAPPY",
+    "encoding" : "GORILLA",
+    "numOfPages" : 1,
+    "mask" : 0,
+    "chunkType" : 5,
+    "serializedSize" : 19
+  }, {
+    "measurementID" : "",
+    "dataSize" : 77,
+    "dataType" : "VECTOR",
+    "compression" : "UNCOMPRESSED",
+    "encoding" : "PLAIN",
+    "numOfPages" : 2,
+    "mask" : 128,
+    "chunkType" : 129,
+    "serializedSize" : 6
+  }, {
+    "measurementID" : "传感器\uD83D\uDE80",
+    "dataSize" : 5,
+    "dataType" : "TEXT",
+    "compression" : "ZSTD",
+    "encoding" : "DICTIONARY",
+    "numOfPages" : 1,
+    "mask" : 64,
+    "chunkType" : 69,
+    "serializedSize" : 19
+  }, {
+    "measurementID" : "big",
+    "dataSize" : 2147483647,
+    "dataType" : "BOOLEAN",
+    "compression" : "GZIP",
+    "encoding" : "RLE",
+    "numOfPages" : 0,
+    "mask" : 0,
+    "chunkType" : 5,
+    "serializedSize" : 13
+  } ],
+  "chunk_group_headers" : [ {
+    "device" : "root.sg.d1",
+    "written" : 13,
+    "actual" : 13,
+    "serializedSize" : 14
+  }, {
+    "device" : "root.`a.b`.中文",
+    "written" : 20,
+    "actual" : 20,
+    "serializedSize" : 21
+  }, {
+    "device" : "t1|d1|null",
+    "written" : 8,
+    "actual" : 8,
+    "serializedSize" : 9
+  }, {
+    "device" : "t1|x|d1|null",
+    "written" : 10,
+    "actual" : 10,
+    "serializedSize" : 11
+  } ]
+}

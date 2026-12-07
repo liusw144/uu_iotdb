@@ -1,0 +1,10 @@
+CREATE USER tempuser 'temppw'
+CREATE USER tempuser2 'temppw2'
+GRANT ALL ON root.** TO USER tempuser WITH GRANT OPTION
+GRANT ALL ON root.** TO USER tempuser
+CREATE DATABASE root.a
+CREATE TIMESERIES root.a.b WITH DATATYPE=INT32,ENCODING=PLAIN
+INSERT INTO root.a(timestamp, b) VALUES (100, 100)
+SELECT * from root.a
+GRANT ALL ON root.** TO USER tempuser2
+GRANT ALL ON root.** TO USER tempuser2 WITH GRANT OPTION

@@ -1,0 +1,24 @@
+[package]
+name = "iotdb-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Diagnostic CLI tools for IoTDB Rust porting and verification"
+
+[features]
+default = []
+java-compat = ["tsfile/java-compat", "iotdb-common/java-compat", "iotdb-wal/java-compat", "iotdb-storage/java-compat"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+iotdb-common.workspace = true
+iotdb-storage.workspace = true
+iotdb-wal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tsfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

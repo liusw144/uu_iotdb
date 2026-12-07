@@ -1,0 +1,21 @@
+[package]
+name = "iotdb-plan-serde"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Write PlanNode WAL and RPC serialization compatible with Apache IoTDB 2.0.12"
+
+[features]
+default = []
+java-compat = ["tsfile/java-compat"]
+
+[dependencies]
+bytes.workspace = true
+iotdb-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tsfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

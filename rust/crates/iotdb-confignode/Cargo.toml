@@ -1,0 +1,23 @@
+[package]
+name = "iotdb-confignode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Apache IoTDB 2.0.12 Rust ConfigNode service (NodeManager, PartitionManager, ProcedureEngine)"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+iotdb-common.workspace = true
+iotdb-consensus.workspace = true
+parking_lot.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

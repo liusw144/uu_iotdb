@@ -1,0 +1,27 @@
+{
+  "version" : 4,
+  "devices" : [ {
+    "device" : "root.sg.d1",
+    "aligned" : false,
+    "series" : [ {
+      "measurement" : "s_f64",
+      "type" : "DOUBLE",
+      "encoding" : "GORILLA",
+      "compression" : "ZSTD",
+      "points" : [ [ 1, "1.5" ], [ 3, "-0.0" ], [ 5, "42.25" ] ]
+    }, {
+      "measurement" : "s_i32",
+      "type" : "INT32",
+      "encoding" : "RLE",
+      "compression" : "LZ4",
+      "points" : [ [ 1, 10 ], [ 2, 20 ], [ 5, -5 ] ]
+    }, {
+      "measurement" : "s_txt",
+      "type" : "TEXT",
+      "encoding" : "PLAIN",
+      "compression" : "SNAPPY",
+      "points" : [ [ 1, "hello" ], [ 4, "世界" ] ]
+    } ]
+  } ],
+  "tables" : [ ]
+}

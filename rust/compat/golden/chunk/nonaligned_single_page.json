@@ -1,0 +1,26 @@
+{
+    "points":  [
+                   [
+                       100,
+                       10
+                   ],
+                   [
+                       110,
+                       25
+                   ],
+                   [
+                       120,
+                       -7
+                   ],
+                   [
+                       130,
+                       42
+                   ]
+               ],
+    "max_points_in_page":  100,
+    "type":  "INT32",
+    "measurement":  "s_i32",
+    "aligned":  false,
+    "encoding":  "TS_2DIFF",
+    "compression":  "UNCOMPRESSED"
+}

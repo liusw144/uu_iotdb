@@ -1,0 +1,69 @@
+{
+  "version" : "V3",
+  "entries" : [ {
+    "memtable_id" : 0,
+    "node" : {
+      "kind" : "INSERT_ROW",
+      "device" : "root.waltest.d1",
+      "aligned" : false,
+      "time" : 1000,
+      "columns" : [ {
+        "name" : "s1",
+        "type" : "INT32",
+        "value" : 42
+      }, {
+        "name" : "s2",
+        "type" : "DOUBLE",
+        "value" : "3.5"
+      }, {
+        "name" : "s3",
+        "type" : "TEXT",
+        "value" : "hello"
+      } ]
+    }
+  }, {
+    "memtable_id" : -1,
+    "node" : {
+      "kind" : "CONTINUOUS_SAME_SEARCH_INDEX_SEPARATOR"
+    }
+  }, {
+    "memtable_id" : 0,
+    "node" : {
+      "kind" : "INSERT_ROW",
+      "device" : "root.waltest.d1",
+      "aligned" : false,
+      "time" : 2000,
+      "columns" : [ {
+        "name" : "s1",
+        "type" : "INT32",
+        "value" : 99
+      }, {
+        "name" : "s2",
+        "type" : "DOUBLE",
+        "value" : "-1.25"
+      }, {
+        "name" : "s3",
+        "type" : "TEXT",
+        "value" : "world"
+      } ]
+    }
+  }, {
+    "memtable_id" : -1,
+    "node" : {
+      "kind" : "CONTINUOUS_SAME_SEARCH_INDEX_SEPARATOR"
+    }
+  }, {
+    "memtable_id" : 0,
+    "node" : {
+      "kind" : "DELETE_DATA",
+      "paths" : [ "root.waltest.d1.s1" ],
+      "start_time" : 1000,
+      "end_time" : 1500
+    }
+  }, {
+    "memtable_id" : -1,
+    "node" : {
+      "kind" : "CONTINUOUS_SAME_SEARCH_INDEX_SEPARATOR"
+    }
+  } ]
+}

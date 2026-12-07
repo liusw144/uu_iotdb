@@ -1,0 +1,170 @@
+// Ported from: iotdb-core/datanode & tsfile diagnostic utilities
+//! Diagnostic CLI utilities (`tsfile-dump`, `wal-dump`, `storage-dump`, `upgrade-check`).
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "iotdb-tools",
+    version,
+    about = "IoTDB Rust diagnostic and compatibility tools"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Print baseline target versions
+    Info,
+    /// Dump a TsFile into canonical Section 7.2 JSON
+    TsfileDump {
+        /// Path to input .tsfile
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Optional output JSON path (prints to stdout if omitted)
+        #[arg(long = "out")]
+        output: Option<PathBuf>,
+    },
+    /// Dump a WAL (.wal) file into canonical JSON
+    WalDump {
+        /// Path to input .wal file
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Optional output JSON path (prints to stdout if omitted)
+        #[arg(long = "out")]
+        output: Option<PathBuf>,
+    },
+    /// Dump all data of a database from an IoTDB datanode directory into canonical JSON
+    StorageDump {
+        /// Path to IoTDB datanode directory (containing data/ and wal/)
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+        /// Database name (e.g. root.sg or mydb)
+        #[arg(long = "db")]
+        db: String,
+        /// Optional output JSON path (prints to stdout if omitted)
+        #[arg(long = "out")]
+        output: Option<PathBuf>,
+    },
+    /// Read-only in-place upgrade pre-flight compatibility check
+    UpgradeCheck {
+        /// Path to IoTDB data directory to inspect
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+        /// Optional output JSON path
+        #[arg(long = "out")]
+        output: Option<PathBuf>,
+    },
+    /// Backup metadata files for one-click rollback before in-place upgrade
+    BackupMetadata {
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+        #[arg(long = "backup-dir")]
+        backup_dir: PathBuf,
+    },
+    /// Restore metadata files from a rollback backup directory
+    RollbackMetadata {
+        #[arg(long = "backup-dir")]
+        backup_dir: PathBuf,
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+    },
+    /// Compare source and target cluster storage dumps for online migration verification
+    ClusterVerify {
+        #[arg(long = "source-dir")]
+        source_dir: PathBuf,
+        #[arg(long = "target-dir")]
+        target_dir: PathBuf,
+        #[arg(long = "db")]
+        db: String,
+        #[arg(long = "out")]
+        output: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Info => {
+            println!(
+                "IoTDB {} / TsFile {}",
+                iotdb_common::IOTDB_VERSION,
+                tsfile::tsfile_spec_version()
+            );
+        }
+        Commands::TsfileDump { input, output } => {
+            let reader = tsfile::reader::TsFileSequenceReader::open(&input)?;
+            let json_val = reader.dump_to_canonical_json()?;
+            write_json_output(&json_val, output)?;
+        }
+        Commands::WalDump { input, output } => {
+            let content = iotdb_wal::read_wal_file(&input)?;
+            let json_val = iotdb_wal::dump_wal_to_json(&content);
+            write_json_output(&json_val, output)?;
+        }
+        Commands::StorageDump {
+            data_dir,
+            db,
+            output,
+        } => {
+            let json_val = iotdb_storage::dump_database_storage(&data_dir, &db)?;
+            write_json_output(&json_val, output)?;
+        }
+        Commands::UpgradeCheck { data_dir, output } => {
+            let report = iotdb_tools::run_upgrade_check(&data_dir)?;
+            let json_val = serde_json::to_value(&report)?;
+            write_json_output(&json_val, output)?;
+            if !report.compatible {
+                std::process::exit(2);
+            }
+        }
+        Commands::BackupMetadata {
+            data_dir,
+            backup_dir,
+        } => {
+            let manifest = iotdb_tools::backup_metadata_for_rollback(&data_dir, &backup_dir)?;
+            println!("Backed up {} metadata files", manifest.files.len());
+        }
+        Commands::RollbackMetadata {
+            backup_dir,
+            data_dir,
+        } => {
+            let count = iotdb_tools::restore_metadata_from_backup(&backup_dir, &data_dir)?;
+            println!("Restored {count} metadata files");
+        }
+        Commands::ClusterVerify {
+            source_dir,
+            target_dir,
+            db,
+            output,
+        } => {
+            let report = iotdb_tools::verify_cluster_dumps(&source_dir, &target_dir, &db)?;
+            let json_val = serde_json::to_value(&report)?;
+            write_json_output(&json_val, output)?;
+            if !report.matched {
+                std::process::exit(2);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_json_output(json_val: &serde_json::Value, output: Option<PathBuf>) -> Result<()> {
+    let rendered = serde_json::to_string_pretty(json_val)?;
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(&out_path, rendered)?;
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
+}

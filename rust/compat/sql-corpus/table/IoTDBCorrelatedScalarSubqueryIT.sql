@@ -1,0 +1,13 @@
+select distinct s1 from table1 t1 where s1 >= (select max(s1) from table3 t3 where t1.s1 = t3.s1 and s1 = (select max(s1) from table1 t1_2 where t1_2.s1 = t3.s1))
+select distinct s1 from table1 t1 where s1 = (select max(s1) from table3 t3 where t1.s1 = t3.s1) and s1 = (select min(s1) from table3 t3 where t1.s1 = t3.s1)
+SELECT device_id, count(*) from table1 t1 group by device_id having count(*) + 35 = (SELECT max(s1) from table3 t3 where t3.device_id = t1.device_id)
+select s1 = (select max(s1) from table1 t1 where t1.s1 = t3.s1) from table3 t3 where exists(select s1 from table2 t2 where t2.s1 = t3.s1 - 25)
+select (select max(s1) from table1 t1 where t1.s1 = t3.s1) from table3 t3
+select s1 from table1 t1 where s1 > (select max(s1) from table3 t3 where t1.s1 > t3.s1)
+select s1 from table1 t1 where s1 > (select max(s1) from table3 t3 where t1.s1 >= t3.s1)
+select s1 from table1 t1 where s1 > (select max(s1) from table3 t3 where t1.s1 < t3.s1)
+select s1 from table1 t1 where s1 > (select max(s1) from table3 t3 where t1.s1 <= t3.s1)
+select s1 from table1 t1 where s1 > (select max(s1) from table3 t3 where t1.s1 != t3.s1)
+select s1 from table1 t1 where s1 > (select s1 from table3 t3 where t1.s1 = t3.s1 and s1 = (select s1 from table2 t2 where t2.s1 = t1.s1 limit 1) limit 1)
+select s1 from table3 t3 where 30 = t3.s1 and s1 > (select max(s1) from table2 t2 where t2.s1 = t3.s1 limit 2)
+select s1 from table1 t1 where s1 >= (select s1 from table3 t3 where t3.s1 = t1.s1)

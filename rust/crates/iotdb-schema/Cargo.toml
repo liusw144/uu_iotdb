@@ -1,0 +1,20 @@
+[package]
+name = "iotdb-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Apache IoTDB 2.0.12 tree-model SchemaEngine (MTree, TagManager, mlog/snapshot persistence)"
+
+[dependencies]
+iotdb-common = { workspace = true }
+tsfile = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

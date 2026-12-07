@@ -1,0 +1,27 @@
+{
+  "version" : 4,
+  "devices" : [ {
+    "device" : "root.sg.aligned_d1",
+    "aligned" : true,
+    "series" : [ {
+      "measurement" : "note",
+      "type" : "STRING",
+      "encoding" : "DICTIONARY",
+      "compression" : "ZSTD",
+      "points" : [ [ 10, "ok" ], [ 20, "warn" ], [ 30, "ok" ], [ 40, null ] ]
+    }, {
+      "measurement" : "status",
+      "type" : "BOOLEAN",
+      "encoding" : "RLE",
+      "compression" : "UNCOMPRESSED",
+      "points" : [ [ 10, true ], [ 20, false ], [ 30, null ], [ 40, true ] ]
+    }, {
+      "measurement" : "temp",
+      "type" : "FLOAT",
+      "encoding" : "GORILLA",
+      "compression" : "LZ4",
+      "points" : [ [ 10, "22.5" ], [ 20, null ], [ 30, "23.0" ], [ 40, "-0.0" ] ]
+    } ]
+  } ],
+  "tables" : [ ]
+}

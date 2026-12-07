@@ -1,0 +1,2 @@
+CREATE DATABASE test_read_tsfile
+USE test_read_tsfile

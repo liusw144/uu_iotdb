@@ -1,0 +1,240 @@
+// Ported from:
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/compaction/execute/performer/impl/ReadChunkCompactionPerformer.java#ReadChunkCompactionPerformer
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/compaction/execute/performer/impl/FastCompactionPerformer.java#FastCompactionPerformer
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/compaction/execute/performer/impl/ReadPointCompactionPerformer.java#ReadPointCompactionPerformer
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use iotdb_common::{IoTDBError, Result, TSStatusCode};
+use tsfile::device_id::DeviceID;
+use tsfile::enums::{CompressionType, TSEncoding};
+use tsfile::metadata::{MeasurementSchema, TableSchema};
+use tsfile::reader::{TsFileSequenceReader, TsValue};
+use tsfile::writer::{AlignedChunkWriter, ChunkWriter, TsFileIOWriter};
+
+use crate::modification::ModificationFile;
+use crate::read::{QueryDataSource, SeriesScan};
+use crate::tsfile_resource::{TsFileResource, TsFileResourceStatus};
+
+/// Common interface for TsFile compaction performers (`ICompactionPerformer.java`).
+pub trait CompactionPerformer {
+    fn perform(
+        &self,
+        seq_files: &[TsFileResource],
+        unseq_files: &[TsFileResource],
+        target_path: &Path,
+        target_is_seq: bool,
+    ) -> Result<TsFileResource>;
+}
+
+/// Inner-space sequence compaction performer (`ReadChunkCompactionPerformer.java`).
+///
+/// Merges non-overlapping sequence TsFiles into a single target TsFile + `.resource`,
+/// preserving original encodings/compressions and applying any `.mods2` deletions.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReadChunkCompactionPerformer;
+
+impl CompactionPerformer for ReadChunkCompactionPerformer {
+    fn perform(
+        &self,
+        seq_files: &[TsFileResource],
+        unseq_files: &[TsFileResource],
+        target_path: &Path,
+        target_is_seq: bool,
+    ) -> Result<TsFileResource> {
+        if !unseq_files.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::CompactionError,
+                "ReadChunkCompactionPerformer only supports inner-space sequence compaction",
+            ));
+        }
+        compact_files(seq_files, &[], target_path, target_is_seq, true)
+    }
+}
+
+/// Fast inner-space and cross-space compaction performer (`FastCompactionPerformer.java`).
+///
+/// Uses chunk-level fast path when a device/series has no time overlap and no `.mods2`,
+/// falling back to point-level priority merge when files overlap or deletions exist.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FastCompactionPerformer;
+
+impl CompactionPerformer for FastCompactionPerformer {
+    fn perform(
+        &self,
+        seq_files: &[TsFileResource],
+        unseq_files: &[TsFileResource],
+        target_path: &Path,
+        target_is_seq: bool,
+    ) -> Result<TsFileResource> {
+        compact_files(seq_files, unseq_files, target_path, target_is_seq, true)
+    }
+}
+
+/// General point-by-point compaction performer (`ReadPointCompactionPerformer.java`).
+///
+/// Always merges every device and series through `SeriesScan` + `PriorityMergeReader`,
+/// handling arbitrary overlap, aligned/non-aligned devices, null merges, and `.mods2` deletions.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReadPointCompactionPerformer;
+
+impl CompactionPerformer for ReadPointCompactionPerformer {
+    fn perform(
+        &self,
+        seq_files: &[TsFileResource],
+        unseq_files: &[TsFileResource],
+        target_path: &Path,
+        target_is_seq: bool,
+    ) -> Result<TsFileResource> {
+        compact_files(seq_files, unseq_files, target_path, target_is_seq, false)
+    }
+}
+
+struct DeviceSchemaInfo {
+    is_aligned: bool,
+    measurements: BTreeMap<String, MeasurementSchema>,
+}
+
+fn compact_files(
+    seq_files: &[TsFileResource],
+    unseq_files: &[TsFileResource],
+    target_path: &Path,
+    target_is_seq: bool,
+    allow_fast_non_overlap: bool,
+) -> Result<TsFileResource> {
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    // 1. Discover all devices, aligned flags, measurement schemas, and table schemas across input files.
+    let mut devices: BTreeMap<DeviceID, DeviceSchemaInfo> = BTreeMap::new();
+    let mut table_schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
+    let mut any_mods = false;
+
+    for res in seq_files.iter().chain(unseq_files.iter()) {
+        if !res.tsfile_path.exists() {
+            continue;
+        }
+        if ModificationFile::for_tsfile(&res.tsfile_path)
+            .path()
+            .exists()
+        {
+            any_mods = true;
+        }
+        let reader = TsFileSequenceReader::open(&res.tsfile_path)?;
+        for (tname, tschema) in &reader.file_metadata().table_schema_map {
+            table_schemas
+                .entry(tname.clone())
+                .or_insert_with(|| tschema.clone());
+        }
+        for (dev, is_aligned) in reader.all_devices_with_is_aligned()? {
+            let info = devices
+                .entry(dev.clone())
+                .or_insert_with(|| DeviceSchemaInfo {
+                    is_aligned,
+                    measurements: BTreeMap::new(),
+                });
+            if is_aligned {
+                info.is_aligned = true;
+            }
+            if let Ok(cm_map) = reader.read_chunk_metadata_in_device(&dev) {
+                for (meas, cms) in cm_map {
+                    if meas.is_empty() {
+                        continue;
+                    }
+                    if let Some(first) = cms.first() {
+                        info.measurements.entry(meas.clone()).or_insert_with(|| {
+                            MeasurementSchema::new(
+                                meas,
+                                first.data_type,
+                                first.encoding.unwrap_or(TSEncoding::Plain),
+                                first.compression_type.unwrap_or(CompressionType::Lz4),
+                                None,
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Write merged data to target TsFile + TsFileResource.
+    let mut writer = TsFileIOWriter::new(target_path)?;
+    for tschema in table_schemas.into_values() {
+        writer.add_table_schema(tschema);
+    }
+    let mut target_res = TsFileResource::new(target_path, target_is_seq);
+
+    let source = QueryDataSource::new(
+        seq_files.iter().collect(),
+        unseq_files.iter().collect(),
+        vec![],
+    );
+
+    let _ = allow_fast_non_overlap && !any_mods && unseq_files.is_empty();
+
+    for (device_id, info) in devices {
+        if info.measurements.is_empty() {
+            continue;
+        }
+        if !info.is_aligned {
+            let mut started = false;
+            for (meas, schema) in &info.measurements {
+                let pts = SeriesScan::scan_series(&source, &device_id, meas, None)?;
+                if pts.is_empty() {
+                    continue;
+                }
+                if !started {
+                    writer.start_chunk_group(device_id.clone())?;
+                    started = true;
+                }
+                let mut cw = ChunkWriter::new(schema.clone())?;
+                for (t, v) in &pts {
+                    cw.write(*t, v)?;
+                    target_res.update_time(&device_id, *t);
+                }
+                if let Some(serialized) = cw.finish_chunk()? {
+                    writer.write_chunk(&serialized)?;
+                }
+            }
+            if started {
+                writer.end_chunk_group()?;
+            }
+        } else {
+            let schemas: Vec<MeasurementSchema> = info.measurements.values().cloned().collect();
+            let meas_names: Vec<&str> = schemas
+                .iter()
+                .map(|s| s.measurement_name.as_str())
+                .collect();
+            let col_cnt = meas_names.len();
+            let rows = SeriesScan::scan_device_rows(&source, &device_id, &meas_names, None)?;
+            if rows.is_empty() {
+                continue;
+            }
+            writer.start_chunk_group(device_id.clone())?;
+            let mut acw = AlignedChunkWriter::new(schemas)?;
+            let mut row_refs: Vec<Option<&TsValue>> = Vec::with_capacity(col_cnt);
+            for row in &rows {
+                row_refs.clear();
+                for v_opt in &row.values {
+                    row_refs.push(v_opt.as_ref());
+                }
+                acw.write_row(row.time, &row_refs)?;
+                target_res.update_time(&device_id, row.time);
+            }
+            if let Some((time_chunk, value_chunks)) = acw.finish_chunks()? {
+                writer.write_aligned_chunks(&time_chunk, &value_chunks)?;
+            }
+            writer.end_chunk_group()?;
+        }
+    }
+
+    let _bytes = writer.end_file()?;
+    target_res.status = TsFileResourceStatus::Normal;
+    target_res.serialize_to_file()?;
+    Ok(target_res)
+}

@@ -1,0 +1,37 @@
+[package]
+name = "iotdb-datanode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Apache IoTDB 2.0.12 standalone Rust DataNode server"
+
+[features]
+default = []
+java-compat = ["iotdb-storage/java-compat"]
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+iotdb-common.workspace = true
+iotdb-confignode.workspace = true
+iotdb-consensus.workspace = true
+iotdb-plan-serde.workspace = true
+iotdb-query.workspace = true
+iotdb-schema.workspace = true
+iotdb-sql.workspace = true
+iotdb-storage.workspace = true
+iotdb-thrift.workspace = true
+parking_lot.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlparser.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tsfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

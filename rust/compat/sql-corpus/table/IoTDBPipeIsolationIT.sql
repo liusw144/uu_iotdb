@@ -1,0 +1,4 @@
+stop pipe legacy_same_name_pipe
+drop pipe legacy_same_name_pipe
+start pipe legacy_same_name_pipe
+drop pipe legacy_same_name_pipe

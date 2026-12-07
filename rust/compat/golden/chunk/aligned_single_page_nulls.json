@@ -1,0 +1,58 @@
+{
+    "aligned":  true,
+    "schemas":  [
+                    {
+                        "compression":  "UNCOMPRESSED",
+                        "measurement":  "temp",
+                        "encoding":  "GORILLA",
+                        "type":  "FLOAT"
+                    },
+                    {
+                        "compression":  "UNCOMPRESSED",
+                        "measurement":  "note",
+                        "encoding":  "PLAIN",
+                        "type":  "STRING"
+                    },
+                    {
+                        "compression":  "UNCOMPRESSED",
+                        "measurement":  "flag",
+                        "encoding":  "RLE",
+                        "type":  "BOOLEAN"
+                    }
+                ],
+    "rows":  [
+                 [
+                     10,
+                     [
+                         "22.5",
+                         "ok",
+                         true
+                     ]
+                 ],
+                 [
+                     20,
+                     [
+                         null,
+                         "warn",
+                         false
+                     ]
+                 ],
+                 [
+                     30,
+                     [
+                         "23.0",
+                         "ok",
+                         null
+                     ]
+                 ],
+                 [
+                     40,
+                     [
+                         "-0.0",
+                         null,
+                         true
+                     ]
+                 ]
+             ],
+    "max_points_in_page":  100
+}

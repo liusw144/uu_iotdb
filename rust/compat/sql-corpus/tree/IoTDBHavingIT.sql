@@ -1,0 +1,61 @@
+CREATE DATABASE root.test
+CREATE TIMESERIES root.test.sg1.s1 WITH DATATYPE=BOOLEAN, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg1.s2 WITH DATATYPE=INT32, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg1.s3 WITH DATATYPE=DOUBLE, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg1.s4 WITH DATATYPE=INT32, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg2.s1 WITH DATATYPE=BOOLEAN, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg2.s2 WITH DATATYPE=INT32, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg2.s3 WITH DATATYPE=DOUBLE, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg2.s4 WITH DATATYPE=INT32, ENCODING=PLAIN
+CREATE ALIGNED TIMESERIES root.test.sg3(s5 INT32, s6 BOOLEAN, s7 DOUBLE, s8 INT32)
+CREATE TIMESERIES root.test.sg5.s1 WITH DATATYPE=BOOLEAN, ENCODING=PLAIN
+CREATE TIMESERIES root.test.sg5.s9 WITH DATATYPE=INT32, ENCODING=PLAIN
+INSERT INTO root.test.sg1(timestamp,s1,s2, s3, s4) values(1, true, 1, 1.0, 1)
+INSERT INTO root.test.sg2(timestamp,s1,s2, s3, s4) values(1, false, 1, 1.0, 1)
+INSERT INTO root.test.sg1(timestamp, s2) values(2, 2)
+INSERT INTO root.test.sg1(timestamp, s3) values(2, 2.0)
+INSERT INTO root.test.sg1(timestamp, s4) values(2, 2)
+INSERT INTO root.test.sg2(timestamp,s1,s2, s3, s4) values(2, true, 2, 2.0, 2)
+flush
+INSERT INTO root.test.sg1(timestamp, s1) values(3, false)
+INSERT INTO root.test.sg1(timestamp, s2) values(5, 5)
+INSERT INTO root.test.sg1(timestamp, s3) values(5, 5.0)
+INSERT INTO root.test.sg1(timestamp, s4) values(5, 5)
+INSERT INTO root.test.sg2(timestamp, s2) values(5, 5)
+INSERT INTO root.test.sg2(timestamp, s3) values(5, 5.0)
+INSERT INTO root.test.sg2(timestamp, s4) values(5, 5)
+flush
+INSERT INTO root.test.sg1(timestamp,s1,s2, s3, s4) values(6, true, 6, 6.0, 6)
+INSERT INTO root.test.sg2(timestamp,s1,s2, s3, s4) values(6, true, 6, 6.0, 6)
+INSERT INTO root.test.sg1(timestamp, s1) values(7, true)
+INSERT INTO root.test.sg1(timestamp, s3) values(7, 7.0)
+INSERT INTO root.test.sg2(timestamp,s1,s2, s3) values(7, true, 7, 7.0)
+flush
+INSERT INTO root.test.sg1(timestamp, s1) values(8, true)
+INSERT INTO root.test.sg1(timestamp, s2) values(8, 8)
+INSERT INTO root.test.sg1(timestamp, s3) values(8, 8.0)
+INSERT INTO root.test.sg2(timestamp, s3) values(8, 8.0)
+INSERT INTO root.test.sg1(timestamp,s1,s2, s3, s4) values(9, false, 9, 9.0, 9)
+INSERT INTO root.test.sg2(timestamp, s1) values(9, true)
+flush
+INSERT INTO root.test.sg2(timestamp, s2) values(9, 9)
+INSERT INTO root.test.sg2(timestamp, s4) values(9, 9)
+INSERT INTO root.test.sg1(timestamp,s1,s2, s3, s4) values(10, true, 10, 10.0, 10)
+INSERT INTO root.test.sg2(timestamp,s1,s2, s3, s4) values(10, true, 10, 10.0, 10)
+flush
+INSERT INTO root.test.sg3(time, s5, s6, s7, s8) aligned values(1, 1, true, 1.0, 1)
+INSERT INTO root.test.sg3(time, s6, s7, s8) aligned values(2, false, 2.0, 2)
+INSERT INTO root.test.sg3(time, s5, s7, s8) aligned values(3, 3, 3.0, 3)
+INSERT INTO root.test.sg3(time, s5) aligned values(5, 5)
+INSERT INTO root.test.sg3(time, s5, s8) aligned values(6, 6, 6)
+INSERT INTO root.test.sg3(time, s6) aligned values(7, true)
+INSERT INTO root.test.sg3(time, s5, s7) aligned values(8, 8, 8.0)
+INSERT INTO root.test.sg3(time, s5, s7, s8) aligned values(9, 9, 9.0, 9)
+INSERT INTO root.test.sg3(time, s7, s8) aligned values(10, 10.0, 10)
+INSERT INTO root.test.sg5(timestamp, s1, s9) values(1, true, 1)
+flush
+CREATE TIMESERIES root.test1.d1.code TEXT
+CREATE TIMESERIES root.test1.d1.tem INT32
+INSERT INTO root.test1.d1(timestamp, code, tem) values(1, '123', 345)
+select count(s1), count(s2), sum(s3) from root.** GROUP BY level=1 Having sum(s3) > 80
+select count(s1), count(s2), sum(s3) from root.** GROUP BY level=1 Having sum(s3) > 90

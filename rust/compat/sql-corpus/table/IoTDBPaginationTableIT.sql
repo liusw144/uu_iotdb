@@ -1,0 +1,58 @@
+CREATE DATABASE test
+USE test
+CREATE TABLE vehicle(device STRING TAG, s0 INT32 FIELD, s1 INT64 FIELD, s2 FLOAT FIELD)
+insert into vehicle(time,device,s0) values(1,'d1',101)
+insert into vehicle(time,device,s0) values(2,'d1',198)
+insert into vehicle(time,device,s0) values(100,'d1',99)
+insert into vehicle(time,device,s0) values(101,'d1',99)
+insert into vehicle(time,device,s0) values(102,'d1',80)
+insert into vehicle(time,device,s0) values(103,'d1',99)
+insert into vehicle(time,device,s0) values(104,'d1',90)
+insert into vehicle(time,device,s0) values(105,'d1',99)
+insert into vehicle(time,device,s0) values(106,'d1',99)
+insert into vehicle(time,device,s0) values(2,'d1',10000)
+insert into vehicle(time,device,s0) values(50,'d1',10000)
+insert into vehicle(time,device,s0) values(1000,'d1',22222)
+insert into vehicle(time,device,s1) values(1,'d1',1101)
+insert into vehicle(time,device,s1) values(2,'d1',198)
+insert into vehicle(time,device,s1) values(100,'d1',199)
+insert into vehicle(time,device,s1) values(101,'d1',199)
+insert into vehicle(time,device,s1) values(102,'d1',180)
+insert into vehicle(time,device,s1) values(103,'d1',199)
+insert into vehicle(time,device,s1) values(104,'d1',190)
+insert into vehicle(time,device,s1) values(105,'d1',199)
+insert into vehicle(time,device,s1) values(2,'d1',40000)
+insert into vehicle(time,device,s1) values(50,'d1',50000)
+insert into vehicle(time,device,s1) values(1000,'d1',55555)
+insert into vehicle(time,device,s2) values(1000,'d1',55555)
+insert into vehicle(time,device,s2) values(2,'d1',2.22)
+insert into vehicle(time,device,s2) values(3,'d1',3.33)
+insert into vehicle(time,device,s2) values(4,'d1',4.44)
+insert into vehicle(time,device,s2) values(102,'d1',10.00)
+insert into vehicle(time,device,s2) values(105,'d1',11.11)
+insert into vehicle(time,device,s2) values(1000,'d1',1000.11)
+insert into vehicle(time,device,s1) values(2000-01-01T08:00:00+08:00, 'd1',100)
+CREATE TABLE db(device STRING TAG, s1 INT32 FIELD)
+insert into db(time,device,s1) values(0,'d1', 0)
+insert into db(time,device,s1) values(1,'d1', 1)
+insert into db(time,device,s1) values(2,'d1', 2)
+insert into db(time,device,s1) values(3,'d1', 3)
+insert into db(time,device,s1) values(4,'d1', 4)
+insert into db(time,device,s1) values(5,'d1', 5)
+insert into db(time,device,s1) values(6,'d1', 6)
+insert into db(time,device,s1) values(7,'d1', 7)
+insert into db(time,device,s1) values(8,'d1', 8)
+insert into db(time,device,s1) values(9,'d1', 9)
+insert into db(time,device,s1) values(10,'d1', 10)
+insert into db(time,device,s1) values(11,'d1', 11)
+insert into db(time,device,s1) values(12,'d1', 12)
+insert into db(time,device,s1) values(13,'d1', 13)
+insert into db(time,device,s1) values(14,'d1', 14)
+SELECT time,s1 FROM vehicle WHERE time<200 limit 3
+SELECT time,s0 FROM vehicle WHERE s1 > 190 limit 3
+SELECT time,s1,s2 FROM vehicle WHERE s1 > 190 or s2 < 10.0 offset 2 limit 3
+SELECT time,s2 FROM vehicle WHERE s1 > 190 or s2 < 10.0 offset 1 limit 3
+select s1 from db where time > 1 offset 1 limit 1
+select s1 from db where time > 1 offset 3 limit 1
+select s1 from db where time > 1 offset 5 limit 1
+select s1 from db where time > 1 offset 10 limit 1
