@@ -1,5 +1,11 @@
 # UU-IoTDB — Independent Rust Implementation Compatible with Apache IoTDB® 2.0.12
 
+[![Rust CI](https://github.com/liusw144/uu_iotdb/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/liusw144/uu_iotdb/actions/workflows/rust-ci.yml)
+[![Release](https://img.shields.io/github/v/release/liusw144/uu_iotdb)](https://github.com/liusw144/uu_iotdb/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Linux%20x64%20%7C%20ARM64%20%7C%20RISC--V%2064-brightgreen.svg)](https://github.com/liusw144/uu_iotdb/releases)
+
 > **非官方实现与商标声明（Disclaimer）**：本项目（**UU-IoTDB**）是一个独立的开源 Rust 时序数据库实现，兼容 Apache IoTDB® 2.0.12 与 Apache TsFile™ 2.5.0 的存储格式与通信协议，**与 Apache Software Foundation（ASF）无任何官方隶属、赞助或背书关系**。`Apache®`、`Apache IoTDB®`、`IoTDB` 与 `TsFile` 均为 Apache Software Foundation 在美国及/或其他国家的注册商标或商标。
 
 **UU-IoTDB** 是基于 Rust 独立重构的高性能时序数据库实现，**零 JRE 依赖**，与 Apache IoTDB 2.0.12 在 **TsFile 2.5.0（v3/v4）存储格式、WAL/Mods 文件、Thrift RPC（Binary & Compact）、REST OpenAPI（v1/v2/Table v1）、MQTT 3.1.1、Pipe 跨语言同步协议与 RBAC MD5 认证**上保持高度兼容。
