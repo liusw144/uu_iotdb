@@ -66,6 +66,7 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_ansi(!cfg!(windows))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -120,7 +121,6 @@ async fn main() -> Result<()> {
         let m_listener = TcpListener::bind(&m_addr).await?;
         let metrics = Arc::new(MetricsRegistry::from_server(Arc::clone(&server)));
         let m_rx = rx.clone();
-        info!("Prometheus metrics & health probes listening on http://{m_addr}/metrics");
         tokio::spawn(async move {
             let _ = metrics.serve(m_listener, m_rx).await;
         });
