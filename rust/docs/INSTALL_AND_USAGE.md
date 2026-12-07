@@ -16,6 +16,7 @@
 - **双模型存储与查询**：完整支持 **表模型（Table Model，基于 Apache DataFusion 46）** 与 **树模型（Tree Model，Arena 索引 MTree + `ALIGN BY DEVICE` / `GROUP BY` / 事件窗口 / `FILL` / `SELECT LAST` / `SELECT INTO` / Schema Template）**。
 - **分布式集群架构**：内置 `iotdb-confignode`（Raft 元数据共识、心跳探活、BKDR/时间分区、贪心均衡、可恢复 `ProcedureExecutor`）与 `iotdb-datanode`（`IoTConsensus` 多副本复制、集群缓存同步、流式 `UnionExec` 分布式查询）。
 - **生态与接入协议**：支持官方 Java JDBC / Session 客户端直连（Thrift Binary & Compact）、REST API（`/ping`、`/rest/v1/*`、`/rest/v2/*`、`/rest/table/v1/*`）、内嵌 MQTT 3.1.1 Broker、Prometheus `/metrics`、RBAC 双模型权限控制、UDF / `library-udf`、Trigger、Pipe 跨语言同步、Subscription 数据订阅、AINode 对接、`LOAD TsFile` 与 CSV 导入导出。
+- **跨架构原生支持（x86_64 / ARM64 / RISC-V 64）**：13 个 Rust crate 零 `unsafe`、零手写汇编与架构硬编码，原生支持 `x86_64`、`aarch64` 与 **RISC-V 64 位（`riscv64gc-unknown-linux-gnu`）**，不依赖 JRE 即可在 RISC-V 服务器/边缘网关上运行。
 - **平滑升级与迁移工具**：提供 `iotdb-tools`（`upgrade-check` 只读预检、`backup-metadata`/`rollback-metadata` 一键回退、`cluster-verify` 零差异核对、`tsfile-dump`/`wal-dump`/`storage-dump`）。
 
 ---
@@ -92,7 +93,51 @@ sudo cp iotdb-core/node-commons/src/assembly/resources/conf/iotdb-system.propert
 
 ---
 
-### 3. Docker 容器化部署（Linux x86_64 / ARM64）
+### 3. RISC-V（`riscv64`）架构支持与构建指南
+
+#### 3.1 兼容性评估结论
+- **RISC-V 64 位 Linux（`riscv64gc-unknown-linux-gnu`）**：**✅ 原生支持**
+  - **自研代码层**：全工作区 13 个 crate 均为纯安全 Rust（0 `unsafe`、0 内联汇编、0 `target_arch` 平台限制），所有二进制序列化（TsFile / WAL / PlanNode / Thrift / MTree）均采用显式大小端编码，天然适配 64 位小端 RISC-V 架构。
+  - **核心依赖层**：`arrow 54`、`datafusion 46`、`tokio`、`redb`、`flate2(miniz_oxide)`、`lz4_flex`、`snap` 均为纯 Rust 可移植实现；仅有的 3 个 C/汇编底层依赖——`zstd-sys`（纯 C99）、`lzma-sys`（纯 C99）与 `psm 0.1.32`（内置 `riscv64.s` 栈切换支持）——均完整支持 `riscv64gc-unknown-linux-gnu`；且项目**无 `ring` / `openssl-sys` / `rocksdb-sys`** 等难移植本地依赖。
+  - **零 JRE 运行优势**：边缘侧 RISC-V 设备无需部署 JVM 即可直接运行完整数据库（若需加载外部 Java UDF/Trigger JAR，可另行安装 OpenJDK 17+ RISC-V 版）。
+- **RISC-V 32 位（`riscv32*`）**：**❌ 不支持**（`tokio` / `redb` / `arrow` 依赖 64 位地址空间与 64 位原子指令）。
+
+#### 3.2 在 RISC-V 64 Linux 真机上原生构建
+在已安装 Ubuntu / Debian / openEuler RISC-V 64 系统的主机或开发板上直接执行：
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config cmake git curl ca-certificates
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+
+git clone https://github.com/liusw144/uu_iotdb.git
+cd uu_iotdb
+cargo build --manifest-path rust/Cargo.toml --release \
+  -p iotdb-datanode -p iotdb-confignode -p iotdb-tools
+```
+
+#### 3.3 在 x86_64 Linux 主机上交叉编译到 `riscv64gc-unknown-linux-gnu`
+```bash
+# 1. 安装 RISC-V 交叉编译工具链与 Rust target
+sudo apt-get update
+sudo apt-get install -y gcc-riscv64-linux-gnu g++-riscv64-linux-gnu pkg-config cmake
+rustup target add riscv64gc-unknown-linux-gnu
+
+# 2. 指定链接器与 C 编译器交叉构建
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc
+export CC_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-gcc
+export AR_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-ar
+
+cargo build --manifest-path rust/Cargo.toml --release \
+  --target riscv64gc-unknown-linux-gnu \
+  -p iotdb-datanode -p iotdb-confignode -p iotdb-tools
+
+# 产物位于 rust/target/riscv64gc-unknown-linux-gnu/release/
+```
+
+---
+
+### 4. Docker 容器化部署（Linux x86_64 / ARM64 / RISC-V 64）
 
 ```bash
 # 构建多阶段精简镜像（零 JRE 依赖）
