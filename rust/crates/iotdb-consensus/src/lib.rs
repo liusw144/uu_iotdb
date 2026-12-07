@@ -12,7 +12,7 @@ pub use iot::{
 };
 pub use raft::{
     InMemoryRaftRouter, RaftLogEntry, RaftLogPayload, RaftNode, RaftRole, RaftRpcRequest,
-    RaftRpcResponse, RaftTransport, TcpRaftServer,
+    RaftRpcResponse, RaftTransport, TcpRaftServer, TcpRaftTransport,
 };
 pub use simple::SimpleConsensus;
 pub use traits::{Consensus, StateMachine, StateMachineRegistry};

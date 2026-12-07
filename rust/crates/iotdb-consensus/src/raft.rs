@@ -856,6 +856,8 @@ impl RaftTransport for InMemoryRaftRouter {
     }
 }
 
+const MAX_RAFT_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 /// Real TCP length-prefixed JSON transport for multi-process Raft clusters.
 pub struct TcpRaftServer;
 
@@ -874,15 +876,30 @@ impl TcpRaftServer {
                 }
                 res = listener.accept() => {
                     let (mut stream, _) = res?;
+                    let _ = stream.set_nodelay(true);
                     let n = Arc::clone(&node);
                     tokio::spawn(async move {
+                        let io_timeout = std::time::Duration::from_secs(10);
                         let mut len_buf = [0u8; 4];
-                        if stream.read_exact(&mut len_buf).await.is_err() {
+                        if tokio::time::timeout(io_timeout, stream.read_exact(&mut len_buf))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_none()
+                        {
                             return;
                         }
                         let len = u32::from_be_bytes(len_buf) as usize;
+                        if len == 0 || len > MAX_RAFT_FRAME_BYTES {
+                            return;
+                        }
                         let mut buf = vec![0u8; len];
-                        if stream.read_exact(&mut buf).await.is_err() {
+                        if tokio::time::timeout(io_timeout, stream.read_exact(&mut buf))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_none()
+                        {
                             return;
                         }
                         if let Ok(req) = serde_json::from_slice::<RaftRpcRequest>(&buf) {
@@ -890,6 +907,7 @@ impl TcpRaftServer {
                                 if let Ok(out) = serde_json::to_vec(&resp) {
                                     let _ = stream.write_all(&(out.len() as u32).to_be_bytes()).await;
                                     let _ = stream.write_all(&out).await;
+                                    let _ = stream.flush().await;
                                 }
                             }
                         }
@@ -902,16 +920,122 @@ impl TcpRaftServer {
 
     pub async fn send_once(addr: &str, req: &RaftRpcRequest) -> Result<RaftRpcResponse> {
         let mut stream = TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
         let payload = serde_json::to_vec(req).map_err(json_err)?;
         stream
             .write_all(&(payload.len() as u32).to_be_bytes())
             .await?;
         stream.write_all(&payload).await?;
+        stream.flush().await?;
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
         let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_RAFT_FRAME_BYTES {
+            return Err(IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("invalid raft response frame size {len}"),
+            ));
+        }
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf).await?;
+        serde_json::from_slice(&buf).map_err(json_err)
+    }
+}
+
+/// Real TCP [`RaftTransport`] implementation connecting peer IDs to `SocketAddr` endpoints
+/// with bounded connect/read/write timeouts (safe to call from sync or async contexts).
+pub struct TcpRaftTransport {
+    peers: RwLock<HashMap<i32, std::net::SocketAddr>>,
+    timeout: std::time::Duration,
+}
+
+impl Default for TcpRaftTransport {
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(2))
+    }
+}
+
+impl TcpRaftTransport {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            peers: RwLock::new(HashMap::new()),
+            timeout,
+        }
+    }
+
+    pub fn register_peer(&self, node_id: i32, addr: std::net::SocketAddr) {
+        self.peers.write().insert(node_id, addr);
+    }
+
+    pub fn unregister_peer(&self, node_id: i32) {
+        self.peers.write().remove(&node_id);
+    }
+}
+
+impl RaftTransport for TcpRaftTransport {
+    fn send(&self, _from: i32, to: i32, req: RaftRpcRequest) -> Result<RaftRpcResponse> {
+        use std::io::{Read, Write};
+
+        let addr = *self.peers.read().get(&to).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("no TCP endpoint registered for Raft peer {to}"),
+            )
+        })?;
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&addr, self.timeout).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("connect Raft peer {to} ({addr}): {e}"),
+                )
+            })?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+
+        let payload = serde_json::to_vec(&req).map_err(json_err)?;
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("write len to Raft peer {to}: {e}"),
+                )
+            })?;
+        stream.write_all(&payload).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("write payload to Raft peer {to}: {e}"),
+            )
+        })?;
+        stream.flush().map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("flush to Raft peer {to}: {e}"),
+            )
+        })?;
+
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("read reply len from Raft peer {to}: {e}"),
+            )
+        })?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_RAFT_FRAME_BYTES {
+            return Err(IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("invalid Raft reply frame length {len} from peer {to}"),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("read reply body from Raft peer {to}: {e}"),
+            )
+        })?;
         serde_json::from_slice(&buf).map_err(json_err)
     }
 }
