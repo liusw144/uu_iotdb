@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "uu-iotdb"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["uu-iotdb:9091"]
+        labels:
+          service: "uu-iotdb-datanode"

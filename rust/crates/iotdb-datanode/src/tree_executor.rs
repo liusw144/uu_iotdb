@@ -211,11 +211,13 @@ fn execute_tree_statement_inner(
             Ok(ok_empty_resp())
         }
         TreeStatement::Flush { .. } => {
+            auth.check_system_privilege(user, SystemPrivilege::Maintain)?;
             storage.flush_all()?;
+            schema.snapshot()?;
             Ok(ok_empty_resp())
         }
         TreeStatement::AdminCommand { verb, rest } => {
-            execute_rbac_admin_sql(verb, rest, user, auth)
+            execute_rbac_admin_sql(verb, rest, user, auth, storage)
         }
         _ => {
             execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
@@ -224,19 +226,37 @@ fn execute_tree_statement_inner(
     }
 }
 
-/// Executes RBAC administrative SQL commands (`CREATE/DROP USER`, `CREATE/DROP ROLE`,
-/// `GRANT USER <u > <priv> ON <path>`, `LIST USER`, `LIST ROLE`).
+/// Executes RBAC and system administrative SQL commands (`CREATE/DROP USER`,
+/// `CREATE/DROP ROLE`, `GRANT <priv> ON <path> TO USER <u>`, `LIST USER`, `LIST ROLE`,
+/// `SET SYSTEM TO READONLY`, `SET SYSTEM TO RUNNING`).
 fn execute_rbac_admin_sql(
     verb: &str,
     rest: &str,
     caller: &str,
     auth: &Authorizer,
+    storage: &StorageEngine,
 ) -> Result<TsExecuteStatementResp> {
     let tokens: Vec<String> = rest
         .split_whitespace()
         .map(|t| t.trim_matches('\'').trim_matches('"').to_string())
         .collect();
     let v = verb.to_ascii_uppercase();
+
+    if v == "SET"
+        && tokens.len() >= 3
+        && tokens[0].eq_ignore_ascii_case("SYSTEM")
+        && tokens[1].eq_ignore_ascii_case("TO")
+    {
+        auth.check_system_privilege(caller, SystemPrivilege::Maintain)?;
+        if tokens[2].eq_ignore_ascii_case("READONLY") {
+            storage.set_read_only(true);
+            return Ok(ok_empty_resp());
+        }
+        if tokens[2].eq_ignore_ascii_case("RUNNING") {
+            storage.set_read_only(false);
+            return Ok(ok_empty_resp());
+        }
+    }
 
     if v == "CREATE"
         && tokens

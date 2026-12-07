@@ -1,0 +1,49 @@
+services:
+  uu-iotdb:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: uu-iotdb:0.1.0
+    container_name: uu-iotdb-datanode
+    restart: unless-stopped
+    command:
+      - "--host=0.0.0.0"
+      - "--port=6667"
+      - "--rest-port=18080"
+      - "--mqtt-port=1883"
+      - "--metrics-port=9091"
+      - "--data-dir=/var/lib/uu-iotdb"
+      - "--flush-interval-secs=30"
+      - "--memory-budget-mb=2048"
+      - "--max-connections=1024"
+      - "--idle-timeout-secs=300"
+      - "--disk-min-free-mb=512"
+    ports:
+      - "6667:6667"   # Thrift RPC (Apache IoTDB 2.0.12 compatible)
+      - "18080:18080" # OpenAPI REST v1/v2/Table v1
+      - "1883:1883"   # Embedded MQTT 3.1.1 broker
+      - "9091:9091"   # Prometheus /metrics + /healthz + /readyz
+    volumes:
+      - uu_iotdb_data:/var/lib/uu-iotdb
+    environment:
+      - RUST_LOG=info
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9091/readyz | grep -q ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: uu-iotdb-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - uu-iotdb
+
+volumes:
+  uu_iotdb_data:

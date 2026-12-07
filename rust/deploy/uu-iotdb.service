@@ -1,0 +1,37 @@
+[Unit]
+Description=UU-IoTDB Rust Time-Series Database DataNode
+Documentation=https://github.com/liusw144/uu_iotdb
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=iotdb
+Group=iotdb
+ExecStart=/usr/local/bin/iotdb-datanode \
+    --host=0.0.0.0 \
+    --port=6667 \
+    --rest-port=18080 \
+    --mqtt-port=1883 \
+    --metrics-port=9091 \
+    --data-dir=/var/lib/uu-iotdb \
+    --flush-interval-secs=30 \
+    --memory-budget-mb=4096 \
+    --max-connections=2048 \
+    --idle-timeout-secs=300 \
+    --disk-min-free-mb=1024
+Environment=RUST_LOG=info
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/uu-iotdb
+
+[Install]
+WantedBy=multi-user.target

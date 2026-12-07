@@ -620,7 +620,7 @@ impl ClientRpcServer {
     fn handle_execute_statement(&self, req: TsExecuteStatementReq) -> TsExecuteStatementResp {
         if let Some(session) = self.sessions.get_session(req.session_id) {
             if session.sql_dialect == SqlDialect::Tree {
-                return execute_tree_statement(
+                let resp = execute_tree_statement(
                     &req.statement,
                     &session,
                     &self.auth,
@@ -629,6 +629,19 @@ impl ClientRpcServer {
                     &self.tree_write_config,
                     &self.tree_last_cache,
                 );
+                let upper = req.statement.trim_start().to_ascii_uppercase();
+                if upper.starts_with("SET SYSTEM")
+                    || upper.starts_with("FLUSH")
+                    || upper.starts_with("CREATE USER")
+                    || upper.starts_with("DROP USER")
+                    || upper.starts_with("GRANT ")
+                {
+                    let code = TSStatusCode::from_code(resp.status.code)
+                        .unwrap_or(TSStatusCode::InternalServerError);
+                    self.audit
+                        .record(&session.username, "ADMIN_SQL", &req.statement, code);
+                }
+                return resp;
             }
         }
         execute_statement(
