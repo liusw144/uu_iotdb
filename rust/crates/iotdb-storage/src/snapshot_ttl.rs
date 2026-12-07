@@ -87,6 +87,9 @@ pub fn purge_expired_tsfiles(region: &mut DataRegion, ttl_lower_bound: i64) -> R
         let _ = fs::remove_file(format!("{}.mods2", path.to_string_lossy()));
         let _ = fs::remove_file(format!("{}.mods", path.to_string_lossy()));
     }
+    if !expired_paths.is_empty() {
+        region.tsfile_manager_mut().remove_by_paths(&expired_paths);
+    }
     Ok(expired_paths.len())
 }
 

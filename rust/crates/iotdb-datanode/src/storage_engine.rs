@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
-use iotdb_storage::{DataRegion, DataRegionConfig};
+use iotdb_storage::{purge_expired_tsfiles, DataRegion, DataRegionConfig, TTLManager};
 use parking_lot::{Mutex, RwLock};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::catalog::{normalize_ident, DatabaseMeta};
 
@@ -19,6 +19,9 @@ pub struct StorageEngine {
     datanode_dir: PathBuf,
     regions: RwLock<HashMap<String, Arc<Mutex<DataRegion>>>>,
     read_only: AtomicBool,
+    ttl_manager: RwLock<TTLManager>,
+    compactions_total: AtomicU64,
+    ttl_purged_files_total: AtomicU64,
 }
 
 impl StorageEngine {
@@ -27,7 +30,113 @@ impl StorageEngine {
             datanode_dir: datanode_dir.as_ref().to_path_buf(),
             regions: RwLock::new(HashMap::new()),
             read_only: AtomicBool::new(false),
+            ttl_manager: RwLock::new(TTLManager::new()),
+            compactions_total: AtomicU64::new(0),
+            ttl_purged_files_total: AtomicU64::new(0),
         }
+    }
+
+    /// Configures a TTL rule (in milliseconds) for a database/path pattern (e.g. `root.sg.**`).
+    pub fn set_ttl(&self, pattern: impl Into<String>, ttl_ms: i64) {
+        self.ttl_manager.write().set_ttl(pattern, ttl_ms);
+    }
+
+    pub fn compactions_total(&self) -> u64 {
+        self.compactions_total.load(Ordering::Relaxed)
+    }
+
+    pub fn ttl_purged_files_total(&self) -> u64 {
+        self.ttl_purged_files_total.load(Ordering::Relaxed)
+    }
+
+    /// Total TsFiles currently managed across all open DataRegions.
+    pub fn total_tsfiles(&self) -> usize {
+        let regions: Vec<Arc<Mutex<DataRegion>>> = self.regions.read().values().cloned().collect();
+        regions
+            .iter()
+            .map(|r| r.lock().tsfile_manager().total_file_count())
+            .sum()
+    }
+
+    /// Runs one inner-space compaction pass across all open DataRegions.
+    pub fn compact_all(&self, min_file_num: usize, max_file_num: usize) -> Result<usize> {
+        let regions: Vec<Arc<Mutex<DataRegion>>> = self.regions.read().values().cloned().collect();
+        let mut total = 0usize;
+        for reg in regions {
+            let n = reg.lock().compact_inner_space(min_file_num, max_file_num)?;
+            total += n;
+        }
+        if total > 0 {
+            self.compactions_total
+                .fetch_add(total as u64, Ordering::Relaxed);
+        }
+        Ok(total)
+    }
+
+    /// Purges expired TsFiles across all open DataRegions according to configured TTL rules.
+    pub fn purge_expired_all(&self, now_ms: i64) -> Result<usize> {
+        let entries: Vec<(String, Arc<Mutex<DataRegion>>)> = self
+            .regions
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let mut purged = 0usize;
+        for (db, reg) in entries {
+            let ttl_ms = self.ttl_manager.read().get_ttl_for_device(&db);
+            if let Some(lower_bound) = TTLManager::ttl_lower_bound(now_ms, ttl_ms) {
+                let mut guard = reg.lock();
+                guard.set_ttl_lower_bound(Some(lower_bound));
+                purged += purge_expired_tsfiles(&mut guard, lower_bound)?;
+            }
+        }
+        if purged > 0 {
+            self.ttl_purged_files_total
+                .fetch_add(purged as u64, Ordering::Relaxed);
+        }
+        Ok(purged)
+    }
+
+    /// Spawns a periodic background maintenance worker executing inner-space Compaction
+    /// and TTL-based TsFile expiration cleanup until `shutdown` resolves.
+    pub fn spawn_background_maintenance(
+        self: Arc<Self>,
+        interval: Duration,
+        min_compact_files: usize,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let st = Arc::clone(&self);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            match st.compact_all(min_compact_files, 16) {
+                                Ok(n) if n > 0 => info!("background compaction completed {n} task(s)"),
+                                Ok(_) => {}
+                                Err(e) => warn!("background compaction error: {e}"),
+                            }
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            match st.purge_expired_all(now_ms) {
+                                Ok(n) if n > 0 => info!("background TTL purge removed {n} expired TsFile(s)"),
+                                Ok(_) => {}
+                                Err(e) => warn!("background TTL purge error: {e}"),
+                            }
+                        }).await;
+                    }
+                }
+            }
+        })
     }
 
     /// Toggles system read-only protection (`TSStatusCode::SystemReadOnly = 600`).

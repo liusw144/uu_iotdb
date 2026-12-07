@@ -84,9 +84,21 @@ impl MetricsRegistry {
             ),
             None => (0, 0, 0, 0),
         };
-        let (audit_events, audit_auth_fail) = match &self.audit {
-            Some(a) => (a.events_total(), a.auth_failures_total()),
-            None => (0, 0),
+        let (audit_events, audit_auth_fail, audit_rotations) = match &self.audit {
+            Some(a) => (
+                a.events_total(),
+                a.auth_failures_total(),
+                a.rotations_total(),
+            ),
+            None => (0, 0, 0),
+        };
+        let (tsfiles_total, compactions_total, ttl_purged_total) = match &self.storage {
+            Some(s) => (
+                s.total_tsfiles(),
+                s.compactions_total(),
+                s.ttl_purged_files_total(),
+            ),
+            None => (0, 0, 0),
         };
         let active_conns = self
             .active_connections
@@ -138,7 +150,19 @@ impl MetricsRegistry {
              iotdb_rust_active_connections {active_conns}\n\
              # HELP iotdb_rust_disk_free_bytes Last observed free bytes on DataNode storage volume.\n\
              # TYPE iotdb_rust_disk_free_bytes gauge\n\
-             iotdb_rust_disk_free_bytes {disk_free}\n"
+             iotdb_rust_disk_free_bytes {disk_free}\n\
+             # HELP iotdb_rust_tsfiles_total Total managed TsFiles across all open DataRegions.\n\
+             # TYPE iotdb_rust_tsfiles_total gauge\n\
+             iotdb_rust_tsfiles_total {tsfiles_total}\n\
+             # HELP iotdb_rust_compactions_total Total inner-space compaction tasks completed.\n\
+             # TYPE iotdb_rust_compactions_total counter\n\
+             iotdb_rust_compactions_total {compactions_total}\n\
+             # HELP iotdb_rust_ttl_purged_files_total Total expired TsFiles purged by TTL maintenance.\n\
+             # TYPE iotdb_rust_ttl_purged_files_total counter\n\
+             iotdb_rust_ttl_purged_files_total {ttl_purged_total}\n\
+             # HELP iotdb_rust_audit_rotations_total Total audit.log size-based rotations.\n\
+             # TYPE iotdb_rust_audit_rotations_total counter\n\
+             iotdb_rust_audit_rotations_total {audit_rotations}\n"
         )
     }
 

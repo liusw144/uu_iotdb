@@ -132,16 +132,30 @@ pub struct AuditEvent {
     pub status_code: i32,
 }
 
-/// Append-only JSON-lines security audit logger (`audit.log`).
+/// Append-only JSON-lines security audit logger (`audit.log`) with automatic size-based rotation.
 pub struct AuditLogger {
     path: PathBuf,
-    file: Mutex<File>,
+    max_file_bytes: u64,
+    max_backups: usize,
+    writer: Mutex<(File, u64)>,
     events_total: AtomicU64,
     auth_failures_total: AtomicU64,
+    rotations_total: AtomicU64,
 }
 
 impl AuditLogger {
+    /// Opens an `AuditLogger` with default 64 MiB max file size and 5 rotated backup files.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_rotation(path, 64 * 1024 * 1024, 5)
+    }
+
+    /// Opens an `AuditLogger` that automatically rotates `audit.log` -> `audit.log.1`..`audit.log.<max_backups>`
+    /// whenever the active file size exceeds `max_file_bytes`.
+    pub fn open_with_rotation(
+        path: impl AsRef<Path>,
+        max_file_bytes: u64,
+        max_backups: usize,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -161,11 +175,15 @@ impl AuditLogger {
                     format!("open audit: {e}"),
                 )
             })?;
+        let cur_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             path,
-            file: Mutex::new(file),
+            max_file_bytes: max_file_bytes.max(128),
+            max_backups: max_backups.max(1),
+            writer: Mutex::new((file, cur_len)),
             events_total: AtomicU64::new(0),
             auth_failures_total: AtomicU64::new(0),
+            rotations_total: AtomicU64::new(0),
         })
     }
 
@@ -179,6 +197,49 @@ impl AuditLogger {
 
     pub fn auth_failures_total(&self) -> u64 {
         self.auth_failures_total.load(Ordering::Relaxed)
+    }
+
+    pub fn rotations_total(&self) -> u64 {
+        self.rotations_total.load(Ordering::Relaxed)
+    }
+
+    fn rotate_locked(&self, state: &mut (File, u64)) {
+        let _ = state.0.flush();
+        // Shift existing backups: .(N-1) -> .N ... .1 -> .2, active -> .1
+        for i in (1..self.max_backups).rev() {
+            let src = PathBuf::from(format!("{}.{}", self.path.display(), i));
+            let dst = PathBuf::from(format!("{}.{}", self.path.display(), i + 1));
+            if src.exists() {
+                let _ = fs::rename(&src, &dst);
+            }
+        }
+        let first_backup = PathBuf::from(format!("{}.1", self.path.display()));
+        // On Windows, close handle before renaming by replacing with a temp/new file after rename fails?
+        // Actually on Windows open file handles can still be renamed if opened with FILE_SHARE_DELETE,
+        // or we copy+truncate cleanly across all OSes.
+        if fs::rename(&self.path, &first_backup).is_err() {
+            let _ = fs::copy(&self.path, &first_backup);
+            if let Ok(fresh) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)
+            {
+                state.0 = fresh;
+                state.1 = 0;
+                self.rotations_total.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        if let Ok(fresh) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            state.0 = fresh;
+            state.1 = 0;
+            self.rotations_total.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn record(&self, username: &str, action: &str, target: &str, code: TSStatusCode) {
@@ -203,9 +264,15 @@ impl AuditLogger {
             status_code: code.code(),
         };
         if let Ok(line) = serde_json::to_string(&ev) {
-            let mut f = self.file.lock();
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
+            let mut guard = self.writer.lock();
+            let line_bytes = line.len() as u64 + 1;
+            if guard.1.saturating_add(line_bytes) > self.max_file_bytes && guard.1 > 0 {
+                self.rotate_locked(&mut guard);
+            }
+            if writeln!(guard.0, "{line}").is_ok() {
+                let _ = guard.0.flush();
+                guard.1 = guard.1.saturating_add(line_bytes);
+            }
         }
     }
 }

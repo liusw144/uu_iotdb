@@ -470,6 +470,47 @@ impl DataRegion {
         Ok(map)
     }
 
+    /// Runs one inner-space compaction pass across all time partitions that have at least
+    /// `min_file_num` sequence or unsequence TsFiles, merging up to `max_file_num` files per task.
+    /// Returns the number of compaction tasks executed.
+    pub fn compact_inner_space(
+        &mut self,
+        min_file_num: usize,
+        max_file_num: usize,
+    ) -> Result<usize> {
+        let mut completed = 0usize;
+        let partitions = self.tsfile_manager.partition_ids();
+        for part in partitions {
+            for is_seq in [true, false] {
+                let candidates: Vec<TsFileResource> = if is_seq {
+                    self.tsfile_manager.sequence_files(part).to_vec()
+                } else {
+                    self.tsfile_manager.unsequence_files(part).to_vec()
+                };
+                if let Some(task) =
+                    crate::compaction_scheduler::CompactionSelector::select_inner_space(
+                        &candidates,
+                        is_seq,
+                        min_file_num,
+                        max_file_num,
+                    )
+                {
+                    let src_paths: Vec<PathBuf> = task
+                        .seq_files
+                        .iter()
+                        .chain(task.unseq_files.iter())
+                        .map(|r| r.tsfile_path.clone())
+                        .collect();
+                    let new_res = task.execute()?;
+                    self.tsfile_manager.remove_by_paths(&src_paths);
+                    self.tsfile_manager.add(part, new_res);
+                    completed += 1;
+                }
+            }
+        }
+        Ok(completed)
+    }
+
     /// Gracefully closes the WAL node (if any).
     pub fn close(&self) -> Result<()> {
         if let Some(ref wal) = self.wal_node {

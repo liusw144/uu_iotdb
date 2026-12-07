@@ -662,4 +662,35 @@ impl TsFileManager {
             .flat_map(|v| v.iter())
             .collect()
     }
+
+    /// Returns all sorted time-partition IDs currently managed.
+    pub fn partition_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .sequence_files
+            .keys()
+            .chain(self.unsequence_files.keys())
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Total number of managed sequence + unsequence TsFiles.
+    pub fn total_file_count(&self) -> usize {
+        self.sequence_files.values().map(Vec::len).sum::<usize>()
+            + self.unsequence_files.values().map(Vec::len).sum::<usize>()
+    }
+
+    /// Removes managed `TsFileResource` entries whose `tsfile_path` is in `paths`.
+    pub fn remove_by_paths(&mut self, paths: &[PathBuf]) {
+        for list in self.sequence_files.values_mut() {
+            list.retain(|r| !paths.iter().any(|p| p == &r.tsfile_path));
+        }
+        for list in self.unsequence_files.values_mut() {
+            list.retain(|r| !paths.iter().any(|p| p == &r.tsfile_path));
+        }
+        self.sequence_files.retain(|_, v| !v.is_empty());
+        self.unsequence_files.retain(|_, v| !v.is_empty());
+    }
 }

@@ -55,6 +55,9 @@ struct Args {
     /// Minimum free disk space in MiB before engaging auto read-only protection (0 disables)
     #[arg(long, default_value_t = 512)]
     disk_min_free_mb: u64,
+    /// Background Compaction & TTL purge interval in seconds (0 disables)
+    #[arg(long, default_value_t = 60)]
+    compaction_interval_secs: u64,
 }
 
 #[tokio::main]
@@ -142,6 +145,14 @@ async fn main() -> Result<()> {
     if args.flush_interval_secs > 0 {
         Arc::clone(&server.storage)
             .spawn_background_flusher(Duration::from_secs(args.flush_interval_secs), rx.clone());
+    }
+
+    if args.compaction_interval_secs > 0 {
+        Arc::clone(&server.storage).spawn_background_maintenance(
+            Duration::from_secs(args.compaction_interval_secs),
+            4,
+            rx.clone(),
+        );
     }
 
     tokio::spawn(async move {
