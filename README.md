@@ -349,7 +349,50 @@ cargo test --workspace
 
 ---
 
-## 三、目录结构与更多文档
+## 三、生产级运维、可观测性与性能基准
+
+### 1. 生产部署模板（Docker Compose / Prometheus / Grafana / systemd）
+
+`rust/deploy/` 目录已提供开箱即用的生产部署与监控编排：
+
+- **Docker Compose + Prometheus 一键拉起**：
+  ```bash
+  cd rust/deploy
+  docker compose up -d
+  ```
+- **Kubernetes 健康探针与 Prometheus 指标**（默认 `--metrics-port 9091`）：
+  - `GET /healthz`：存活探针（`200 OK`）
+  - `GET /readyz`：就绪探针（正常 `200 OK`，磁盘低水位或只读模式下自动返回 `503 Service Unavailable`）
+  - `GET /metrics`：暴露 RPC 吞吐、活跃连接、内存水位/峰值/OOM 拒绝、磁盘剩余空间、只读状态与安全审计指标
+- **Grafana 看板与告警规则**：直接导入 [rust/deploy/grafana-dashboard.json](rust/deploy/grafana-dashboard.json)，配合 [rust/deploy/alerts.yml](rust/deploy/alerts.yml) 即可启用宕机、只读保护、OOM 拒绝与认证暴破告警。
+- **Linux systemd 服务**：复制 [rust/deploy/uu-iotdb.service](rust/deploy/uu-iotdb.service) 至 `/etc/systemd/system/` 并启用 `systemctl enable --now uu-iotdb`。
+- **在线运维 SQL（需 `root` / `Maintain` 权限，自动记入 `audit.log`）**：
+  ```sql
+  SET SYSTEM TO READONLY;   -- 手动切换只读保护（拦截写入，返回 600）
+  SET SYSTEM TO RUNNING;    -- 恢复可写
+  FLUSH;                    -- 主动刷盘 MemTable -> TsFile 并原子快照 MTree
+  ```
+
+### 2. 端到端性能压测实测（Release 模式）
+
+使用内置压测示例一键复现：
+```bash
+cargo run --release --manifest-path rust/Cargo.toml --example bench_e2e -p iotdb-datanode
+```
+
+单机实测结果（Windows x64，`--release`）：
+
+| 压测项 | 规模与配置 | 实测耗时 | 吞吐 / 压缩率 |
+|--------|-----------|---------|--------------|
+| **TsFile 对齐写入** | 400,000 点（100k 行 × 4 列，LZ4 + Gorilla/TS_2DIFF） | `31.10 ms` | **12.86M pts/s**（`36.76 KiB`，`0.09 B/pt`） |
+| **TsFile 单列读取** | 100,000 点全量解码扫描 | `11.45 ms` | **8.73M pts/s** |
+| **Tree SQL 单行写入** | 2,000 条 `INSERT`（含 WAL + RBAC + MTree） | `513.55 ms` | **3,894 stmts/s** |
+| **Tree SQL 查询** | 2,000 行 `SELECT` | `1.10 ms` | 毫秒级响应 |
+| **在线 `FLUSH`** | MemTable → TsFile + `MTree` `fsync` 原子快照 | `7.46 ms` | 毫秒级持久化 |
+
+---
+
+## 四、目录结构与更多文档
 
 ```text
 uu_iotdb/

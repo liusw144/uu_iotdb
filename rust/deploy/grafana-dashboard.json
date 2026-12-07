@@ -1,0 +1,104 @@
+{
+  "title": "UU-IoTDB (Rust) Production Overview",
+  "uid": "uu-iotdb-prod-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["iotdb", "uu-iotdb", "rust", "timeseries"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Node Status",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_up", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "1": { "text": "UP", "color": "green" }, "0": { "text": "DOWN", "color": "red" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Read-Only Guard",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_read_only", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "WRITABLE", "color": "green" }, "1": { "text": "READ-ONLY", "color": "red" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active TCP Connections",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_active_connections", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Uptime (s)",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_uptime_seconds", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Disk Free Space",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_disk_free_bytes", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Registered Databases",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_databases_total", "refId": "A" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Thrift RPC Request Rate (req/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "rate(iotdb_rust_rpc_requests_total[1m])", "legendFormat": "RPC req/s", "refId": "A" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Memory Watermark (Used / Peak / Max)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        { "expr": "iotdb_rust_memory_used_bytes", "legendFormat": "Used", "refId": "A" },
+        { "expr": "iotdb_rust_memory_peak_bytes", "legendFormat": "Peak", "refId": "B" },
+        { "expr": "iotdb_rust_memory_max_bytes", "legendFormat": "Budget Max", "refId": "C" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "OOM Guard Rejections (rate)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "targets": [{ "expr": "increase(iotdb_rust_memory_rejected_total[5m])", "legendFormat": "Rejected (5m)", "refId": "A" }]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Security Audit Events & Auth Failures",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "increase(iotdb_rust_audit_events_total[5m])", "legendFormat": "Audit Events (5m)", "refId": "A" },
+        { "expr": "increase(iotdb_rust_audit_auth_failures_total[5m])", "legendFormat": "Auth Failures (5m)", "refId": "B" }
+      ]
+    }
+  ]
+}

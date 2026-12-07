@@ -1,0 +1,38 @@
+groups:
+  - name: uu_iotdb_production_alerts
+    rules:
+      - alert: UuIotdbDown
+        expr: up{job="uu-iotdb"} == 0 or iotdb_rust_up == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "UU-IoTDB DataNode is down"
+          description: "Target {{ $labels.instance }} has been unreachable for >30s."
+
+      - alert: UuIotdbReadOnlyMode
+        expr: iotdb_rust_read_only == 1
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "UU-IoTDB entered READ-ONLY protection mode"
+          description: "DataNode {{ $labels.instance }} is rejecting writes (disk watermark or admin lock)."
+
+      - alert: UuIotdbMemoryOomRejections
+        expr: increase(iotdb_rust_memory_rejected_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "UU-IoTDB MemoryManager rejected requests"
+          description: "OOM guard rejected {{ $value }} requests in the last 5m on {{ $labels.instance }}."
+
+      - alert: UuIotdbAuthFailureSpike
+        expr: increase(iotdb_rust_audit_auth_failures_total[5m]) > 20
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "UU-IoTDB authentication failure spike"
+          description: "Detected {{ $value }} failed logins / RBAC denials in 5m on {{ $labels.instance }}."
