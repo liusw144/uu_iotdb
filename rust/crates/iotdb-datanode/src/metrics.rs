@@ -11,6 +11,7 @@ use tracing::{debug, info};
 
 use crate::catalog::Catalog;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
+use crate::query_manager::QueryManager;
 use crate::rpc::ClientRpcServer;
 use crate::storage_engine::StorageEngine;
 
@@ -25,6 +26,7 @@ pub struct MetricsRegistry {
     memory: Option<Arc<MemoryManager>>,
     audit: Option<Arc<AuditLogger>>,
     disk_monitor: Option<Arc<DiskWatermarkMonitor>>,
+    query_manager: Option<Arc<QueryManager>>,
 }
 
 impl MetricsRegistry {
@@ -38,12 +40,13 @@ impl MetricsRegistry {
             memory: None,
             audit: None,
             disk_monitor: None,
+            query_manager: None,
         }
     }
 
     /// Creates a `MetricsRegistry` wired directly into a live `ClientRpcServer`
     /// to expose RPC traffic, active connections, memory watermarks, disk free space,
-    /// read-only state, and audit counters.
+    /// read-only state, query governance, and audit counters.
     pub fn from_server(server: Arc<ClientRpcServer>) -> Self {
         Self {
             start_time: Instant::now(),
@@ -54,6 +57,7 @@ impl MetricsRegistry {
             memory: Some(Arc::clone(&server.memory)),
             audit: Some(Arc::clone(&server.audit)),
             disk_monitor: Some(Arc::clone(&server.disk_monitor)),
+            query_manager: Some(Arc::clone(&server.query_manager)),
         }
     }
 
@@ -99,6 +103,10 @@ impl MetricsRegistry {
                 s.ttl_purged_files_total(),
             ),
             None => (0, 0, 0),
+        };
+        let (active_queries, slow_queries_total) = match &self.query_manager {
+            Some(q) => (q.active_queries_count(), q.slow_queries_total()),
+            None => (0, 0),
         };
         let active_conns = self
             .active_connections
@@ -162,7 +170,13 @@ impl MetricsRegistry {
              iotdb_rust_ttl_purged_files_total {ttl_purged_total}\n\
              # HELP iotdb_rust_audit_rotations_total Total audit.log size-based rotations.\n\
              # TYPE iotdb_rust_audit_rotations_total counter\n\
-             iotdb_rust_audit_rotations_total {audit_rotations}\n"
+             iotdb_rust_audit_rotations_total {audit_rotations}\n\
+             # HELP iotdb_rust_active_queries Current active paginated server-side query cursors.\n\
+             # TYPE iotdb_rust_active_queries gauge\n\
+             iotdb_rust_active_queries {active_queries}\n\
+             # HELP iotdb_rust_slow_queries_total Total queries exceeding slow_query_threshold_ms.\n\
+             # TYPE iotdb_rust_slow_queries_total counter\n\
+             iotdb_rust_slow_queries_total {slow_queries_total}\n"
         )
     }
 

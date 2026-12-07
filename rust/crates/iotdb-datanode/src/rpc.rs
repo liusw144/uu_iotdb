@@ -13,11 +13,11 @@ use iotdb_common::{TSStatusCode, IOTDB_VERSION};
 use iotdb_query::TreeLastCache;
 use iotdb_schema::SchemaRegion;
 use iotdb_thrift::client::{
-    ServerProperties, TsCloseSessionReq, TsExecuteStatementReq, TsExecuteStatementResp,
-    TsGetTimeZoneResp, TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq,
-    TsInsertStringRecordReq, TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq,
-    TsInsertTabletReq, TsInsertTabletsReq, TsOpenSessionReq, TsOpenSessionResp, TsProtocolVersion,
-    TsSetTimeZoneReq,
+    ServerProperties, TsCloseOperationReq, TsCloseSessionReq, TsExecuteStatementReq,
+    TsExecuteStatementResp, TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp,
+    TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
+    TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
+    TsInsertTabletsReq, TsOpenSessionReq, TsOpenSessionResp, TsProtocolVersion, TsSetTimeZoneReq,
 };
 use iotdb_thrift::common::TsStatus;
 use iotdb_thrift::pilota::thrift::binary::TBinaryProtocol;
@@ -31,10 +31,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
-use crate::auth::Authorizer;
+use crate::auth::{Authorizer, SystemPrivilege};
 use crate::catalog::Catalog;
 use crate::executor::execute_statement;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
+use crate::query_manager::QueryManager;
 use crate::session::{SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tree_executor::execute_tree_statement;
@@ -44,6 +45,7 @@ use crate::tree_write::{
     execute_tree_insert_string_records, execute_tree_insert_string_records_of_one_device,
     execute_tree_insert_tablet, execute_tree_insert_tablets, TreeWriteConfig,
 };
+use crate::tsblock::{TsBlock, TsColumn};
 use crate::write::handle_insert_tablet_rpc;
 
 const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
@@ -67,6 +69,7 @@ pub struct ClientRpcServer {
     pub memory: Arc<MemoryManager>,
     pub audit: Arc<AuditLogger>,
     pub disk_monitor: Arc<DiskWatermarkMonitor>,
+    pub query_manager: Arc<QueryManager>,
     pub rpc_requests_total: Arc<AtomicU64>,
     pub active_connections: Arc<AtomicU64>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
@@ -142,6 +145,7 @@ impl ClientRpcServer {
             memory: Arc::new(MemoryManager::new(max_memory_bytes)),
             audit: Arc::new(audit),
             disk_monitor: Arc::new(disk_monitor),
+            query_manager: Arc::new(QueryManager::default()),
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
             active_connections: Arc::new(AtomicU64::new(0)),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
@@ -307,10 +311,24 @@ impl ClientRpcServer {
                 let resp = self.handle_get_properties();
                 write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
             }
-            "testConnectionEmptyRPC" | "closeOperation" | "cancelOperation" => {
+            "testConnectionEmptyRPC" | "cancelOperation" => {
                 skip_args_struct_async(&mut iprot).await?;
                 iprot.read_message_end().await?;
                 write_struct_reply(&mut oprot, &method, seq_id, &ok_status())?;
+            }
+            "closeOperation" => {
+                let req: TsCloseOperationReq = read_single_struct_arg_async(&mut iprot).await?;
+                iprot.read_message_end().await?;
+                if let Some(qid) = req.query_id {
+                    self.query_manager.close_query(qid);
+                }
+                write_struct_reply(&mut oprot, &method, seq_id, &ok_status())?;
+            }
+            "fetchResultsV2" | "fetchResults" => {
+                let req: TsFetchResultsReq = read_single_struct_arg_async(&mut iprot).await?;
+                iprot.read_message_end().await?;
+                let resp = self.handle_fetch_results(req);
+                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
             }
             "executeStatementV2"
             | "executeQueryStatementV2"
@@ -457,10 +475,25 @@ impl ClientRpcServer {
                 let resp = ok_status();
                 write_struct_reply(oprot, &method, seq_id, &resp)?;
             }
-            "closeOperation" | "cancelOperation" => {
+            "cancelOperation" => {
                 skip_args_struct(iprot)?;
                 iprot.read_message_end()?;
                 let resp = ok_status();
+                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            }
+            "closeOperation" => {
+                let req: TsCloseOperationReq = read_single_struct_arg(iprot)?;
+                iprot.read_message_end()?;
+                if let Some(qid) = req.query_id {
+                    self.query_manager.close_query(qid);
+                }
+                let resp = ok_status();
+                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            }
+            "fetchResultsV2" | "fetchResults" => {
+                let req: TsFetchResultsReq = read_single_struct_arg(iprot)?;
+                iprot.read_message_end()?;
+                let resp = self.handle_fetch_results(req);
                 write_struct_reply(oprot, &method, seq_id, &resp)?;
             }
             "executeStatementV2"
@@ -617,41 +650,203 @@ impl ClientRpcServer {
         }
     }
 
+    /// Public entry point for executing a Thrift `TsExecuteStatementReq` (with pagination,
+    /// `SHOW QUERIES` / `KILL QUERY`, RBAC, audit logging, and slow-query tracking).
+    pub fn execute_statement_req(&self, req: TsExecuteStatementReq) -> TsExecuteStatementResp {
+        self.handle_execute_statement(req)
+    }
+
+    /// Public entry point for fetching the next paginated `TsBlock` batch (`fetchResultsV2`).
+    pub fn fetch_results_req(&self, req: TsFetchResultsReq) -> TsFetchResultsResp {
+        self.handle_fetch_results(req)
+    }
+
+    fn handle_fetch_results(&self, req: TsFetchResultsReq) -> TsFetchResultsResp {
+        self.query_manager.fetch_next(req.query_id)
+    }
+
     fn handle_execute_statement(&self, req: TsExecuteStatementReq) -> TsExecuteStatementResp {
-        if let Some(session) = self.sessions.get_session(req.session_id) {
-            if session.sql_dialect == SqlDialect::Tree {
-                let resp = execute_tree_statement(
+        let started = std::time::Instant::now();
+        let session = self.sessions.get_session(req.session_id);
+        let username = session
+            .as_ref()
+            .map(|s| s.username.clone())
+            .unwrap_or_else(|| "anonymous".to_string());
+        let upper = req
+            .statement
+            .trim()
+            .trim_end_matches(';')
+            .to_ascii_uppercase();
+
+        if upper == "SHOW QUERIES" {
+            return self.handle_show_queries();
+        }
+        if let Some(rest) = upper.strip_prefix("KILL QUERY ") {
+            return self.handle_kill_query(&username, rest.trim(), &req.statement);
+        }
+
+        let mut resp = if let Some(ref sess) = session {
+            if sess.sql_dialect == SqlDialect::Tree {
+                let r = execute_tree_statement(
                     &req.statement,
-                    &session,
+                    sess,
                     &self.auth,
                     &self.tree_schema,
                     &self.storage,
                     &self.tree_write_config,
                     &self.tree_last_cache,
                 );
-                let upper = req.statement.trim_start().to_ascii_uppercase();
                 if upper.starts_with("SET SYSTEM")
                     || upper.starts_with("FLUSH")
                     || upper.starts_with("CREATE USER")
                     || upper.starts_with("DROP USER")
                     || upper.starts_with("GRANT ")
                 {
-                    let code = TSStatusCode::from_code(resp.status.code)
+                    let code = TSStatusCode::from_code(r.status.code)
                         .unwrap_or(TSStatusCode::InternalServerError);
                     self.audit
-                        .record(&session.username, "ADMIN_SQL", &req.statement, code);
+                        .record(&sess.username, "ADMIN_SQL", &req.statement, code);
                 }
-                return resp;
+                r
+            } else {
+                execute_statement(
+                    &req.statement,
+                    req.session_id,
+                    req.statement_id,
+                    &self.sessions,
+                    &self.catalog,
+                    &self.storage,
+                )
+            }
+        } else {
+            execute_statement(
+                &req.statement,
+                req.session_id,
+                req.statement_id,
+                &self.sessions,
+                &self.catalog,
+                &self.storage,
+            )
+        };
+
+        self.query_manager
+            .observe_latency(&username, &req.statement, started.elapsed());
+        if resp.status.code == TSStatusCode::SuccessStatus.code() {
+            self.query_manager.paginate_response(
+                req.session_id,
+                &username,
+                &req.statement,
+                req.fetch_size,
+                &mut resp,
+            );
+        }
+        resp
+    }
+
+    fn handle_show_queries(&self) -> TsExecuteStatementResp {
+        use tsfile::enums::TSDataType;
+        use tsfile::reader::TsValue;
+        use tsfile::utils::Binary;
+
+        let active = self.query_manager.list_active_queries();
+        let row_cnt = active.len();
+        let times = vec![0i64; row_cnt];
+        let qids = active
+            .iter()
+            .map(|q| Some(TsValue::Int64(q.query_id)))
+            .collect();
+        let elapsed = active
+            .iter()
+            .map(|q| Some(TsValue::Int64(q.elapsed_ms as i64)))
+            .collect();
+        let stmts = active
+            .iter()
+            .map(|q| Some(TsValue::Text(Binary::from_str_utf8(&q.sql))))
+            .collect();
+        let pages = active
+            .iter()
+            .map(|q| Some(TsValue::Int64(q.remaining_pages as i64)))
+            .collect();
+        let blk = TsBlock::new(
+            times,
+            vec![
+                TsColumn::new(TSDataType::Int64, qids),
+                TsColumn::new(TSDataType::Int64, elapsed),
+                TsColumn::new(TSDataType::Text, stmts),
+                TsColumn::new(TSDataType::Int64, pages),
+            ],
+        )
+        .and_then(|b| b.serialize_to_bytes())
+        .unwrap_or_default();
+
+        TsExecuteStatementResp {
+            status: ok_status(),
+            columns: Some(vec![
+                "QueryId".into(),
+                "ElapsedMs".into(),
+                "Statement".into(),
+                "RemainingPages".into(),
+            ]),
+            data_type_list: Some(vec![
+                "INT64".into(),
+                "INT64".into(),
+                "TEXT".into(),
+                "INT64".into(),
+            ]),
+            ignore_time_stamp: Some(true),
+            query_result: Some(vec![Bytes::from(blk)]),
+            more_data: Some(false),
+            ..Default::default()
+        }
+    }
+
+    fn handle_kill_query(
+        &self,
+        username: &str,
+        id_str: &str,
+        raw_sql: &str,
+    ) -> TsExecuteStatementResp {
+        if let Err(e) = self
+            .auth
+            .check_system_privilege(username, SystemPrivilege::Maintain)
+        {
+            self.audit
+                .record(username, "ADMIN_SQL", raw_sql, e.status_code());
+            return TsExecuteStatementResp {
+                status: err_status(e.status_code(), e.to_string()),
+                ..Default::default()
+            };
+        }
+        let qid = match id_str.parse::<i64>() {
+            Ok(v) => v,
+            Err(_) => {
+                return TsExecuteStatementResp {
+                    status: err_status(
+                        TSStatusCode::IllegalParameter,
+                        format!("invalid query id: {id_str}"),
+                    ),
+                    ..Default::default()
+                };
+            }
+        };
+        match self.query_manager.kill_query(qid) {
+            Ok(()) => {
+                self.audit
+                    .record(username, "ADMIN_SQL", raw_sql, TSStatusCode::SuccessStatus);
+                TsExecuteStatementResp {
+                    status: ok_status(),
+                    ..Default::default()
+                }
+            }
+            Err(e) => {
+                self.audit
+                    .record(username, "ADMIN_SQL", raw_sql, e.status_code());
+                TsExecuteStatementResp {
+                    status: err_status(e.status_code(), e.to_string()),
+                    ..Default::default()
+                }
             }
         }
-        execute_statement(
-            &req.statement,
-            req.session_id,
-            req.statement_id,
-            &self.sessions,
-            &self.catalog,
-            &self.storage,
-        )
     }
 
     fn handle_insert_tablet(&self, req: TsInsertTabletReq) -> TsStatus {

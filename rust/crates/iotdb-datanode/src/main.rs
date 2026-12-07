@@ -58,6 +58,9 @@ struct Args {
     /// Background Compaction & TTL purge interval in seconds (0 disables)
     #[arg(long, default_value_t = 60)]
     compaction_interval_secs: u64,
+    /// Slow query warning threshold in milliseconds (default 5000ms)
+    #[arg(long, default_value_t = 5000)]
+    slow_query_ms: u64,
 }
 
 #[tokio::main]
@@ -99,6 +102,9 @@ async fn main() -> Result<()> {
         Duration::from_secs(args.idle_timeout_secs.max(1)),
         disk_min_bytes,
     )?);
+    server
+        .query_manager
+        .set_slow_query_threshold(Duration::from_millis(args.slow_query_ms));
     let (tx, rx) = tokio::sync::watch::channel(false);
 
     if args.disk_min_free_mb > 0 {

@@ -1,0 +1,270 @@
+// Production query governance: server-side paginated query cursors (`fetchResultsV2`),
+// active query registry (`SHOW QUERIES` / `KILL QUERY`), and slow query logging.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use iotdb_common::{IoTDBError, Result, TSStatusCode};
+use iotdb_thrift::client::{TsExecuteStatementResp, TsFetchResultsResp};
+use iotdb_thrift::common::TsStatus;
+use parking_lot::Mutex;
+use tracing::warn;
+
+use crate::tsblock::{TsBlock, TsColumn};
+
+/// Snapshot of an active server-side query cursor returned by `SHOW QUERIES`.
+#[derive(Debug, Clone)]
+pub struct ActiveQueryInfo {
+    pub query_id: i64,
+    pub session_id: i64,
+    pub username: String,
+    pub sql: String,
+    pub elapsed_ms: u64,
+    pub remaining_pages: usize,
+}
+
+struct QueryCursor {
+    query_id: i64,
+    session_id: i64,
+    username: String,
+    sql: String,
+    started_at: Instant,
+    last_accessed: Instant,
+    remaining_pages: VecDeque<Bytes>,
+}
+
+/// Manages server-side paginated query cursors (`fetchResultsV2`), active query cancellation
+/// (`KILL QUERY`), and slow query tracking (`iotdb_rust_slow_queries_total`).
+pub struct QueryManager {
+    next_query_id: AtomicI64,
+    cursors: Mutex<HashMap<i64, QueryCursor>>,
+    slow_query_threshold_ms: AtomicU64,
+    slow_queries_total: AtomicU64,
+}
+
+impl Default for QueryManager {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(5))
+    }
+}
+
+impl QueryManager {
+    pub fn new(slow_query_threshold: Duration) -> Self {
+        Self {
+            next_query_id: AtomicI64::new(1),
+            cursors: Mutex::new(HashMap::new()),
+            slow_query_threshold_ms: AtomicU64::new(slow_query_threshold.as_millis() as u64),
+            slow_queries_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_slow_query_threshold(&self, threshold: Duration) {
+        self.slow_query_threshold_ms
+            .store(threshold.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn slow_queries_total(&self) -> u64 {
+        self.slow_queries_total.load(Ordering::Relaxed)
+    }
+
+    pub fn active_queries_count(&self) -> usize {
+        self.cursors.lock().len()
+    }
+
+    /// Records query execution latency and increments `slow_queries_total` + emits a structured
+    /// warning when `elapsed` meets or exceeds the configured slow-query threshold.
+    pub fn observe_latency(&self, username: &str, sql: &str, elapsed: Duration) {
+        let threshold_ms = self.slow_query_threshold_ms.load(Ordering::Relaxed);
+        let elapsed_ms = elapsed.as_millis() as u64;
+        if threshold_ms > 0 && elapsed_ms >= threshold_ms {
+            self.slow_queries_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                username = username,
+                elapsed_ms = elapsed_ms,
+                threshold_ms = threshold_ms,
+                sql = sql,
+                "Slow query detected"
+            );
+        }
+    }
+
+    /// Paginates `resp.query_result` into `fetch_size`-row `TsBlock` chunks if the total row count
+    /// exceeds `fetch_size`. Page 1 is placed in `resp`, while remaining pages are registered under
+    /// a newly allocated `query_id` for subsequent `fetchResultsV2` calls.
+    pub fn paginate_response(
+        &self,
+        session_id: i64,
+        username: &str,
+        sql: &str,
+        fetch_size: Option<i32>,
+        resp: &mut TsExecuteStatementResp,
+    ) {
+        let Some(fs) = fetch_size.filter(|&n| n > 0) else {
+            return;
+        };
+        let page_rows = fs as usize;
+        let Some(ref raw_blocks) = resp.query_result else {
+            return;
+        };
+        if raw_blocks.is_empty() {
+            return;
+        }
+
+        let mut pages: VecDeque<Bytes> = VecDeque::new();
+        for raw in raw_blocks {
+            match TsBlock::deserialize_from_bytes(raw) {
+                Ok(blk) if blk.position_count() > page_rows => {
+                    for chunk in split_tsblock(&blk, page_rows) {
+                        if let Ok(encoded) = chunk.serialize_to_bytes() {
+                            pages.push_back(Bytes::from(encoded));
+                        }
+                    }
+                }
+                _ => pages.push_back(raw.clone()),
+            }
+        }
+
+        if pages.len() <= 1 {
+            return;
+        }
+
+        let first_page = pages.pop_front().unwrap();
+        let qid = self.next_query_id.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        self.cursors.lock().insert(
+            qid,
+            QueryCursor {
+                query_id: qid,
+                session_id,
+                username: username.to_string(),
+                sql: sql.to_string(),
+                started_at: now,
+                last_accessed: now,
+                remaining_pages: pages,
+            },
+        );
+        resp.query_id = Some(qid);
+        resp.query_result = Some(vec![first_page]);
+        resp.more_data = Some(true);
+    }
+
+    /// Fetches the next paginated `TsBlock` page for `query_id` (`fetchResultsV2`).
+    pub fn fetch_next(&self, query_id: i64) -> TsFetchResultsResp {
+        let mut guard = self.cursors.lock();
+        let Some(cursor) = guard.get_mut(&query_id) else {
+            return TsFetchResultsResp {
+                status: TsStatus {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    ..Default::default()
+                },
+                has_result_set: false,
+                is_align: true,
+                query_data_set: None,
+                non_align_query_data_set: None,
+                query_result: Some(vec![]),
+                more_data: Some(false),
+            };
+        };
+        cursor.last_accessed = Instant::now();
+        let next = cursor.remaining_pages.pop_front();
+        let more = !cursor.remaining_pages.is_empty();
+        if !more {
+            guard.remove(&query_id);
+        }
+        match next {
+            Some(page) => TsFetchResultsResp {
+                status: TsStatus {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    ..Default::default()
+                },
+                has_result_set: true,
+                is_align: true,
+                query_data_set: None,
+                non_align_query_data_set: None,
+                query_result: Some(vec![page]),
+                more_data: Some(more),
+            },
+            None => TsFetchResultsResp {
+                status: TsStatus {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    ..Default::default()
+                },
+                has_result_set: false,
+                is_align: true,
+                query_data_set: None,
+                non_align_query_data_set: None,
+                query_result: Some(vec![]),
+                more_data: Some(false),
+            },
+        }
+    }
+
+    /// Closes and frees a server-side query cursor (`closeOperation` / `KILL QUERY`).
+    pub fn close_query(&self, query_id: i64) -> bool {
+        self.cursors.lock().remove(&query_id).is_some()
+    }
+
+    /// Cancels an active query cursor (`KILL QUERY <id>`), returning an error if not found.
+    pub fn kill_query(&self, query_id: i64) -> Result<()> {
+        if self.close_query(query_id) {
+            Ok(())
+        } else {
+            Err(IoTDBError::status(
+                TSStatusCode::NoSuchQuery,
+                format!("No such active query: {query_id}"),
+            ))
+        }
+    }
+
+    /// Lists all active server-side queries (`SHOW QUERIES`).
+    pub fn list_active_queries(&self) -> Vec<ActiveQueryInfo> {
+        let now = Instant::now();
+        let mut out: Vec<ActiveQueryInfo> = self
+            .cursors
+            .lock()
+            .values()
+            .map(|c| ActiveQueryInfo {
+                query_id: c.query_id,
+                session_id: c.session_id,
+                username: c.username.clone(),
+                sql: c.sql.clone(),
+                elapsed_ms: now.duration_since(c.started_at).as_millis() as u64,
+                remaining_pages: c.remaining_pages.len(),
+            })
+            .collect();
+        out.sort_by_key(|q| q.query_id);
+        out
+    }
+
+    /// Evicts idle query cursors that have not been accessed within `idle_ttl`.
+    pub fn evict_expired(&self, idle_ttl: Duration) -> usize {
+        let now = Instant::now();
+        let mut guard = self.cursors.lock();
+        let before = guard.len();
+        guard.retain(|_, c| now.duration_since(c.last_accessed) < idle_ttl);
+        before - guard.len()
+    }
+}
+
+/// Splits a [`TsBlock`] into contiguous sub-blocks of at most `page_rows` rows each.
+fn split_tsblock(blk: &TsBlock, page_rows: usize) -> Vec<TsBlock> {
+    let total = blk.position_count();
+    let mut out = Vec::with_capacity(total.div_ceil(page_rows));
+    let mut start = 0usize;
+    while start < total {
+        let end = (start + page_rows).min(total);
+        let times = blk.times[start..end].to_vec();
+        let columns = blk
+            .columns
+            .iter()
+            .map(|c| TsColumn::new(c.data_type, c.values[start..end].to_vec()))
+            .collect();
+        if let Ok(sub) = TsBlock::new(times, columns) {
+            out.push(sub);
+        }
+        start = end;
+    }
+    out
+}

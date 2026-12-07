@@ -9,6 +9,7 @@ pub mod guard;
 pub mod load_export;
 pub mod metrics;
 pub mod mqtt;
+pub mod query_manager;
 pub mod rest;
 pub mod rpc;
 pub mod session;
@@ -35,6 +36,7 @@ pub use load_export::{
 };
 pub use metrics::MetricsRegistry;
 pub use mqtt::{JsonPayloadFormatter, MqttBrokerServer, MqttMessage, PayloadFormatter};
+pub use query_manager::{ActiveQueryInfo, QueryManager};
 pub use rest::RestServer;
 pub use rpc::ClientRpcServer;
 pub use session::{ClientSession, SessionManager, SqlDialect};
