@@ -17,7 +17,7 @@ use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
-use crate::auth::{Authorizer, TreePrivilege};
+use crate::auth::{Authorizer, SystemPrivilege, TreePrivilege};
 use crate::session::ClientSession;
 use crate::storage_engine::StorageEngine;
 use crate::tree_write::{execute_tree_ddl_or_insert_sql, TreeWriteConfig};
@@ -214,11 +214,129 @@ fn execute_tree_statement_inner(
             storage.flush_all()?;
             Ok(ok_empty_resp())
         }
+        TreeStatement::AdminCommand { verb, rest } => {
+            execute_rbac_admin_sql(verb, rest, user, auth)
+        }
         _ => {
             execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
             Ok(ok_empty_resp())
         }
     }
+}
+
+/// Executes RBAC administrative SQL commands (`CREATE/DROP USER`, `CREATE/DROP ROLE`,
+/// `GRANT USER <u > <priv> ON <path>`, `LIST USER`, `LIST ROLE`).
+fn execute_rbac_admin_sql(
+    verb: &str,
+    rest: &str,
+    caller: &str,
+    auth: &Authorizer,
+) -> Result<TsExecuteStatementResp> {
+    let tokens: Vec<String> = rest
+        .split_whitespace()
+        .map(|t| t.trim_matches('\'').trim_matches('"').to_string())
+        .collect();
+    let v = verb.to_ascii_uppercase();
+
+    if v == "CREATE"
+        && tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("USER"))
+        && tokens.len() >= 3
+    {
+        auth.check_system_privilege(caller, SystemPrivilege::ManageUser)?;
+        auth.create_user(&tokens[1], &tokens[2])?;
+        return Ok(ok_empty_resp());
+    }
+    if v == "DROP"
+        && tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("USER"))
+        && tokens.len() >= 2
+    {
+        auth.check_system_privilege(caller, SystemPrivilege::ManageUser)?;
+        auth.drop_user(&tokens[1])?;
+        return Ok(ok_empty_resp());
+    }
+    if v == "CREATE"
+        && tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("ROLE"))
+        && tokens.len() >= 2
+    {
+        auth.check_system_privilege(caller, SystemPrivilege::ManageRole)?;
+        auth.create_role(&tokens[1])?;
+        return Ok(ok_empty_resp());
+    }
+    if v == "DROP"
+        && tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("ROLE"))
+        && tokens.len() >= 2
+    {
+        auth.check_system_privilege(caller, SystemPrivilege::ManageRole)?;
+        auth.drop_role(&tokens[1])?;
+        return Ok(ok_empty_resp());
+    }
+    if v == "LIST"
+        && tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("USER"))
+    {
+        auth.check_system_privilege(caller, SystemPrivilege::ManageUser)?;
+        let vals = auth
+            .list_users()
+            .into_iter()
+            .map(|u| Some(TsValue::Text(Binary::from_str_utf8(&u))))
+            .collect();
+        return build_dataset_resp(vec![("User", TSDataType::Text, vals)], true);
+    }
+    if v == "LIST"
+        && tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("ROLE"))
+    {
+        auth.check_system_privilege(caller, SystemPrivilege::ManageRole)?;
+        let vals = auth
+            .list_roles()
+            .into_iter()
+            .map(|r| Some(TsValue::Text(Binary::from_str_utf8(&r))))
+            .collect();
+        return build_dataset_resp(vec![("Role", TSDataType::Text, vals)], true);
+    }
+    if v == "GRANT" && tokens.len() >= 4 {
+        auth.check_system_privilege(caller, SystemPrivilege::ManageUser)?;
+        // Support `GRANT READ_DATA ON root.sg.** TO USER alice`
+        if let Some(on_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("ON")) {
+            let priv_str = tokens[0].to_ascii_uppercase();
+            let tree_priv = match priv_str.as_str() {
+                "READ_DATA" => TreePrivilege::ReadData,
+                "WRITE_DATA" => TreePrivilege::WriteData,
+                "READ_SCHEMA" => TreePrivilege::ReadSchema,
+                "WRITE_SCHEMA" => TreePrivilege::WriteSchema,
+                _ => {
+                    return Err(iotdb_common::IoTDBError::status(
+                        TSStatusCode::UnknownAuthPrivilege,
+                        format!("unknown privilege '{priv_str}'"),
+                    ))
+                }
+            };
+            // Reconstruct path between ON and TO (compacting spaces around dots).
+            let to_pos = tokens
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case("TO"))
+                .unwrap_or(tokens.len());
+            let path = tokens[on_pos + 1..to_pos].join("");
+            let target_user = tokens.last().cloned().unwrap_or_default();
+            auth.grant_user_tree_privilege(&target_user, &path, tree_priv)?;
+            return Ok(ok_empty_resp());
+        }
+    }
+
+    Err(iotdb_common::IoTDBError::status(
+        TSStatusCode::UnsupportedOperation,
+        format!("unsupported admin command: {verb} {rest}"),
+    ))
 }
 
 fn result_set_to_resp(rs: QueryResultSet) -> Result<TsExecuteStatementResp> {

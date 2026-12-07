@@ -5,6 +5,7 @@ pub mod auth;
 pub mod catalog;
 pub mod cluster;
 pub mod executor;
+pub mod guard;
 pub mod load_export;
 pub mod metrics;
 pub mod mqtt;
@@ -25,6 +26,7 @@ pub use catalog::{Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEnt
 pub use cluster::{
     route_data_write, ClusterCacheBroadcaster, ClusterPartitionCache, InternalRpcCommand,
 };
+pub use guard::{AuditEvent, AuditLogger, MemoryManager, MemoryReservation};
 pub use load_export::{
     export_tree_to_csv, import_tree_from_csv, load_tsfile_into_tree, LoadTsFileReport,
 };

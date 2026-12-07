@@ -34,3 +34,12 @@ jobs:
       - name: Build release binaries
         working-directory: rust
         run: cargo build --release -p iotdb-datanode -p iotdb-confignode -p iotdb-tools
+
+  supply-chain-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/Cargo.toml
+          command: check licenses

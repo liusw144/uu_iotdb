@@ -32,6 +32,7 @@ use tracing::{debug, info, warn};
 use crate::auth::Authorizer;
 use crate::catalog::Catalog;
 use crate::executor::execute_statement;
+use crate::guard::{AuditLogger, MemoryManager};
 use crate::session::{SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tree_executor::execute_tree_statement;
@@ -61,6 +62,8 @@ pub struct ClientRpcServer {
     pub tree_write_config: TreeWriteConfig,
     pub tree_last_cache: Arc<TreeLastCache>,
     pub auth: Arc<Authorizer>,
+    pub memory: Arc<MemoryManager>,
+    pub audit: Arc<AuditLogger>,
 }
 
 impl Default for ClientRpcServer {
@@ -92,6 +95,7 @@ impl ClientRpcServer {
         let storage = StorageEngine::new(root);
         let tree_schema = SchemaRegion::open(root.join("system").join("schema").join("tree"))?;
         let auth = Authorizer::open(root.join("system").join("users"))?;
+        let audit = AuditLogger::open(root.join("system").join("audit.log"))?;
         Ok(Self {
             sessions: Arc::new(SessionManager::new()),
             catalog: Arc::new(catalog),
@@ -100,6 +104,8 @@ impl ClientRpcServer {
             tree_write_config: TreeWriteConfig::default(),
             tree_last_cache: Arc::new(TreeLastCache::new()),
             auth: Arc::new(auth),
+            memory: Arc::new(MemoryManager::default_budget()),
+            audit: Arc::new(audit),
         })
     }
 
@@ -499,6 +505,12 @@ impl ClientRpcServer {
             .authenticate(req.username.as_str(), req.password.as_deref().unwrap_or(""))
         {
             Ok(()) => {
+                self.audit.record(
+                    req.username.as_str(),
+                    "LOGIN",
+                    dialect.as_str(),
+                    TSStatusCode::SuccessStatus,
+                );
                 let session_id = self.sessions.create_authenticated_session(
                     req.username.as_str(),
                     req.zone_id.as_str(),
@@ -516,12 +528,20 @@ impl ClientRpcServer {
                     configuration: Some(cfg),
                 }
             }
-            Err(e) => TsOpenSessionResp {
-                status: err_status(e.status_code(), e.to_string()),
-                server_protocol_version: TsProtocolVersion::IOTDB_SERVICE_PROTOCOL_V3,
-                session_id: None,
-                configuration: None,
-            },
+            Err(e) => {
+                self.audit.record(
+                    req.username.as_str(),
+                    "LOGIN_FAILED",
+                    dialect.as_str(),
+                    e.status_code(),
+                );
+                TsOpenSessionResp {
+                    status: err_status(e.status_code(), e.to_string()),
+                    server_protocol_version: TsProtocolVersion::IOTDB_SERVICE_PROTOCOL_V3,
+                    session_id: None,
+                    configuration: None,
+                }
+            }
         }
     }
 
