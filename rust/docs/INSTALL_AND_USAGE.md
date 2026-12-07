@@ -1,6 +1,8 @@
-# UU-IoTDB（Apache IoTDB 2.0.12 Rust Edition）
+# UU-IoTDB — Independent Rust Implementation Compatible with Apache IoTDB® 2.0.12
 
-**UU-IoTDB** 是基于 Rust 全量重构的 [Apache IoTDB 2.0.12](https://iotdb.apache.org/) 高性能时序数据库实现，**零 JRE 依赖**，与 Java IoTDB 2.0.12 在 **TsFile 2.5.0（v3/v4）存储格式、WAL/Mods 文件、Thrift RPC（Binary & Compact）、REST OpenAPI（v1/v2/Table v1）、MQTT 3.1.1、Pipe 跨语言同步协议与 RBAC MD5 认证**上保持高度兼容。
+> **非官方实现与商标声明（Disclaimer）**：本项目（**UU-IoTDB**）是一个独立的开源 Rust 时序数据库实现，兼容 Apache IoTDB® 2.0.12 与 Apache TsFile™ 2.5.0 的存储格式与通信协议，**与 Apache Software Foundation（ASF）无任何官方隶属、赞助或背书关系**。`Apache®`、`Apache IoTDB®`、`IoTDB` 与 `TsFile` 均为 Apache Software Foundation 在美国及/或其他国家的注册商标或商标。
+
+**UU-IoTDB** 是基于 Rust 独立重构的高性能时序数据库实现，**零 JRE 依赖**，与 Apache IoTDB 2.0.12 在 **TsFile 2.5.0（v3/v4）存储格式、WAL/Mods 文件、Thrift RPC（Binary & Compact）、REST OpenAPI（v1/v2/Table v1）、MQTT 3.1.1、Pipe 跨语言同步协议与 RBAC MD5 认证**上保持高度兼容。
 
 ## 核心性能对比（单机 Release vs Java IoTDB 2.0.12）
 
@@ -382,6 +384,6 @@ uu_iotdb/
 - 在线迁移与回退手册：[rust/docs/migration-runbook.md](rust/docs/migration-runbook.md)
 - 插件与扩展开发指南：[rust/docs/plugin-dev-guide.md](rust/docs/plugin-dev-guide.md)
 
-## 开源协议
+## 开源协议与版权声明
 
-本项目遵循 [Apache License 2.0](LICENSE)。
+本项目遵循 [Apache License 2.0](LICENSE)，上游归属与专利声明详见 [NOTICE](NOTICE)。
