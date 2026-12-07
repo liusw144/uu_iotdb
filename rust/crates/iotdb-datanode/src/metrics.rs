@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tracing::{debug, info};
 
 use crate::catalog::Catalog;
-use crate::guard::{AuditLogger, MemoryManager};
+use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
 use crate::rpc::ClientRpcServer;
 use crate::storage_engine::StorageEngine;
 
@@ -19,10 +19,12 @@ use crate::storage_engine::StorageEngine;
 pub struct MetricsRegistry {
     start_time: Instant,
     rpc_requests_total: Arc<AtomicU64>,
+    active_connections: Option<Arc<AtomicU64>>,
     catalog: Arc<Catalog>,
     storage: Option<Arc<StorageEngine>>,
     memory: Option<Arc<MemoryManager>>,
     audit: Option<Arc<AuditLogger>>,
+    disk_monitor: Option<Arc<DiskWatermarkMonitor>>,
 }
 
 impl MetricsRegistry {
@@ -30,23 +32,28 @@ impl MetricsRegistry {
         Self {
             start_time: Instant::now(),
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
+            active_connections: None,
             catalog,
             storage: None,
             memory: None,
             audit: None,
+            disk_monitor: None,
         }
     }
 
     /// Creates a `MetricsRegistry` wired directly into a live `ClientRpcServer`
-    /// to expose RPC traffic, memory watermarks, read-only state, and audit counters.
+    /// to expose RPC traffic, active connections, memory watermarks, disk free space,
+    /// read-only state, and audit counters.
     pub fn from_server(server: Arc<ClientRpcServer>) -> Self {
         Self {
             start_time: Instant::now(),
             rpc_requests_total: Arc::clone(&server.rpc_requests_total),
+            active_connections: Some(Arc::clone(&server.active_connections)),
             catalog: Arc::clone(&server.catalog),
             storage: Some(Arc::clone(&server.storage)),
             memory: Some(Arc::clone(&server.memory)),
             audit: Some(Arc::clone(&server.audit)),
+            disk_monitor: Some(Arc::clone(&server.disk_monitor)),
         }
     }
 
@@ -81,6 +88,16 @@ impl MetricsRegistry {
             Some(a) => (a.events_total(), a.auth_failures_total()),
             None => (0, 0),
         };
+        let active_conns = self
+            .active_connections
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let disk_free = self
+            .disk_monitor
+            .as_ref()
+            .map(|d| d.last_free_bytes())
+            .unwrap_or(0);
 
         format!(
             "# HELP iotdb_rust_up Whether the Rust IoTDB DataNode is up.\n\
@@ -115,7 +132,13 @@ impl MetricsRegistry {
              iotdb_rust_audit_events_total {audit_events}\n\
              # HELP iotdb_rust_audit_auth_failures_total Total authentication/authorization failures.\n\
              # TYPE iotdb_rust_audit_auth_failures_total counter\n\
-             iotdb_rust_audit_auth_failures_total {audit_auth_fail}\n"
+             iotdb_rust_audit_auth_failures_total {audit_auth_fail}\n\
+             # HELP iotdb_rust_active_connections Current active Thrift TCP connections.\n\
+             # TYPE iotdb_rust_active_connections gauge\n\
+             iotdb_rust_active_connections {active_conns}\n\
+             # HELP iotdb_rust_disk_free_bytes Last observed free bytes on DataNode storage volume.\n\
+             # TYPE iotdb_rust_disk_free_bytes gauge\n\
+             iotdb_rust_disk_free_bytes {disk_free}\n"
         )
     }
 

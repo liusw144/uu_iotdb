@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use iotdb_common::{TSStatusCode, IOTDB_VERSION};
@@ -33,7 +34,7 @@ use tracing::{debug, info, warn};
 use crate::auth::Authorizer;
 use crate::catalog::Catalog;
 use crate::executor::execute_statement;
-use crate::guard::{AuditLogger, MemoryManager};
+use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
 use crate::session::{SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tree_executor::execute_tree_statement;
@@ -65,7 +66,11 @@ pub struct ClientRpcServer {
     pub auth: Arc<Authorizer>,
     pub memory: Arc<MemoryManager>,
     pub audit: Arc<AuditLogger>,
+    pub disk_monitor: Arc<DiskWatermarkMonitor>,
     pub rpc_requests_total: Arc<AtomicU64>,
+    pub active_connections: Arc<AtomicU64>,
+    conn_semaphore: Arc<tokio::sync::Semaphore>,
+    idle_timeout: Duration,
 }
 
 impl Default for ClientRpcServer {
@@ -99,6 +104,24 @@ impl ClientRpcServer {
         data_dir: impl AsRef<Path>,
         max_memory_bytes: u64,
     ) -> anyhow::Result<Self> {
+        Self::open_with_limits(
+            data_dir,
+            max_memory_bytes,
+            1024,
+            Duration::from_secs(300),
+            512 * 1024 * 1024,
+        )
+    }
+
+    /// Opens a persistent `ClientRpcServer` with explicit memory, connection, idle-timeout,
+    /// and disk-watermark limits.
+    pub fn open_with_limits(
+        data_dir: impl AsRef<Path>,
+        max_memory_bytes: u64,
+        max_connections: usize,
+        idle_timeout: Duration,
+        disk_min_free_bytes: u64,
+    ) -> anyhow::Result<Self> {
         let root = data_dir.as_ref();
         std::fs::create_dir_all(root)?;
         let catalog_path = root.join("catalog.redb");
@@ -107,6 +130,7 @@ impl ClientRpcServer {
         let tree_schema = SchemaRegion::open(root.join("system").join("schema").join("tree"))?;
         let auth = Authorizer::open(root.join("system").join("users"))?;
         let audit = AuditLogger::open(root.join("system").join("audit.log"))?;
+        let disk_monitor = DiskWatermarkMonitor::new(root, disk_min_free_bytes);
         Ok(Self {
             sessions: Arc::new(SessionManager::new()),
             catalog: Arc::new(catalog),
@@ -117,7 +141,11 @@ impl ClientRpcServer {
             auth: Arc::new(auth),
             memory: Arc::new(MemoryManager::new(max_memory_bytes)),
             audit: Arc::new(audit),
+            disk_monitor: Arc::new(disk_monitor),
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
+            active_connections: Arc::new(AtomicU64::new(0)),
+            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
+            idle_timeout,
         })
     }
 
@@ -139,11 +167,22 @@ impl ClientRpcServer {
                 }
                 accept_res = listener.accept() => {
                     let (stream, peer) = accept_res?;
+                    let permit = match Arc::clone(&self.conn_semaphore).try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            warn!("max connections reached; rejecting TCP client {peer}");
+                            drop(stream);
+                            continue;
+                        }
+                    };
                     let srv = Arc::clone(&self);
+                    srv.active_connections.fetch_add(1, Ordering::Relaxed);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = srv.handle_connection(stream, peer).await {
                             debug!("connection {peer} closed: {e}");
                         }
+                        srv.active_connections.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
             }
@@ -159,10 +198,19 @@ impl ClientRpcServer {
         let _ = stream.set_nodelay(true);
         let mut len_buf = [0u8; 4];
         loop {
-            match stream.read_exact(&mut len_buf).await {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(e) => return Err(e.into()),
+            let read_res =
+                tokio::time::timeout(self.idle_timeout, stream.read_exact(&mut len_buf)).await;
+            match read_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => {
+                    debug!(
+                        "closing idle RPC connection {peer} after {:?}",
+                        self.idle_timeout
+                    );
+                    return Ok(());
+                }
             }
             let frame_len = u32::from_be_bytes(len_buf) as usize;
             if frame_len == 0 || frame_len > MAX_FRAME_SIZE {

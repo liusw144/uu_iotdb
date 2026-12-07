@@ -3,13 +3,17 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+use crate::storage_engine::StorageEngine;
 
 /// Global memory watermark manager preventing OOM kills by enforcing a hard byte budget
 /// across MemTables, query operators, and RPC frame buffers.
@@ -203,5 +207,151 @@ impl AuditLogger {
             let _ = writeln!(f, "{line}");
             let _ = f.flush();
         }
+    }
+}
+
+/// Pluggable probe returning available disk space in bytes for a target directory.
+pub trait DiskSpaceProbe: Send + Sync {
+    fn free_bytes(&self, path: &Path) -> Option<u64>;
+}
+
+/// Zero-`unsafe`, cross-platform OS disk space probe (Linux/macOS/RISC-V via `df -Pk`,
+/// Windows via PowerShell `Get-PSDrive`).
+#[derive(Debug, Default)]
+pub struct OsDiskSpaceProbe;
+
+impl DiskSpaceProbe for OsDiskSpaceProbe {
+    fn free_bytes(&self, path: &Path) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            let out = Command::new("df").arg("-Pk").arg(path).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let data_line = text.lines().nth(1)?;
+            // POSIX df -Pk columns: Filesystem 1024-blocks Used Available Capacity Mounted
+            let avail_kb: u64 = data_line.split_whitespace().nth(3)?.parse().ok()?;
+            Some(avail_kb.saturating_mul(1024))
+        }
+        #[cfg(windows)]
+        {
+            let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let s = abs.to_string_lossy();
+            let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            let drive = trimmed.chars().next()?;
+            if !drive.is_ascii_alphabetic() {
+                return None;
+            }
+            let out = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("(Get-PSDrive -Name '{drive}').Free"),
+                ])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            None
+        }
+    }
+}
+
+/// Background disk watermark monitor that automatically engages `StorageEngine::set_read_only(true)`
+/// when available disk space drops below `min_free_bytes`, and automatically recovers once space
+/// rises above `min_free_bytes + 10%` (hysteresis prevents flapping).
+pub struct DiskWatermarkMonitor {
+    watch_dir: PathBuf,
+    min_free_bytes: u64,
+    recovery_bytes: u64,
+    last_free_bytes: AtomicU64,
+    probe: Arc<dyn DiskSpaceProbe>,
+}
+
+impl DiskWatermarkMonitor {
+    pub fn new(watch_dir: impl AsRef<Path>, min_free_bytes: u64) -> Self {
+        Self::with_probe(watch_dir, min_free_bytes, Arc::new(OsDiskSpaceProbe))
+    }
+
+    pub fn with_probe(
+        watch_dir: impl AsRef<Path>,
+        min_free_bytes: u64,
+        probe: Arc<dyn DiskSpaceProbe>,
+    ) -> Self {
+        let hysteresis = min_free_bytes / 10;
+        Self {
+            watch_dir: watch_dir.as_ref().to_path_buf(),
+            min_free_bytes,
+            recovery_bytes: min_free_bytes.saturating_add(hysteresis),
+            last_free_bytes: AtomicU64::new(0),
+            probe,
+        }
+    }
+
+    pub fn min_free_bytes(&self) -> u64 {
+        self.min_free_bytes
+    }
+
+    pub fn last_free_bytes(&self) -> u64 {
+        self.last_free_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Evaluates disk space once and updates `storage`'s read-only flag accordingly.
+    pub fn check_once(&self, storage: &StorageEngine) -> Option<u64> {
+        let free = self.probe.free_bytes(&self.watch_dir)?;
+        self.last_free_bytes.store(free, Ordering::Relaxed);
+        if free < self.min_free_bytes && !storage.is_read_only() {
+            warn!(
+                "Disk space low on {} (free={} bytes < min={} bytes): engaging read-only protection",
+                self.watch_dir.display(),
+                free,
+                self.min_free_bytes
+            );
+            storage.set_read_only(true);
+        } else if storage.is_read_only() && free >= self.recovery_bytes {
+            info!(
+                "Disk space recovered on {} (free={} bytes >= recovery={} bytes): resuming writable mode",
+                self.watch_dir.display(),
+                free,
+                self.recovery_bytes
+            );
+            storage.set_read_only(false);
+        }
+        Some(free)
+    }
+
+    /// Spawns a periodic background monitor task that runs until `shutdown` signals `true`.
+    pub fn spawn_background_monitor(
+        self: Arc<Self>,
+        storage: Arc<StorageEngine>,
+        interval: Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let mon = Arc::clone(&self);
+                        let st = Arc::clone(&storage);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            mon.check_once(&st);
+                        }).await;
+                    }
+                }
+            }
+        })
     }
 }

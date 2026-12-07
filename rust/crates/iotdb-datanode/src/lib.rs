@@ -26,7 +26,10 @@ pub use catalog::{Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEnt
 pub use cluster::{
     route_data_write, ClusterCacheBroadcaster, ClusterPartitionCache, InternalRpcCommand,
 };
-pub use guard::{AuditEvent, AuditLogger, MemoryManager, MemoryReservation};
+pub use guard::{
+    AuditEvent, AuditLogger, DiskSpaceProbe, DiskWatermarkMonitor, MemoryManager,
+    MemoryReservation, OsDiskSpaceProbe,
+};
 pub use load_export::{
     export_tree_to_csv, import_tree_from_csv, load_tsfile_into_tree, LoadTsFileReport,
 };

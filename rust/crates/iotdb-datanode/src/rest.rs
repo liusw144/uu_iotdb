@@ -94,9 +94,14 @@ impl RestServer {
     async fn handle_conn(&self, mut stream: TcpStream) -> anyhow::Result<()> {
         let mut raw = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
+        let read_timeout = std::time::Duration::from_secs(30);
         let header_end;
         loop {
-            let n = stream.read(&mut tmp).await?;
+            let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => return Ok(()), // slowloris / idle socket timeout
+            };
             if n == 0 {
                 return Ok(());
             }

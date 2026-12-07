@@ -46,6 +46,15 @@ struct Args {
     /// Global MemoryManager OOM ceiling in MiB (default 2048 MiB)
     #[arg(long, default_value_t = 2048)]
     memory_budget_mb: u64,
+    /// Maximum concurrent Thrift TCP client connections (default 1024)
+    #[arg(long, default_value_t = 1024)]
+    max_connections: usize,
+    /// Idle TCP connection timeout in seconds (default 300s)
+    #[arg(long, default_value_t = 300)]
+    idle_timeout_secs: u64,
+    /// Minimum free disk space in MiB before engaging auto read-only protection (0 disables)
+    #[arg(long, default_value_t = 512)]
+    disk_min_free_mb: u64,
 }
 
 #[tokio::main]
@@ -79,10 +88,23 @@ async fn main() -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
     let mem_bytes = args.memory_budget_mb.saturating_mul(1024 * 1024);
-    let server = Arc::new(ClientRpcServer::open_with_memory_budget(
-        &data_dir, mem_bytes,
+    let disk_min_bytes = args.disk_min_free_mb.saturating_mul(1024 * 1024);
+    let server = Arc::new(ClientRpcServer::open_with_limits(
+        &data_dir,
+        mem_bytes,
+        args.max_connections,
+        Duration::from_secs(args.idle_timeout_secs.max(1)),
+        disk_min_bytes,
     )?);
     let (tx, rx) = tokio::sync::watch::channel(false);
+
+    if args.disk_min_free_mb > 0 {
+        Arc::clone(&server.disk_monitor).spawn_background_monitor(
+            Arc::clone(&server.storage),
+            Duration::from_secs(30),
+            rx.clone(),
+        );
+    }
 
     if args.metrics_port > 0 {
         let m_addr = format!("{host}:{}", args.metrics_port);
