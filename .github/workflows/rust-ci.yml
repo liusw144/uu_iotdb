@@ -1,4 +1,4 @@
-name: IoTDB Rust CI & Release
+name: Rust CI
 
 on:
   push:
@@ -9,6 +9,10 @@ on:
   pull_request:
     paths:
       - 'rust/**'
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check-and-test:
@@ -22,6 +26,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
       - name: Format check
         working-directory: rust
         run: cargo fmt --all -- --check
@@ -31,9 +38,6 @@ jobs:
       - name: Workspace unit & integration tests
         working-directory: rust
         run: cargo test --workspace
-      - name: Build release binaries
-        working-directory: rust
-        run: cargo build --release -p iotdb-datanode -p iotdb-confignode -p iotdb-tools
 
   supply-chain-audit:
     runs-on: ubuntu-latest
