@@ -203,15 +203,11 @@ impl Authorizer {
         let Some(ref snap) = self.snapshot_path else {
             return Ok(());
         };
-        let tmp = snap.with_extension("snapshot.tmp");
         let bytes = serde_json::to_vec(state).map_err(|e| {
             IoTDBError::status(TSStatusCode::AuthIoException, format!("encode auth: {e}"))
         })?;
-        fs::write(&tmp, &bytes).map_err(|e| {
-            IoTDBError::status(TSStatusCode::AuthIoException, format!("write auth: {e}"))
-        })?;
-        fs::rename(&tmp, snap).map_err(|e| {
-            IoTDBError::status(TSStatusCode::AuthIoException, format!("rename auth: {e}"))
+        iotdb_common::atomic_write_synced(snap, &bytes).map_err(|e| {
+            IoTDBError::status(TSStatusCode::AuthIoException, format!("persist auth: {e}"))
         })?;
         Ok(())
     }

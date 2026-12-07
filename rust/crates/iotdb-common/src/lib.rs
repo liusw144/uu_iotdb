@@ -2,12 +2,14 @@
 //! Common status codes, configuration types, data types, paths, and utilities for IoTDB Rust port.
 
 pub mod config;
+pub mod fs_util;
 pub mod path;
 pub mod properties;
 pub mod status;
 pub mod time_partition;
 
 pub use config::{CompactionPriority, IoTDBConfig, TimestampPrecision, WalMode};
+pub use fs_util::{atomic_write_synced, sync_parent_dir};
 pub use path::PartialPath;
 pub use properties::Properties;
 pub use status::{IoTDBError, Result, TSStatusCode};

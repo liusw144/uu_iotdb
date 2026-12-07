@@ -10,20 +10,43 @@ use tokio::net::TcpListener;
 use tracing::{debug, info};
 
 use crate::catalog::Catalog;
+use crate::guard::{AuditLogger, MemoryManager};
+use crate::rpc::ClientRpcServer;
+use crate::storage_engine::StorageEngine;
 
-/// Lightweight Prometheus metrics registry for the standalone Rust DataNode.
+/// Production Prometheus metrics registry and Kubernetes health probe server
+/// (`/metrics`, `/healthz`, `/readyz`) for the standalone Rust DataNode.
 pub struct MetricsRegistry {
     start_time: Instant,
-    rpc_requests_total: AtomicU64,
+    rpc_requests_total: Arc<AtomicU64>,
     catalog: Arc<Catalog>,
+    storage: Option<Arc<StorageEngine>>,
+    memory: Option<Arc<MemoryManager>>,
+    audit: Option<Arc<AuditLogger>>,
 }
 
 impl MetricsRegistry {
     pub fn new(catalog: Arc<Catalog>) -> Self {
         Self {
             start_time: Instant::now(),
-            rpc_requests_total: AtomicU64::new(0),
+            rpc_requests_total: Arc::new(AtomicU64::new(0)),
             catalog,
+            storage: None,
+            memory: None,
+            audit: None,
+        }
+    }
+
+    /// Creates a `MetricsRegistry` wired directly into a live `ClientRpcServer`
+    /// to expose RPC traffic, memory watermarks, read-only state, and audit counters.
+    pub fn from_server(server: Arc<ClientRpcServer>) -> Self {
+        Self {
+            start_time: Instant::now(),
+            rpc_requests_total: Arc::clone(&server.rpc_requests_total),
+            catalog: Arc::clone(&server.catalog),
+            storage: Some(Arc::clone(&server.storage)),
+            memory: Some(Arc::clone(&server.memory)),
+            audit: Some(Arc::clone(&server.audit)),
         }
     }
 
@@ -31,11 +54,34 @@ impl MetricsRegistry {
         self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Returns whether the node is currently in read-only protection mode.
+    pub fn is_read_only(&self) -> bool {
+        self.storage
+            .as_ref()
+            .map(|s| s.is_read_only())
+            .unwrap_or(false)
+    }
+
     /// Render Prometheus text exposition format (`text/plain; version=0.0.4`).
     pub fn render_prometheus(&self) -> String {
         let uptime = self.start_time.elapsed().as_secs_f64();
         let reqs = self.rpc_requests_total.load(Ordering::Relaxed);
         let dbs = self.catalog.list_databases().len();
+        let read_only = if self.is_read_only() { 1 } else { 0 };
+        let (mem_used, mem_peak, mem_max, mem_rej) = match &self.memory {
+            Some(m) => (
+                m.used_bytes(),
+                m.peak_bytes(),
+                m.max_bytes(),
+                m.rejected_total(),
+            ),
+            None => (0, 0, 0, 0),
+        };
+        let (audit_events, audit_auth_fail) = match &self.audit {
+            Some(a) => (a.events_total(), a.auth_failures_total()),
+            None => (0, 0),
+        };
+
         format!(
             "# HELP iotdb_rust_up Whether the Rust IoTDB DataNode is up.\n\
              # TYPE iotdb_rust_up gauge\n\
@@ -48,18 +94,73 @@ impl MetricsRegistry {
              iotdb_rust_databases_total {dbs}\n\
              # HELP iotdb_rust_rpc_requests_total Total Thrift RPC requests handled.\n\
              # TYPE iotdb_rust_rpc_requests_total counter\n\
-             iotdb_rust_rpc_requests_total {reqs}\n"
+             iotdb_rust_rpc_requests_total {reqs}\n\
+             # HELP iotdb_rust_read_only Whether StorageEngine is in read-only protection mode (1=read-only).\n\
+             # TYPE iotdb_rust_read_only gauge\n\
+             iotdb_rust_read_only {read_only}\n\
+             # HELP iotdb_rust_memory_used_bytes Current reserved bytes in MemoryManager.\n\
+             # TYPE iotdb_rust_memory_used_bytes gauge\n\
+             iotdb_rust_memory_used_bytes {mem_used}\n\
+             # HELP iotdb_rust_memory_peak_bytes Peak reserved bytes in MemoryManager.\n\
+             # TYPE iotdb_rust_memory_peak_bytes gauge\n\
+             iotdb_rust_memory_peak_bytes {mem_peak}\n\
+             # HELP iotdb_rust_memory_max_bytes Configured global memory budget in bytes.\n\
+             # TYPE iotdb_rust_memory_max_bytes gauge\n\
+             iotdb_rust_memory_max_bytes {mem_max}\n\
+             # HELP iotdb_rust_memory_rejected_total Total requests rejected by OOM MemoryManager.\n\
+             # TYPE iotdb_rust_memory_rejected_total counter\n\
+             iotdb_rust_memory_rejected_total {mem_rej}\n\
+             # HELP iotdb_rust_audit_events_total Total security audit events recorded.\n\
+             # TYPE iotdb_rust_audit_events_total counter\n\
+             iotdb_rust_audit_events_total {audit_events}\n\
+             # HELP iotdb_rust_audit_auth_failures_total Total authentication/authorization failures.\n\
+             # TYPE iotdb_rust_audit_auth_failures_total counter\n\
+             iotdb_rust_audit_auth_failures_total {audit_auth_fail}\n"
         )
     }
 
-    /// Serve HTTP `/metrics` on `listener` until `shutdown` resolves.
+    /// Dispatches an HTTP request path to `/metrics`, `/healthz`, or `/readyz`.
+    pub fn route_http(&self, path: &str) -> (&'static str, &'static str, String) {
+        let clean = path.split('?').next().unwrap_or(path);
+        match clean {
+            "/healthz" => (
+                "200 OK",
+                "application/json",
+                "{\"status\":\"ok\"}".to_string(),
+            ),
+            "/readyz" => {
+                if self.is_read_only() {
+                    (
+                        "503 Service Unavailable",
+                        "application/json",
+                        "{\"status\":\"read_only\",\"read_only\":true}".to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        "{\"status\":\"ready\",\"read_only\":false}".to_string(),
+                    )
+                }
+            }
+            _ => (
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                self.render_prometheus(),
+            ),
+        }
+    }
+
+    /// Serve HTTP `/metrics`, `/healthz`, and `/readyz` on `listener` until `shutdown` resolves.
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let addr = listener.local_addr()?;
-        info!("Prometheus metrics endpoint listening on http://{addr}/metrics");
+        info!(
+            "Prometheus metrics & health probes listening on http://{addr} (/metrics, /healthz, /readyz)"
+        );
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -72,10 +173,16 @@ impl MetricsRegistry {
                     let reg = Arc::clone(&self);
                     tokio::spawn(async move {
                         let mut buf = [0u8; 1024];
-                        let _ = stream.read(&mut buf).await;
-                        let body = reg.render_prometheus();
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req_line = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_line
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/metrics");
+                        let (status, content_type, body) = reg.route_http(path);
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
                             body
                         );

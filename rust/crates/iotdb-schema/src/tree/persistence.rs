@@ -503,6 +503,7 @@ impl SchemaRegion {
                 format!("rename snapshot: {e}"),
             )
         })?;
+        iotdb_common::sync_parent_dir(&final_path)?;
         if let Some(mlog) = guard.mlog.as_mut() {
             mlog.reset()?;
         }
@@ -545,7 +546,7 @@ fn save_snapshot(path: &Path, mtree: &MTree) -> Result<()> {
             format!("write snap body: {e}"),
         )
     })?;
-    file.sync_data().map_err(|e| {
+    file.sync_all().map_err(|e| {
         IoTDBError::status(TSStatusCode::InternalServerError, format!("sync snap: {e}"))
     })?;
     Ok(())

@@ -43,6 +43,9 @@ struct Args {
     /// Background MemTable flush interval in seconds (0 disables periodic flusher)
     #[arg(long, default_value_t = 30)]
     flush_interval_secs: u64,
+    /// Global MemoryManager OOM ceiling in MiB (default 2048 MiB)
+    #[arg(long, default_value_t = 2048)]
+    memory_budget_mb: u64,
 }
 
 #[tokio::main]
@@ -75,15 +78,18 @@ async fn main() -> Result<()> {
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
-    let server = Arc::new(ClientRpcServer::open(&data_dir)?);
+    let mem_bytes = args.memory_budget_mb.saturating_mul(1024 * 1024);
+    let server = Arc::new(ClientRpcServer::open_with_memory_budget(
+        &data_dir, mem_bytes,
+    )?);
     let (tx, rx) = tokio::sync::watch::channel(false);
 
     if args.metrics_port > 0 {
         let m_addr = format!("{host}:{}", args.metrics_port);
         let m_listener = TcpListener::bind(&m_addr).await?;
-        let metrics = Arc::new(MetricsRegistry::new(Arc::clone(&server.catalog)));
+        let metrics = Arc::new(MetricsRegistry::from_server(Arc::clone(&server)));
         let m_rx = rx.clone();
-        info!("Prometheus metrics endpoint listening on http://{m_addr}/metrics");
+        info!("Prometheus metrics & health probes listening on http://{m_addr}/metrics");
         tokio::spawn(async move {
             let _ = metrics.serve(m_listener, m_rx).await;
         });

@@ -17,6 +17,7 @@ pub struct MemoryManager {
     max_bytes: u64,
     used_bytes: AtomicU64,
     peak_bytes: AtomicU64,
+    rejected_total: AtomicU64,
 }
 
 impl MemoryManager {
@@ -26,6 +27,7 @@ impl MemoryManager {
             max_bytes,
             used_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
+            rejected_total: AtomicU64::new(0),
         }
     }
 
@@ -46,6 +48,10 @@ impl MemoryManager {
         self.peak_bytes.load(Ordering::Relaxed)
     }
 
+    pub fn rejected_total(&self) -> u64 {
+        self.rejected_total.load(Ordering::Relaxed)
+    }
+
     /// Attempts to reserve `bytes` from the global memory pool.
     /// Returns an RAII [`MemoryReservation`] that automatically releases on `Drop`,
     /// or `TSStatusCode::MppMemoryNotEnough (709)` if the budget would be exceeded.
@@ -54,6 +60,7 @@ impl MemoryManager {
         loop {
             let next = cur.saturating_add(bytes);
             if next > self.max_bytes {
+                self.rejected_total.fetch_add(1, Ordering::Relaxed);
                 return Err(IoTDBError::status(
                     TSStatusCode::MppMemoryNotEnough,
                     format!(
@@ -125,6 +132,8 @@ pub struct AuditEvent {
 pub struct AuditLogger {
     path: PathBuf,
     file: Mutex<File>,
+    events_total: AtomicU64,
+    auth_failures_total: AtomicU64,
 }
 
 impl AuditLogger {
@@ -151,6 +160,8 @@ impl AuditLogger {
         Ok(Self {
             path,
             file: Mutex::new(file),
+            events_total: AtomicU64::new(0),
+            auth_failures_total: AtomicU64::new(0),
         })
     }
 
@@ -158,7 +169,24 @@ impl AuditLogger {
         &self.path
     }
 
+    pub fn events_total(&self) -> u64 {
+        self.events_total.load(Ordering::Relaxed)
+    }
+
+    pub fn auth_failures_total(&self) -> u64 {
+        self.auth_failures_total.load(Ordering::Relaxed)
+    }
+
     pub fn record(&self, username: &str, action: &str, target: &str, code: TSStatusCode) {
+        self.events_total.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            code,
+            TSStatusCode::WrongLoginPassword
+                | TSStatusCode::UserNotExist
+                | TSStatusCode::NoPermission
+        ) {
+            self.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+        }
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

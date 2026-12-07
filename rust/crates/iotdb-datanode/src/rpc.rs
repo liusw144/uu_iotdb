@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -64,6 +65,7 @@ pub struct ClientRpcServer {
     pub auth: Arc<Authorizer>,
     pub memory: Arc<MemoryManager>,
     pub audit: Arc<AuditLogger>,
+    pub rpc_requests_total: Arc<AtomicU64>,
 }
 
 impl Default for ClientRpcServer {
@@ -86,8 +88,17 @@ impl ClientRpcServer {
         Self::open(&tmp_dir).expect("failed to open ephemeral DataNode")
     }
 
-    /// Opens a persistent `ClientRpcServer` storing metadata and data under `data_dir`.
+    /// Opens a persistent `ClientRpcServer` storing metadata and data under `data_dir`
+    /// with the default 2 GiB global memory budget.
     pub fn open(data_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::open_with_memory_budget(data_dir, 2 * 1024 * 1024 * 1024)
+    }
+
+    /// Opens a persistent `ClientRpcServer` with an explicit global memory ceiling in bytes.
+    pub fn open_with_memory_budget(
+        data_dir: impl AsRef<Path>,
+        max_memory_bytes: u64,
+    ) -> anyhow::Result<Self> {
         let root = data_dir.as_ref();
         std::fs::create_dir_all(root)?;
         let catalog_path = root.join("catalog.redb");
@@ -104,8 +115,9 @@ impl ClientRpcServer {
             tree_write_config: TreeWriteConfig::default(),
             tree_last_cache: Arc::new(TreeLastCache::new()),
             auth: Arc::new(auth),
-            memory: Arc::new(MemoryManager::default_budget()),
+            memory: Arc::new(MemoryManager::new(max_memory_bytes)),
             audit: Arc::new(audit),
+            rpc_requests_total: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -156,6 +168,11 @@ impl ClientRpcServer {
             if frame_len == 0 || frame_len > MAX_FRAME_SIZE {
                 anyhow::bail!("invalid Thrift frame length {frame_len} from {peer}");
             }
+            let _mem_guard = self
+                .memory
+                .try_reserve(frame_len as u64)
+                .map_err(|e| anyhow::anyhow!("OOM guard rejected frame from {peer}: {e}"))?;
+            self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
             let mut frame = vec![0u8; frame_len];
             stream.read_exact(&mut frame).await?;
 
