@@ -12,6 +12,8 @@ use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use parking_lot::{Mutex, RwLock};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use crate::traits::StateMachine;
 use crate::types::{ConsensusGroupId, ConsensusRequest, ConsensusResponse};
@@ -420,6 +422,176 @@ impl IoTTransport for InMemoryIoTRouter {
             )
         })?;
         target.handle_rpc(req)
+    }
+}
+
+const MAX_IOT_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Real TCP length-prefixed JSON server for multi-process `IoTConsensus` WAL & snapshot replication.
+pub struct TcpIoTServer;
+
+impl TcpIoTServer {
+    pub async fn serve(
+        listener: TcpListener,
+        node: Arc<IoTConsensusNode>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = listener.accept() => {
+                    let (mut stream, _) = res?;
+                    let _ = stream.set_nodelay(true);
+                    let n = Arc::clone(&node);
+                    tokio::spawn(async move {
+                        let io_timeout = std::time::Duration::from_secs(10);
+                        let mut len_buf = [0u8; 4];
+                        if tokio::time::timeout(io_timeout, stream.read_exact(&mut len_buf))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_none()
+                        {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        if len == 0 || len > MAX_IOT_FRAME_BYTES {
+                            return;
+                        }
+                        let mut buf = vec![0u8; len];
+                        if tokio::time::timeout(io_timeout, stream.read_exact(&mut buf))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_none()
+                        {
+                            return;
+                        }
+                        if let Ok(req) = serde_json::from_slice::<IoTRpcRequest>(&buf) {
+                            if let Ok(resp) = n.handle_rpc(req) {
+                                if let Ok(out) = serde_json::to_vec(&resp) {
+                                    let _ = stream.write_all(&(out.len() as u32).to_be_bytes()).await;
+                                    let _ = stream.write_all(&out).await;
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Real TCP [`IoTTransport`] connecting peer IDs to `SocketAddr` endpoints with bounded timeouts.
+pub struct TcpIoTTransport {
+    peers: RwLock<HashMap<i32, std::net::SocketAddr>>,
+    timeout: std::time::Duration,
+}
+
+impl Default for TcpIoTTransport {
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(2))
+    }
+}
+
+impl TcpIoTTransport {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            peers: RwLock::new(HashMap::new()),
+            timeout,
+        }
+    }
+
+    pub fn register_peer(&self, node_id: i32, addr: std::net::SocketAddr) {
+        self.peers.write().insert(node_id, addr);
+    }
+
+    pub fn unregister_peer(&self, node_id: i32) {
+        self.peers.write().remove(&node_id);
+    }
+}
+
+impl IoTTransport for TcpIoTTransport {
+    fn send(&self, _from: i32, to: i32, req: IoTRpcRequest) -> Result<IoTRpcResponse> {
+        use std::io::{Read, Write};
+
+        let addr = *self.peers.read().get(&to).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("no TCP endpoint registered for IoTConsensus peer {to}"),
+            )
+        })?;
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&addr, self.timeout).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("connect IoTConsensus peer {to} ({addr}): {e}"),
+                )
+            })?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+
+        let payload = serde_json::to_vec(&req).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("encode iot: {e}"),
+            )
+        })?;
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("write len to IoTConsensus peer {to}: {e}"),
+                )
+            })?;
+        stream.write_all(&payload).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("write payload to IoTConsensus peer {to}: {e}"),
+            )
+        })?;
+        stream.flush().map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("flush to IoTConsensus peer {to}: {e}"),
+            )
+        })?;
+
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("read reply len from IoTConsensus peer {to}: {e}"),
+            )
+        })?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_IOT_FRAME_BYTES {
+            return Err(IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("invalid IoTConsensus reply frame length {len} from peer {to}"),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("read reply body from IoTConsensus peer {to}: {e}"),
+            )
+        })?;
+        serde_json::from_slice(&buf).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("decode iot: {e}"),
+            )
+        })
     }
 }
 

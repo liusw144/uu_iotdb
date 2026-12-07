@@ -2,6 +2,22 @@
 
 All notable changes to **UU-IoTDB** are documented in this file.
 
+## [0.2.0] - 2026-12-07
+
+### Added
+- **Real TCP Distributed Consensus & Internal RPC (`iotdb-consensus`, `iotdb-datanode`)**:
+  - `TcpRaftTransport` + hardened `TcpRaftServer` (64 MiB frame guard, 10s I/O timeout, `TCP_NODELAY`) with 3-node real TCP failover & `InstallSnapshot` catch-up E2E verification.
+  - `TcpIoTTransport` + `TcpIoTServer` for real TCP multi-leader `IoTConsensus` WAL & snapshot replication.
+  - `DataNodeInternalRpcServer` + `DataNodeInternalRpcClient` for real TCP cross-node SQL write forwarding (`ForwardSqlWrite`) and remote partition/schema cache invalidation.
+- **Storage Maintenance & Log Rotation (`iotdb-storage`, `iotdb-datanode`)**:
+  - Background inner-space Compaction (`DataRegion::compact_inner_space`) & TTL expired TsFile purge (`StorageEngine::spawn_background_maintenance`, `--compaction-interval-secs`).
+  - Automatic size-based rotation for `audit.log` (64 MiB default, 5 retained backups).
+- **Server-Side Query Pagination & Governance (`iotdb-datanode`)**:
+  - `QueryManager` + real Thrift `fetchResultsV2` / `closeOperation` cursor pagination (`fetch_size` row slicing).
+  - `SHOW QUERIES`, RBAC-enforced `KILL QUERY <id>`, slow query detection (`--slow-query-ms`), and new Prometheus metrics (`iotdb_rust_tsfiles_total`, `iotdb_rust_compactions_total`, `iotdb_rust_ttl_purged_files_total`, `iotdb_rust_audit_rotations_total`, `iotdb_rust_active_queries`, `iotdb_rust_slow_queries_total`).
+- **Automated Multi-Arch GitHub Releases**:
+  - `.github/workflows/release.yml` automatically attaches Windows x64 (`.zip`), Linux x64, ARM64, and RISC-V 64 (`.tar.gz`) binaries + `SHA256SUMS.txt` directly to every `v*` GitHub Release tag.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
