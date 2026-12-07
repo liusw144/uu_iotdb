@@ -3,11 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use iotdb_common::Result;
+use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use iotdb_storage::{DataRegion, DataRegionConfig};
 use parking_lot::{Mutex, RwLock};
+use tracing::{debug, warn};
 
 use crate::catalog::{normalize_ident, DatabaseMeta};
 
@@ -15,6 +18,7 @@ use crate::catalog::{normalize_ident, DatabaseMeta};
 pub struct StorageEngine {
     datanode_dir: PathBuf,
     regions: RwLock<HashMap<String, Arc<Mutex<DataRegion>>>>,
+    read_only: AtomicBool,
 }
 
 impl StorageEngine {
@@ -22,7 +26,56 @@ impl StorageEngine {
         Self {
             datanode_dir: datanode_dir.as_ref().to_path_buf(),
             regions: RwLock::new(HashMap::new()),
+            read_only: AtomicBool::new(false),
         }
+    }
+
+    /// Toggles system read-only protection (`TSStatusCode::SystemReadOnly = 600`).
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::SeqCst);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Rejects writes with `TSStatusCode::SystemReadOnly (600)` when the engine is in read-only mode.
+    pub fn check_writable(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Err(IoTDBError::status(
+                TSStatusCode::SystemReadOnly,
+                "system is in read-only mode (disk watermark or admin lock)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Spawns a periodic background async flusher that persists active MemTables to TsFiles.
+    pub fn spawn_background_flusher(
+        self: Arc<Self>,
+        interval: Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if let Err(e) = self.flush_all() {
+                            warn!("background flush error: {e}");
+                        } else {
+                            debug!("background flush cycle completed");
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub fn datanode_dir(&self) -> &Path {

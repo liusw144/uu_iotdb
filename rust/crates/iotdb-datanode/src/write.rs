@@ -41,6 +41,7 @@ pub fn write_table_batch(
     catalog: &Catalog,
     storage: &StorageEngine,
 ) -> Result<()> {
+    storage.check_writable()?;
     let db_name = normalize_ident(database);
     let tbl_name = normalize_ident(table);
     let db_meta = catalog.get_database(&db_name).ok_or_else(|| {

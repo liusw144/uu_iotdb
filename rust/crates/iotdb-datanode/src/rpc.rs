@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use iotdb_common::{TSStatusCode, IOTDB_VERSION};
+use iotdb_query::TreeLastCache;
 use iotdb_schema::SchemaRegion;
 use iotdb_thrift::client::{
     ServerProperties, TsCloseSessionReq, TsExecuteStatementReq, TsExecuteStatementResp,
@@ -33,6 +34,7 @@ use crate::catalog::Catalog;
 use crate::executor::execute_statement;
 use crate::session::{SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
+use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::{
     execute_tree_insert_record, execute_tree_insert_records,
     execute_tree_insert_records_of_one_device, execute_tree_insert_string_record,
@@ -57,6 +59,7 @@ pub struct ClientRpcServer {
     pub storage: Arc<StorageEngine>,
     pub tree_schema: Arc<SchemaRegion>,
     pub tree_write_config: TreeWriteConfig,
+    pub tree_last_cache: Arc<TreeLastCache>,
     pub auth: Arc<Authorizer>,
 }
 
@@ -95,6 +98,7 @@ impl ClientRpcServer {
             storage: Arc::new(storage),
             tree_schema: Arc::new(tree_schema),
             tree_write_config: TreeWriteConfig::default(),
+            tree_last_cache: Arc::new(TreeLastCache::new()),
             auth: Arc::new(auth),
         })
     }
@@ -490,14 +494,17 @@ impl ClientRpcServer {
             }
         }
 
-        match self.sessions.open_session(
-            req.username.as_str(),
-            req.password.as_deref(),
-            req.zone_id.as_str(),
-            dialect,
-            database,
-        ) {
-            Ok(session_id) => {
+        match self
+            .auth
+            .authenticate(req.username.as_str(), req.password.as_deref().unwrap_or(""))
+        {
+            Ok(()) => {
+                let session_id = self.sessions.create_authenticated_session(
+                    req.username.as_str(),
+                    req.zone_id.as_str(),
+                    dialect,
+                    database,
+                );
                 let mut cfg = AHashMap::default();
                 cfg.insert("version".into(), IOTDB_VERSION.into());
                 cfg.insert("timestamp_precision".into(), "ms".into());
@@ -526,6 +533,19 @@ impl ClientRpcServer {
     }
 
     fn handle_execute_statement(&self, req: TsExecuteStatementReq) -> TsExecuteStatementResp {
+        if let Some(session) = self.sessions.get_session(req.session_id) {
+            if session.sql_dialect == SqlDialect::Tree {
+                return execute_tree_statement(
+                    &req.statement,
+                    &session,
+                    &self.auth,
+                    &self.tree_schema,
+                    &self.storage,
+                    &self.tree_write_config,
+                    &self.tree_last_cache,
+                );
+            }
+        }
         execute_statement(
             &req.statement,
             req.session_id,

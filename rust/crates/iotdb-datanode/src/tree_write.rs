@@ -331,6 +331,7 @@ pub fn write_tree_row(
     storage: &StorageEngine,
     cfg: &TreeWriteConfig,
 ) -> Result<()> {
+    storage.check_writable()?;
     let device_path = PartialPath::parse(prefix_path)?;
     let (db, schemas) = ensure_device_measurements(
         &device_path,
@@ -533,6 +534,7 @@ fn write_tree_string_row(
     storage: &StorageEngine,
     cfg: &TreeWriteConfig,
 ) -> Result<()> {
+    storage.check_writable()?;
     let device_path = PartialPath::parse(prefix_path)?;
     let inferred: Vec<Option<TSDataType>> = values_str
         .iter()
@@ -633,6 +635,7 @@ fn write_tree_tablet_raw(
     if row_count == 0 {
         return Ok(());
     }
+    storage.check_writable()?;
     let device_path = PartialPath::parse(prefix_path)?;
 
     // Decode timestamps.

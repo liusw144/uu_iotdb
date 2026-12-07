@@ -1,0 +1,340 @@
+// Ported from:
+// - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/plan/Coordinator.java
+//! Unified tree-model SQL statement executor with RBAC enforcement and `TsBlock` wire responses.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use iotdb_common::{PartialPath, Result, TSStatusCode, IOTDB_VERSION};
+use iotdb_query::{execute_tree_advanced_query_sql, QueryResultSet, TreeDataSource, TreeLastCache};
+use iotdb_schema::SchemaRegion;
+use iotdb_sql::{parse_tree_sql, TreeStatement};
+use iotdb_storage::DataRegion;
+use iotdb_thrift::client::TsExecuteStatementResp;
+use iotdb_thrift::common::TsStatus;
+use parking_lot::Mutex;
+use tsfile::enums::TSDataType;
+use tsfile::reader::TsValue;
+use tsfile::utils::Binary;
+
+use crate::auth::{Authorizer, TreePrivilege};
+use crate::session::ClientSession;
+use crate::storage_engine::StorageEngine;
+use crate::tree_write::{execute_tree_ddl_or_insert_sql, TreeWriteConfig};
+use crate::tsblock::{TsBlock, TsColumn};
+
+struct StorageTreeDataSource<'a>(&'a StorageEngine);
+
+impl TreeDataSource for StorageTreeDataSource<'_> {
+    fn get_region(&self, database: &str) -> Result<Option<Arc<Mutex<DataRegion>>>> {
+        Ok(Some(self.0.get_or_open_tree_region(database)?))
+    }
+}
+
+/// Executes a tree-model SQL statement with RBAC privilege checks and encodes
+/// query/show results into `TsExecuteStatementResp` (`TsBlock` wire frames).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_tree_statement(
+    sql: &str,
+    session: &ClientSession,
+    auth: &Authorizer,
+    schema: &SchemaRegion,
+    storage: &StorageEngine,
+    write_cfg: &TreeWriteConfig,
+    last_cache: &TreeLastCache,
+) -> TsExecuteStatementResp {
+    match execute_tree_statement_inner(sql, session, auth, schema, storage, write_cfg, last_cache) {
+        Ok(resp) => resp,
+        Err(e) => err_resp(e.status_code(), e.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_tree_statement_inner(
+    sql: &str,
+    session: &ClientSession,
+    auth: &Authorizer,
+    schema: &SchemaRegion,
+    storage: &StorageEngine,
+    write_cfg: &TreeWriteConfig,
+    last_cache: &TreeLastCache,
+) -> Result<TsExecuteStatementResp> {
+    let stmt = parse_tree_sql(sql)?;
+    let user = &session.username;
+
+    match &stmt {
+        TreeStatement::ShowVersion => {
+            let cols = vec![
+                (
+                    "Version",
+                    TSDataType::Text,
+                    vec![Some(TsValue::Text(Binary::from_str_utf8(IOTDB_VERSION)))],
+                ),
+                (
+                    "BuildInfo",
+                    TSDataType::Text,
+                    vec![Some(TsValue::Text(Binary::from_str_utf8("uu-iotdb-rust")))],
+                ),
+            ];
+            build_dataset_resp(cols, true)
+        }
+        TreeStatement::ShowDatabases { pattern, .. } => {
+            let pat = PartialPath::parse(pattern.as_deref().unwrap_or("root.**"))?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+            let dbs = schema.list_databases(&pat);
+            let vals = dbs
+                .into_iter()
+                .map(|d| Some(TsValue::Text(Binary::from_str_utf8(&d))))
+                .collect();
+            build_dataset_resp(vec![("Database", TSDataType::Text, vals)], true)
+        }
+        TreeStatement::ShowTimeseries { pattern, .. } => {
+            let pat = PartialPath::parse(pattern.as_deref().unwrap_or("root.**"))?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+            let list = schema.show_timeseries(&pat, false, None)?;
+            let paths = list
+                .iter()
+                .map(|s| Some(TsValue::Text(Binary::from_str_utf8(&s.full_path))))
+                .collect();
+            let dbs = list
+                .iter()
+                .map(|s| Some(TsValue::Text(Binary::from_str_utf8(&s.database))))
+                .collect();
+            let dts = list
+                .iter()
+                .map(|s| {
+                    Some(TsValue::Text(Binary::from_str_utf8(
+                        s.data_type.as_java_name(),
+                    )))
+                })
+                .collect();
+            build_dataset_resp(
+                vec![
+                    ("Timeseries", TSDataType::Text, paths),
+                    ("Database", TSDataType::Text, dbs),
+                    ("DataType", TSDataType::Text, dts),
+                ],
+                true,
+            )
+        }
+        TreeStatement::ShowDevices { pattern, .. } => {
+            let pat = PartialPath::parse(pattern.as_deref().unwrap_or("root.**"))?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+            let list = schema.show_devices(&pat, false)?;
+            let devs = list
+                .iter()
+                .map(|d| Some(TsValue::Text(Binary::from_str_utf8(&d.device_path))))
+                .collect();
+            let aligned = list
+                .iter()
+                .map(|d| Some(TsValue::Boolean(d.is_aligned)))
+                .collect();
+            build_dataset_resp(
+                vec![
+                    ("Device", TSDataType::Text, devs),
+                    ("IsAligned", TSDataType::Boolean, aligned),
+                ],
+                true,
+            )
+        }
+        TreeStatement::CountDatabases { pattern } => {
+            let pat = PartialPath::parse(pattern.as_deref().unwrap_or("root.**"))?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+            let n = schema.list_databases(&pat).len() as i64;
+            build_dataset_resp(
+                vec![("count", TSDataType::Int64, vec![Some(TsValue::Int64(n))])],
+                true,
+            )
+        }
+        TreeStatement::CountTimeseries { pattern, .. } => {
+            let pat = PartialPath::parse(pattern.as_deref().unwrap_or("root.**"))?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+            let n = schema.count_timeseries(&pat, false, None)? as i64;
+            build_dataset_resp(
+                vec![(
+                    "count(timeseries)",
+                    TSDataType::Int64,
+                    vec![Some(TsValue::Int64(n))],
+                )],
+                true,
+            )
+        }
+        TreeStatement::CountDevices { pattern } => {
+            let pat = PartialPath::parse(pattern.as_deref().unwrap_or("root.**"))?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+            let n = schema.count_devices(&pat, false)? as i64;
+            build_dataset_resp(
+                vec![(
+                    "count(devices)",
+                    TSDataType::Int64,
+                    vec![Some(TsValue::Int64(n))],
+                )],
+                true,
+            )
+        }
+        TreeStatement::Select(sel) => {
+            for from_p in &sel.from_paths {
+                let pat = PartialPath::parse(from_p)?;
+                auth.check_tree_privilege(user, &pat, TreePrivilege::ReadData)?;
+            }
+            let ds = StorageTreeDataSource(storage);
+            let rs = execute_tree_advanced_query_sql(sql, schema, &ds, Some(last_cache))?;
+            result_set_to_resp(rs)
+        }
+        TreeStatement::CreateDatabase { path, .. }
+        | TreeStatement::CreateTimeseries { path, .. }
+        | TreeStatement::AlterTimeseries { path, .. } => {
+            let pat = PartialPath::parse(path)?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)?;
+            execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            Ok(ok_empty_resp())
+        }
+        TreeStatement::CreateAlignedTimeseries { device_path, .. } => {
+            let pat = PartialPath::parse(device_path)?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)?;
+            execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            Ok(ok_empty_resp())
+        }
+        TreeStatement::DeleteDatabase { patterns }
+        | TreeStatement::DeleteTimeseries { patterns } => {
+            for p in patterns {
+                let pat = PartialPath::parse(p)?;
+                auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)?;
+            }
+            execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            Ok(ok_empty_resp())
+        }
+        TreeStatement::Insert { device_path, .. } => {
+            let pat = PartialPath::parse(device_path)?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::WriteData)?;
+            execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            Ok(ok_empty_resp())
+        }
+        TreeStatement::Flush { .. } => {
+            storage.flush_all()?;
+            Ok(ok_empty_resp())
+        }
+        _ => {
+            execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            Ok(ok_empty_resp())
+        }
+    }
+}
+
+fn result_set_to_resp(rs: QueryResultSet) -> Result<TsExecuteStatementResp> {
+    let has_time = !rs.columns.is_empty() && rs.columns[0].name == "Time";
+    let start_col = usize::from(has_time);
+    let times: Vec<i64> = if has_time {
+        rs.columns[0]
+            .values
+            .iter()
+            .map(|v| match v {
+                Some(TsValue::Timestamp(t)) | Some(TsValue::Int64(t)) => *t,
+                _ => 0,
+            })
+            .collect()
+    } else {
+        vec![0; rs.row_count]
+    };
+
+    let col_names: Vec<iotdb_thrift::pilota::FastStr> = rs.columns[start_col..]
+        .iter()
+        .map(|c| c.name.clone().into())
+        .collect();
+    let data_types: Vec<iotdb_thrift::pilota::FastStr> = rs.columns[start_col..]
+        .iter()
+        .map(|c| c.data_type.as_java_name().into())
+        .collect();
+
+    let query_result = if rs.row_count == 0 {
+        Some(vec![])
+    } else {
+        let ts_cols: Vec<TsColumn> = rs.columns[start_col..]
+            .iter()
+            .map(|c| TsColumn {
+                data_type: c.data_type,
+                values: c.values.clone(),
+            })
+            .collect();
+        let blk = TsBlock::new(times, ts_cols)?;
+        Some(vec![Bytes::from(blk.serialize_to_bytes()?)])
+    };
+
+    Ok(TsExecuteStatementResp {
+        status: TsStatus {
+            code: TSStatusCode::SuccessStatus.code(),
+            ..Default::default()
+        },
+        query_id: Some(1),
+        columns: Some(col_names),
+        data_type_list: Some(data_types),
+        ignore_time_stamp: Some(!has_time),
+        query_result,
+        more_data: Some(false),
+        ..Default::default()
+    })
+}
+
+fn build_dataset_resp(
+    cols: Vec<(&str, TSDataType, Vec<Option<TsValue>>)>,
+    ignore_timestamp: bool,
+) -> Result<TsExecuteStatementResp> {
+    let row_count = cols.first().map(|c| c.2.len()).unwrap_or(0);
+    let col_names: Vec<iotdb_thrift::pilota::FastStr> = cols
+        .iter()
+        .map(|(n, _, _)| (*n).to_string().into())
+        .collect();
+    let data_types: Vec<iotdb_thrift::pilota::FastStr> = cols
+        .iter()
+        .map(|(_, dt, _)| dt.as_java_name().into())
+        .collect();
+
+    let query_result = if row_count == 0 {
+        Some(vec![])
+    } else {
+        let ts_cols: Vec<TsColumn> = cols
+            .into_iter()
+            .map(|(_, dt, values)| TsColumn {
+                data_type: dt,
+                values,
+            })
+            .collect();
+        let blk = TsBlock::new(vec![0; row_count], ts_cols)?;
+        Some(vec![Bytes::from(blk.serialize_to_bytes()?)])
+    };
+
+    Ok(TsExecuteStatementResp {
+        status: TsStatus {
+            code: TSStatusCode::SuccessStatus.code(),
+            ..Default::default()
+        },
+        query_id: Some(1),
+        columns: Some(col_names),
+        data_type_list: Some(data_types),
+        ignore_time_stamp: Some(ignore_timestamp),
+        query_result,
+        more_data: Some(false),
+        ..Default::default()
+    })
+}
+
+fn ok_empty_resp() -> TsExecuteStatementResp {
+    TsExecuteStatementResp {
+        status: TsStatus {
+            code: TSStatusCode::SuccessStatus.code(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn err_resp(code: TSStatusCode, msg: String) -> TsExecuteStatementResp {
+    TsExecuteStatementResp {
+        status: TsStatus {
+            code: code.code(),
+            message: Some(msg.into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}

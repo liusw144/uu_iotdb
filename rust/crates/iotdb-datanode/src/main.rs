@@ -3,11 +3,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
 use iotdb_common::{IoTDBConfig, Properties};
-use iotdb_datanode::{ClientRpcServer, MetricsRegistry};
+use iotdb_datanode::{ClientRpcServer, MetricsRegistry, MqttBrokerServer, RestServer};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -33,6 +34,15 @@ struct Args {
     /// Prometheus metrics port (0 disables metrics HTTP server)
     #[arg(long, default_value_t = 0)]
     metrics_port: u16,
+    /// OpenAPI REST service port (0 disables REST HTTP server; standard port: 18080)
+    #[arg(long, default_value_t = 0)]
+    rest_port: u16,
+    /// Embedded MQTT 3.1.1 broker port (0 disables MQTT server; standard port: 1883)
+    #[arg(long, default_value_t = 0)]
+    mqtt_port: u16,
+    /// Background MemTable flush interval in seconds (0 disables periodic flusher)
+    #[arg(long, default_value_t = 30)]
+    flush_interval_secs: u64,
 }
 
 #[tokio::main]
@@ -73,9 +83,37 @@ async fn main() -> Result<()> {
         let m_listener = TcpListener::bind(&m_addr).await?;
         let metrics = Arc::new(MetricsRegistry::new(Arc::clone(&server.catalog)));
         let m_rx = rx.clone();
+        info!("Prometheus metrics endpoint listening on http://{m_addr}/metrics");
         tokio::spawn(async move {
             let _ = metrics.serve(m_listener, m_rx).await;
         });
+    }
+
+    if args.rest_port > 0 {
+        let r_addr = format!("{host}:{}", args.rest_port);
+        let r_listener = TcpListener::bind(&r_addr).await?;
+        let rest = Arc::new(RestServer::new(Arc::clone(&server)));
+        let r_rx = rx.clone();
+        info!("OpenAPI REST service listening on http://{r_addr}");
+        tokio::spawn(async move {
+            let _ = rest.serve(r_listener, r_rx).await;
+        });
+    }
+
+    if args.mqtt_port > 0 {
+        let q_addr = format!("{host}:{}", args.mqtt_port);
+        let q_listener = TcpListener::bind(&q_addr).await?;
+        let mqtt = Arc::new(MqttBrokerServer::new(Arc::clone(&server)));
+        let q_rx = rx.clone();
+        info!("Embedded MQTT 3.1.1 broker listening on {q_addr}");
+        tokio::spawn(async move {
+            let _ = mqtt.serve(q_listener, q_rx).await;
+        });
+    }
+
+    if args.flush_interval_secs > 0 {
+        Arc::clone(&server.storage)
+            .spawn_background_flusher(Duration::from_secs(args.flush_interval_secs), rx.clone());
     }
 
     tokio::spawn(async move {
@@ -84,9 +122,12 @@ async fn main() -> Result<()> {
     });
 
     let res = Arc::clone(&server).serve(listener, rx).await;
-    // Graceful shutdown: flush active MemTables to TsFiles
+    // Graceful shutdown: flush active MemTables to TsFiles and checkpoint tree MTree snapshot.
     if let Err(e) = server.storage.flush_all() {
         warn!("Error flushing StorageEngine on shutdown: {e}");
+    }
+    if let Err(e) = server.tree_schema.snapshot() {
+        warn!("Error snapshotting Tree SchemaRegion on shutdown: {e}");
     }
     res
 }

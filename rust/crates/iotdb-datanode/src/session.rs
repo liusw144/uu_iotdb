@@ -65,7 +65,7 @@ impl SessionManager {
         }
     }
 
-    /// Authenticates `username`/`password` (fixed `root`/`root` in P3) and creates a new session.
+    /// Authenticates `username`/`password` (default `root`/`root` fallback) and creates a new session.
     pub fn open_session(
         &self,
         username: &str,
@@ -80,6 +80,17 @@ impl SessionManager {
                 "Authentication failed: invalid username or password",
             ));
         }
+        Ok(self.create_authenticated_session(username, zone_id, sql_dialect, database))
+    }
+
+    /// Registers a session after external RBAC [`crate::auth::Authorizer`] verification has succeeded.
+    pub fn create_authenticated_session(
+        &self,
+        username: &str,
+        zone_id: &str,
+        sql_dialect: SqlDialect,
+        database: Option<String>,
+    ) -> i64 {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let session = ClientSession {
             session_id,
@@ -94,7 +105,7 @@ impl SessionManager {
             statement_ids: HashSet::new(),
         };
         self.sessions.write().insert(session_id, session);
-        Ok(session_id)
+        session_id
     }
 
     pub fn close_session(&self, session_id: i64) -> Result<()> {
