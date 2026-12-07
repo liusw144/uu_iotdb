@@ -9,7 +9,7 @@ description = "Apache IoTDB 2.0.12 plugin host (lazy JVM discovery, isolated JAR
 
 [dependencies]
 arrow-array.workspace = true
-arrow-ipc = "54"
+arrow-ipc = "60"
 arrow-schema.workspace = true
 bytes.workspace = true
 iotdb-common.workspace = true
