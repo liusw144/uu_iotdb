@@ -62,7 +62,7 @@ xz2 = { version = "0.1.7", features = ["static"] }
 zstd = "0.14.5"
 
 # Dev / testing dependencies
-criterion = "0.5"
+criterion = "0.8"
 proptest = "1.12.0"
 tempfile = "3.27.0"
 
