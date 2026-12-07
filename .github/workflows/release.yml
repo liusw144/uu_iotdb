@@ -85,9 +85,11 @@ jobs:
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a -tzip "${DIST}.zip" "$DIST"
             sha256sum "${DIST}.zip" > "${DIST}.zip.sha256"
+            sha512sum "${DIST}.zip" > "${DIST}.zip.sha512"
           else
             tar -czf "${DIST}.tar.gz" "$DIST"
             sha256sum "${DIST}.tar.gz" > "${DIST}.tar.gz.sha256"
+            sha512sum "${DIST}.tar.gz" > "${DIST}.tar.gz.sha512"
           fi
 
       - name: Upload Build Artifacts
@@ -98,6 +100,7 @@ jobs:
             uu-iotdb-*.zip
             uu-iotdb-*.tar.gz
             uu-iotdb-*.sha256
+            uu-iotdb-*.sha512
 
   publish-release:
     needs: [build-release]
@@ -112,11 +115,12 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS.txt
+      - name: Generate unified SHA256SUMS.txt & SHA512SUMS.txt
         shell: bash
         run: |
           cd release-assets
           cat *.sha256 | sort > SHA256SUMS.txt
+          cat *.sha512 | sort > SHA512SUMS.txt
           ls -lh
 
       - name: Create or update GitHub Release and attach all architecture binaries
