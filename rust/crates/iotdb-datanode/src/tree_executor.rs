@@ -208,6 +208,7 @@ fn execute_tree_statement_inner(
             let pat = PartialPath::parse(device_path)?;
             auth.check_tree_privilege(user, &pat, TreePrivilege::WriteData)?;
             execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            let _ = storage.maybe_auto_flush();
             Ok(ok_empty_resp())
         }
         TreeStatement::Flush { .. } => {

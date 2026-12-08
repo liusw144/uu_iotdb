@@ -96,14 +96,17 @@ impl MetricsRegistry {
             ),
             None => (0, 0, 0),
         };
-        let (tsfiles_total, compactions_total, ttl_purged_total) = match &self.storage {
-            Some(s) => (
-                s.total_tsfiles(),
-                s.compactions_total(),
-                s.ttl_purged_files_total(),
-            ),
-            None => (0, 0, 0),
-        };
+        let (tsfiles_total, compactions_total, ttl_purged_total, memtable_bytes, auto_flushes) =
+            match &self.storage {
+                Some(s) => (
+                    s.total_tsfiles(),
+                    s.compactions_total(),
+                    s.ttl_purged_files_total(),
+                    s.total_memtable_bytes(),
+                    s.auto_flushes_total(),
+                ),
+                None => (0, 0, 0, 0, 0),
+            };
         let (active_queries, slow_queries_total) = match &self.query_manager {
             Some(q) => (q.active_queries_count(), q.slow_queries_total()),
             None => (0, 0),
@@ -176,7 +179,13 @@ impl MetricsRegistry {
              iotdb_rust_active_queries {active_queries}\n\
              # HELP iotdb_rust_slow_queries_total Total queries exceeding slow_query_threshold_ms.\n\
              # TYPE iotdb_rust_slow_queries_total counter\n\
-             iotdb_rust_slow_queries_total {slow_queries_total}\n"
+             iotdb_rust_slow_queries_total {slow_queries_total}\n\
+             # HELP iotdb_rust_memtable_bytes Estimated bytes currently buffered in active MemTables.\n\
+             # TYPE iotdb_rust_memtable_bytes gauge\n\
+             iotdb_rust_memtable_bytes {memtable_bytes}\n\
+             # HELP iotdb_rust_auto_flushes_total Total backpressure auto-flushes triggered by MemTable watermark.\n\
+             # TYPE iotdb_rust_auto_flushes_total counter\n\
+             iotdb_rust_auto_flushes_total {auto_flushes}\n"
         )
     }
 

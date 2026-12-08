@@ -10,7 +10,9 @@ All notable changes to **UU-IoTDB** are documented in this file.
   - `TcpIoTTransport` + `TcpIoTServer` for real TCP multi-leader `IoTConsensus` WAL & snapshot replication.
   - `DataNodeInternalRpcServer` + `DataNodeInternalRpcClient` for real TCP cross-node SQL write forwarding (`ForwardSqlWrite`) and remote partition/schema cache invalidation.
 - **Storage Maintenance & Log Rotation (`iotdb-storage`, `iotdb-datanode`)**:
+  - MemTable memory watermark auto-flush backpressure (`--memtable-flush-mb`, `DataRegion::memtable_bytes`, `StorageEngine::maybe_auto_flush`, `iotdb_rust_memtable_bytes`, `iotdb_rust_auto_flushes_total`).
   - Background inner-space Compaction (`DataRegion::compact_inner_space`) & TTL expired TsFile purge (`StorageEngine::spawn_background_maintenance`, `--compaction-interval-secs`).
+  - Multi-threaded soak test harness (`examples/soak_test.rs`) & abrupt crash WAL/mlog zero-loss recovery tests.
   - Automatic size-based rotation for `audit.log` (64 MiB default, 5 retained backups).
 - **Server-Side Query Pagination & Governance (`iotdb-datanode`)**:
   - `QueryManager` + real Thrift `fetchResultsV2` / `closeOperation` cursor pagination (`fetch_size` row slicing).

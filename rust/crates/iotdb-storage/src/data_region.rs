@@ -233,6 +233,15 @@ impl DataRegion {
         &mut self.tsfile_manager
     }
 
+    /// Returns total estimated bytes currently buffered in active seq + unseq MemTables.
+    pub fn memtable_bytes(&self) -> u64 {
+        self.active_seq_memtables
+            .values()
+            .chain(self.active_unseq_memtables.values())
+            .map(|mt| mt.mem_size() as u64)
+            .sum()
+    }
+
     /// Executes a write or delete `WritePlanNode` through WAL -> MemTable (and `.mods2` for deletes),
     /// automatically flushing any MemTable exceeding `memtable_size_threshold`.
     pub fn write(&mut self, node: &WritePlanNode) -> Result<()> {

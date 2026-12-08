@@ -61,6 +61,9 @@ struct Args {
     /// Slow query warning threshold in milliseconds (default 5000ms)
     #[arg(long, default_value_t = 5000)]
     slow_query_ms: u64,
+    /// MemTable auto-flush backpressure threshold in MiB (default 256 MiB, 0 disables)
+    #[arg(long, default_value_t = 256)]
+    memtable_flush_mb: u64,
 }
 
 #[tokio::main]
@@ -106,6 +109,9 @@ async fn main() -> Result<()> {
     server
         .query_manager
         .set_slow_query_threshold(Duration::from_millis(args.slow_query_ms));
+    server
+        .storage
+        .set_memtable_flush_threshold(args.memtable_flush_mb.saturating_mul(1024 * 1024));
     let (tx, rx) = tokio::sync::watch::channel(false);
 
     if args.disk_min_free_mb > 0 {

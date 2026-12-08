@@ -22,6 +22,8 @@ pub struct StorageEngine {
     ttl_manager: RwLock<TTLManager>,
     compactions_total: AtomicU64,
     ttl_purged_files_total: AtomicU64,
+    memtable_flush_threshold_bytes: AtomicU64,
+    auto_flushes_total: AtomicU64,
 }
 
 impl StorageEngine {
@@ -33,7 +35,45 @@ impl StorageEngine {
             ttl_manager: RwLock::new(TTLManager::new()),
             compactions_total: AtomicU64::new(0),
             ttl_purged_files_total: AtomicU64::new(0),
+            memtable_flush_threshold_bytes: AtomicU64::new(256 * 1024 * 1024),
+            auto_flushes_total: AtomicU64::new(0),
         }
+    }
+
+    /// Configures the global MemTable byte threshold above which writes trigger an automatic
+    /// backpressure flush to TsFiles (`0` disables threshold-based auto-flush).
+    pub fn set_memtable_flush_threshold(&self, bytes: u64) {
+        self.memtable_flush_threshold_bytes
+            .store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn auto_flushes_total(&self) -> u64 {
+        self.auto_flushes_total.load(Ordering::Relaxed)
+    }
+
+    /// Total estimated bytes currently buffered across all open DataRegion MemTables.
+    pub fn total_memtable_bytes(&self) -> u64 {
+        let regions: Vec<Arc<Mutex<DataRegion>>> = self.regions.read().values().cloned().collect();
+        regions.iter().map(|r| r.lock().memtable_bytes()).sum()
+    }
+
+    /// Checks whether active MemTable memory exceeds the configured watermark and, if so,
+    /// synchronously flushes dirty regions to TsFiles (applying natural write backpressure).
+    pub fn maybe_auto_flush(&self) -> Result<bool> {
+        let threshold = self.memtable_flush_threshold_bytes.load(Ordering::Relaxed);
+        if threshold == 0 {
+            return Ok(false);
+        }
+        let used = self.total_memtable_bytes();
+        if used < threshold {
+            return Ok(false);
+        }
+        info!(
+            "MemTable watermark reached (used={used} bytes >= threshold={threshold} bytes): triggering backpressure flush"
+        );
+        self.flush_all()?;
+        self.auto_flushes_total.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Configures a TTL rule (in milliseconds) for a database/path pattern (e.g. `root.sg.**`).
