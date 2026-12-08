@@ -8,7 +8,10 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use iotdb_common::{IoTDBConfig, Properties};
-use iotdb_datanode::{ClientRpcServer, MetricsRegistry, MqttBrokerServer, RestServer};
+use iotdb_datanode::{
+    ClientRpcServer, ClusterPartitionCache, DataNodeInternalRpcServer, MetricsRegistry,
+    MqttBrokerServer, RestServer,
+};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -64,6 +67,12 @@ struct Args {
     /// MemTable auto-flush backpressure threshold in MiB (default 256 MiB, 0 disables)
     #[arg(long, default_value_t = 256)]
     memtable_flush_mb: u64,
+    /// DataNode internal RPC port for cross-node forwarding & cache sync (0 disables; standard: 10730)
+    #[arg(long, default_value_t = 0)]
+    internal_port: u16,
+    /// Optional seed ConfigNode address (e.g. `confignode-1:10720`) for cluster mode
+    #[arg(long)]
+    seed_config_node: Option<String>,
 }
 
 #[tokio::main]
@@ -152,6 +161,24 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             let _ = mqtt.serve(q_listener, q_rx).await;
         });
+    }
+
+    if args.internal_port > 0 {
+        let i_addr = format!("{host}:{}", args.internal_port);
+        let i_listener = TcpListener::bind(&i_addr).await?;
+        let internal_srv = Arc::new(DataNodeInternalRpcServer::new(
+            Arc::clone(&server),
+            Arc::new(ClusterPartitionCache::new()),
+        ));
+        let i_rx = rx.clone();
+        info!("DataNode internal RPC service listening on {i_addr}");
+        tokio::spawn(async move {
+            let _ = internal_srv.serve(i_listener, i_rx).await;
+        });
+    }
+
+    if let Some(ref seed) = args.seed_config_node {
+        info!("Cluster mode enabled with seed ConfigNode {seed}");
     }
 
     if args.flush_interval_secs > 0 {

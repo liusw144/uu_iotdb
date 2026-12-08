@@ -2,6 +2,20 @@
 
 All notable changes to **UU-IoTDB** are documented in this file.
 
+## [0.2.1] - 2026-12-08
+
+### Added
+- **MemTable Backpressure & Soak Stability**:
+  - Live MemTable memory watermark tracking (`DataRegion::memtable_bytes`) with automatic backpressure flush (`--memtable-flush-mb`, `StorageEngine::maybe_auto_flush`) and Prometheus gauges (`iotdb_rust_memtable_bytes`, `iotdb_rust_auto_flushes_total`).
+  - Multi-threaded soak/stability harness (`examples/soak_test.rs`) and abrupt crash zero-loss WAL/mlog recovery tests.
+- **3C3D Multi-Process Cluster Orchestration**:
+  - `iotdb-confignode` upgraded to real TCP Raft (`TcpRaftTransport`) with `--peers id=host:port,...`.
+  - `iotdb-datanode` wired with `--internal-port` (`DataNodeInternalRpcServer`) and `--seed-config-node`, plus `rust/deploy/docker-compose-cluster.yml` for 3C3D deployment.
+- **Release & UX Polish**:
+  - Clean `<os>-<arch>` multi-arch archive naming (`windows-x86_64.zip`, `linux-x86_64.tar.gz`, `linux-arm64.tar.gz`, `linux-riscv64.tar.gz`) with both `SHA256SUMS.txt` and `SHA512SUMS.txt`.
+  - Disabled raw ANSI color codes on Windows legacy CMD and removed duplicate metrics startup log.
+  - Added `.github/dependabot.yml`, `CODE_OF_CONDUCT.md`, Feature Request template, and README badges.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

@@ -1,0 +1,152 @@
+# 3C3D Production Cluster Deployment (3 ConfigNodes + 3 DataNodes + Prometheus)
+# Start with: docker compose -f docker-compose-cluster.yml up -d
+
+services:
+  confignode-1:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: uu-iotdb:0.2.1
+    container_name: uu-iotdb-cn1
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/iotdb-confignode"]
+    command:
+      - "--node-id=1"
+      - "--host=0.0.0.0"
+      - "--consensus-port=10720"
+      - "--data-dir=/var/lib/uu-iotdb/cn1"
+      - "--peers=1=confignode-1:10720,2=confignode-2:10720,3=confignode-3:10720"
+    volumes:
+      - cn1_data:/var/lib/uu-iotdb/cn1
+
+  confignode-2:
+    image: uu-iotdb:0.2.1
+    container_name: uu-iotdb-cn2
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/iotdb-confignode"]
+    command:
+      - "--node-id=2"
+      - "--host=0.0.0.0"
+      - "--consensus-port=10720"
+      - "--data-dir=/var/lib/uu-iotdb/cn2"
+      - "--peers=1=confignode-1:10720,2=confignode-2:10720,3=confignode-3:10720"
+    volumes:
+      - cn2_data:/var/lib/uu-iotdb/cn2
+    depends_on:
+      - confignode-1
+
+  confignode-3:
+    image: uu-iotdb:0.2.1
+    container_name: uu-iotdb-cn3
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/iotdb-confignode"]
+    command:
+      - "--node-id=3"
+      - "--host=0.0.0.0"
+      - "--consensus-port=10720"
+      - "--data-dir=/var/lib/uu-iotdb/cn3"
+      - "--peers=1=confignode-1:10720,2=confignode-2:10720,3=confignode-3:10720"
+    volumes:
+      - cn3_data:/var/lib/uu-iotdb/cn3
+    depends_on:
+      - confignode-1
+
+  datanode-1:
+    image: uu-iotdb:0.2.1
+    container_name: uu-iotdb-dn1
+    restart: unless-stopped
+    command:
+      - "--host=0.0.0.0"
+      - "--port=6667"
+      - "--rest-port=18080"
+      - "--mqtt-port=1883"
+      - "--metrics-port=9091"
+      - "--internal-port=10730"
+      - "--seed-config-node=confignode-1:10720"
+      - "--data-dir=/var/lib/uu-iotdb/dn1"
+      - "--memory-budget-mb=2048"
+      - "--memtable-flush-mb=256"
+      - "--disk-min-free-mb=512"
+      - "--compaction-interval-secs=60"
+    ports:
+      - "6667:6667"
+      - "18080:18080"
+      - "1883:1883"
+      - "9091:9091"
+    volumes:
+      - dn1_data:/var/lib/uu-iotdb/dn1
+    depends_on:
+      - confignode-1
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9091/readyz | grep -q ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  datanode-2:
+    image: uu-iotdb:0.2.1
+    container_name: uu-iotdb-dn2
+    restart: unless-stopped
+    command:
+      - "--host=0.0.0.0"
+      - "--port=6667"
+      - "--rest-port=18080"
+      - "--metrics-port=9091"
+      - "--internal-port=10730"
+      - "--seed-config-node=confignode-1:10720"
+      - "--data-dir=/var/lib/uu-iotdb/dn2"
+      - "--memory-budget-mb=2048"
+      - "--memtable-flush-mb=256"
+      - "--disk-min-free-mb=512"
+      - "--compaction-interval-secs=60"
+    ports:
+      - "6668:6667"
+      - "18081:18080"
+      - "9092:9091"
+    volumes:
+      - dn2_data:/var/lib/uu-iotdb/dn2
+    depends_on:
+      - confignode-1
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9091/readyz | grep -q ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  datanode-3:
+    image: uu-iotdb:0.2.1
+    container_name: uu-iotdb-dn3
+    restart: unless-stopped
+    command:
+      - "--host=0.0.0.0"
+      - "--port=6667"
+      - "--rest-port=18080"
+      - "--metrics-port=9091"
+      - "--internal-port=10730"
+      - "--seed-config-node=confignode-1:10720"
+      - "--data-dir=/var/lib/uu-iotdb/dn3"
+      - "--memory-budget-mb=2048"
+      - "--memtable-flush-mb=256"
+      - "--disk-min-free-mb=512"
+      - "--compaction-interval-secs=60"
+    ports:
+      - "6669:6667"
+      - "18082:18080"
+      - "9093:9091"
+    volumes:
+      - dn3_data:/var/lib/uu-iotdb/dn3
+    depends_on:
+      - confignode-1
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9091/readyz | grep -q ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  cn1_data:
+  cn2_data:
+  cn3_data:
+  dn1_data:
+  dn2_data:
+  dn3_data:
