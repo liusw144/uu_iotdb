@@ -56,3 +56,30 @@ jobs:
         with:
           manifest-path: rust/Cargo.toml
           command: check advisories licenses bans sources
+
+  protocol-smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      - name: Build iotdb-datanode
+        working-directory: rust
+        run: cargo build --bin iotdb-datanode
+      - name: Run live REST/Thrift/Prometheus protocol smoke test
+        run: |
+          DATA_DIR=$(mktemp -d)
+          ./rust/target/debug/iotdb-datanode --host 127.0.0.1 --port 6667 --rest-port 18080 --metrics-port 9091 --data-dir "$DATA_DIR" &
+          DN_PID=$!
+          trap "kill $DN_PID 2>/dev/null || true; rm -rf $DATA_DIR" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9091/healthz >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:9091/readyz | grep -q '"status":"ready"'
+          curl -sf http://127.0.0.1:9091/metrics | grep -q 'iotdb_rust_up 1'
+          python3 rust/scripts/verify_clients.py --host 127.0.0.1 --rpc-port 6667 --rest-port 18080

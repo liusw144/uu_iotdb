@@ -1,0 +1,122 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Node Status",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_up", "legendFormat": "{{instance}}" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Read-Only Protection",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_read_only", "legendFormat": "{{instance}}" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "RUNNING", "color": "green" }, "1": { "text": "READ-ONLY", "color": "red" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Uptime",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_uptime_seconds", "legendFormat": "{{instance}}" }],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 4,
+      "title": "Active Connections",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_active_connections", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 5,
+      "title": "Disk Free Space",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_disk_free_bytes", "legendFormat": "{{instance}}" }],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 6,
+      "title": "Managed TsFiles",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "targets": [{ "expr": "iotdb_rust_tsfiles_total", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 7,
+      "title": "RPC Request Rate (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "rate(iotdb_rust_rpc_requests_total[1m])", "legendFormat": "RPC req/s ({{instance}})" }],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 8,
+      "title": "Memory Budget & Usage",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "iotdb_rust_memory_used_bytes", "legendFormat": "Used ({{instance}})" },
+        { "expr": "iotdb_rust_memory_peak_bytes", "legendFormat": "Peak ({{instance}})" },
+        { "expr": "iotdb_rust_memory_max_bytes", "legendFormat": "Max Budget ({{instance}})" },
+        { "expr": "iotdb_rust_memtable_bytes", "legendFormat": "MemTable ({{instance}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 9,
+      "title": "Storage Maintenance (Compactions, Auto-Flushes, TTL Purges)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "increase(iotdb_rust_compactions_total[5m])", "legendFormat": "Compactions / 5m" },
+        { "expr": "increase(iotdb_rust_auto_flushes_total[5m])", "legendFormat": "Auto-Flushes / 5m" },
+        { "expr": "increase(iotdb_rust_ttl_purged_files_total[5m])", "legendFormat": "TTL Purged / 5m" }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Query Governance & Security Audit",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "iotdb_rust_active_queries", "legendFormat": "Active Queries" },
+        { "expr": "increase(iotdb_rust_slow_queries_total[5m])", "legendFormat": "Slow Queries / 5m" },
+        { "expr": "increase(iotdb_rust_memory_rejected_total[5m])", "legendFormat": "OOM Rejections / 5m" },
+        { "expr": "increase(iotdb_rust_audit_auth_failures_total[5m])", "legendFormat": "Auth Failures / 5m" }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["iotdb", "uu-iotdb", "timeseries", "rust"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "UU-IoTDB (Rust) DataNode Overview",
+  "uid": "uu-iotdb-datanode-overview",
+  "version": 1
+}

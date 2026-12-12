@@ -36,8 +36,15 @@ tracing-subscriber.workspace = true
 tsfile.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 iotdb-plugin-host.workspace = true
+iotdb-wal.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "datanode_bench"
+harness = false
 
 [lints]
 workspace = true

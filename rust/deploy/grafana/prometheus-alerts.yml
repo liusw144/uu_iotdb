@@ -1,0 +1,66 @@
+groups:
+  - name: uu-iotdb-alerts
+    interval: 30s
+    rules:
+      - alert: UuIoTDBNodeDown
+        expr: up{job=~".*iotdb.*"} == 0 or iotdb_rust_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "UU-IoTDB DataNode {{ $labels.instance }} is down"
+          description: "The DataNode has failed Prometheus scrape or reported iotdb_rust_up == 0 for > 1 minute."
+
+      - alert: UuIoTDBReadOnlyMode
+        expr: iotdb_rust_read_only == 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "UU-IoTDB DataNode {{ $labels.instance }} entered READ-ONLY protection mode"
+          description: "Disk free space dropped below the low-disk watermark or an operator ran SET SYSTEM TO READONLY. Writes, LOAD, and Pipe ingestion are rejected until space is reclaimed or SET SYSTEM TO RUNNING is executed."
+
+      - alert: UuIoTDBLowDiskSpace
+        expr: iotdb_rust_disk_free_bytes > 0 and iotdb_rust_disk_free_bytes < 5 * 1024 * 1024 * 1024
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "UU-IoTDB DataNode {{ $labels.instance }} has < 5 GiB free disk space"
+          description: "Current free disk space is {{ $value | humanize1024 }}B. Consider enabling TTL or expanding volume capacity."
+
+      - alert: UuIoTDBHighMemoryUsage
+        expr: iotdb_rust_memory_max_bytes > 0 and (iotdb_rust_memory_used_bytes / iotdb_rust_memory_max_bytes) > 0.85
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "UU-IoTDB DataNode {{ $labels.instance }} memory usage > 85%"
+          description: "MemoryManager reserved bytes exceeded 85% of configured budget for 3 minutes."
+
+      - alert: UuIoTDBMemoryRejections
+        expr: increase(iotdb_rust_memory_rejected_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "UU-IoTDB DataNode {{ $labels.instance }} is rejecting requests due to OOM protection"
+          description: "{{ $value }} requests were rejected by MemoryManager in the last 5 minutes."
+
+      - alert: UuIoTDBSlowQuerySpike
+        expr: increase(iotdb_rust_slow_queries_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "UU-IoTDB DataNode {{ $labels.instance }} slow query spike"
+          description: "{{ $value }} queries exceeded slow_query_threshold_ms in the last 5 minutes. Inspect with SHOW QUERIES."
+
+      - alert: UuIoTDBAuthFailureSpike
+        expr: increase(iotdb_rust_audit_auth_failures_total[5m]) > 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "UU-IoTDB DataNode {{ $labels.instance }} authentication failure spike"
+          description: "{{ $value }} auth/RBAC failures recorded in the last 5 minutes. Check audit.log for potential brute-force attempts."

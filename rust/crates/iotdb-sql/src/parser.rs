@@ -1138,14 +1138,14 @@ fn preprocess_iotdb_sql_for_sqlparser(raw: &str) -> String {
         if (b == b'a' || b == b'A')
             && is_literal_boundary(out.as_bytes().last().copied())
             && i + 7 <= n
-            && raw[i..i + 7].eq_ignore_ascii_case("ALIGNED")
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"ALIGNED")
             && (i + 7 == n || bytes[i + 7].is_ascii_whitespace())
         {
             let mut j = i + 7;
             while j < n && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j + 6 <= n && raw[j..j + 6].eq_ignore_ascii_case("VALUES") {
+            if j + 6 <= n && bytes[j..j + 6].eq_ignore_ascii_case(b"VALUES") {
                 i = j;
                 continue;
             }
