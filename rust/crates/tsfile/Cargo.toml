@@ -32,3 +32,6 @@ tempfile.workspace = true
 [[bench]]
 name = "tsfile_bench"
 harness = false
+
+[lints]
+workspace = true

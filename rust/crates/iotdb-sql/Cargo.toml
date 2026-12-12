@@ -10,3 +10,6 @@ description = "Apache IoTDB 2.0.12 table-model SQL parser and AST"
 iotdb-common.workspace = true
 sqlparser.workspace = true
 tsfile.workspace = true
+
+[lints]
+workspace = true

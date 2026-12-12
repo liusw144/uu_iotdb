@@ -12,3 +12,6 @@ pilota = "0.11"
 
 [build-dependencies]
 pilota-build = "0.11"
+
+[lints]
+workspace = true

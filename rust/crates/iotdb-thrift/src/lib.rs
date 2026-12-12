@@ -3,6 +3,7 @@
 
 #![allow(
     clippy::all,
+    unsafe_code,
     warnings,
     unused_imports,
     dead_code,

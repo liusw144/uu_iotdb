@@ -1,5 +1,11 @@
 [advisories]
 version = 2
+unmaintained = "workspace"
+ignore = [
+    # Transitive via datafusion 46 / arrow-data 54.3.1; uu_iotdb does not construct RunEndEncoded arrays.
+    # Tracked for future DataFusion 56+ / Arrow 60+ major upgrade.
+    { id = "RUSTSEC-2026-0442", reason = "Transitive via datafusion 46 / arrow 54; RunEndEncoded arrays unused in uu_iotdb" },
+]
 
 [licenses]
 version = 2
@@ -10,11 +16,13 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
+    "OpenSSL",
     "Zlib",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "BSL-1.0",
     "CC0-1.0",
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

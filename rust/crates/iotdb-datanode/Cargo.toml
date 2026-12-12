@@ -26,8 +26,6 @@ iotdb-thrift.workspace = true
 parking_lot.workspace = true
 redb.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
-rustls-rustcrypto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlparser.workspace = true
@@ -40,3 +38,6 @@ tsfile.workspace = true
 [dev-dependencies]
 iotdb-plugin-host.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true
