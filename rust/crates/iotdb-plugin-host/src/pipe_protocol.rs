@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use parking_lot::Mutex;
@@ -305,6 +306,7 @@ pub fn chunk_tsfile_into_frames(
 pub struct PipeSyncReceiver {
     staging_dir: PathBuf,
     expected_precision: String,
+    read_only: AtomicBool,
     state: Mutex<ReceiverState>,
 }
 
@@ -335,8 +337,19 @@ impl PipeSyncReceiver {
         Ok(Self {
             staging_dir: dir,
             expected_precision: expected_precision.into(),
+            read_only: AtomicBool::new(false),
             state: Mutex::new(ReceiverState::default()),
         })
+    }
+
+    /// Upstream `#19534`: toggles read-only disk-low protection on the Pipe receiver so
+    /// incoming async TsFile / Tablet transfers are rejected with `SystemReadOnly (600)`.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::SeqCst);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
     }
 
     pub fn handle_frame(&self, frame: &PipeTransferFrame) -> Result<TSStatusCode> {
@@ -347,6 +360,12 @@ impl PipeSyncReceiver {
             ));
         }
         let payload = PipePayload::from_frame(frame)?;
+        if !matches!(payload, PipePayload::HandshakeV2 { .. }) && self.is_read_only() {
+            return Err(IoTDBError::status(
+                TSStatusCode::SystemReadOnly,
+                "PipeSyncReceiver rejected transfer: target disk is low / system is read-only",
+            ));
+        }
         let mut guard = self.state.lock();
         match payload {
             PipePayload::HandshakeV2 {

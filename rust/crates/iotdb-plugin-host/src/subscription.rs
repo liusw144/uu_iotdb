@@ -107,22 +107,11 @@ impl SubscriptionBroker {
         let Some(ref snap) = self.snapshot_path else {
             return Ok(());
         };
-        let tmp = snap.with_extension("snapshot.tmp");
         let bytes = serde_json::to_vec(state).map_err(|e| {
             IoTDBError::status(TSStatusCode::MetadataError, format!("encode sub snap: {e}"))
         })?;
-        fs::write(&tmp, &bytes).map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::InternalServerError,
-                format!("write sub snap: {e}"),
-            )
-        })?;
-        fs::rename(&tmp, snap).map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::InternalServerError,
-                format!("rename sub snap: {e}"),
-            )
-        })?;
+        // Upstream #19535: crash-safe fsync persistence so failover never loses committed offsets.
+        iotdb_common::atomic_write_synced(snap, &bytes)?;
         Ok(())
     }
 
@@ -243,12 +232,23 @@ impl SubscriptionBroker {
                 ));
             }
         }
-        guard
-            .topic_logs
-            .entry(topic_name.to_string())
-            .or_default()
-            .push(event);
+        let log = guard.topic_logs.entry(topic_name.to_string()).or_default();
+        // Upstream #19535: idempotent replay protection across leader failover (dedup by commit_index).
+        let idx = event.commit_index();
+        if idx > 0 && log.iter().any(|e| e.commit_index() == idx) {
+            return Ok(());
+        }
+        log.push(event);
         self.persist_locked(&guard)
+    }
+
+    /// Returns the persisted committed offset for `group_id` on `topic_name`.
+    pub fn committed_offset(&self, group_id: &str, topic_name: &str) -> Option<u64> {
+        self.state
+            .read()
+            .groups
+            .get(group_id)
+            .and_then(|g| g.committed_offsets.get(topic_name).copied())
     }
 
     /// Polls up to `max_messages` uncommitted events for `group_id` on `topic_name`.

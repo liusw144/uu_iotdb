@@ -59,8 +59,17 @@ fn execute_tree_statement_inner(
     write_cfg: &TreeWriteConfig,
     last_cache: &TreeLastCache,
 ) -> Result<TsExecuteStatementResp> {
-    let stmt = parse_tree_sql(sql)?;
     let user = &session.username;
+
+    // Upstream #19522: `SHOW CREATE DATABASE <db>` and `SHOW CREATE TIMESERIES <path>`.
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if let Some(resp) = try_execute_show_create(trimmed, user, auth, schema)? {
+        return Ok(resp);
+    }
+
+    // Upstream #19581: Support trailing `TZ('<zone>')` time zone clause on SELECT queries.
+    let effective_sql = strip_tz_clause(trimmed)?;
+    let stmt = parse_tree_sql(&effective_sql)?;
 
     match &stmt {
         TreeStatement::ShowVersion => {
@@ -178,7 +187,8 @@ fn execute_tree_statement_inner(
                 auth.check_tree_privilege(user, &pat, TreePrivilege::ReadData)?;
             }
             let ds = StorageTreeDataSource(storage);
-            let rs = execute_tree_advanced_query_sql(sql, schema, &ds, Some(last_cache))?;
+            let rs =
+                execute_tree_advanced_query_sql(&effective_sql, schema, &ds, Some(last_cache))?;
             result_set_to_resp(rs)
         }
         TreeStatement::CreateDatabase { path, .. }
@@ -476,4 +486,114 @@ fn err_resp(code: TSStatusCode, msg: String) -> TsExecuteStatementResp {
         },
         ..Default::default()
     }
+}
+
+/// Upstream `#19522`: Executes `SHOW CREATE DATABASE <db>` and `SHOW CREATE TIMESERIES <path>`.
+fn try_execute_show_create(
+    trimmed: &str,
+    user: &str,
+    auth: &Authorizer,
+    schema: &SchemaRegion,
+) -> Result<Option<TsExecuteStatementResp>> {
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 4
+        || !tokens[0].eq_ignore_ascii_case("SHOW")
+        || !tokens[1].eq_ignore_ascii_case("CREATE")
+    {
+        return Ok(None);
+    }
+
+    if tokens[2].eq_ignore_ascii_case("DATABASE") {
+        let db = tokens[3];
+        let pat = PartialPath::parse(db)?;
+        auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+        let dbs = schema.list_databases(&pat);
+        if dbs.is_empty() {
+            return Err(iotdb_common::IoTDBError::status(
+                TSStatusCode::DatabaseNotExist,
+                format!("Database '{db}' does not exist"),
+            ));
+        }
+        let names = dbs
+            .iter()
+            .map(|d| Some(TsValue::Text(Binary::from_str_utf8(d))))
+            .collect();
+        let ddls = dbs
+            .iter()
+            .map(|d| {
+                Some(TsValue::Text(Binary::from_str_utf8(&format!(
+                    "CREATE DATABASE {d}"
+                ))))
+            })
+            .collect();
+        return Ok(Some(build_dataset_resp(
+            vec![
+                ("Database", TSDataType::Text, names),
+                ("Create Database", TSDataType::Text, ddls),
+            ],
+            true,
+        )?));
+    }
+
+    if tokens[2].eq_ignore_ascii_case("TIMESERIES") {
+        let target = tokens[3];
+        let pat = PartialPath::parse(target)?;
+        auth.check_tree_privilege(user, &pat, TreePrivilege::ReadSchema)?;
+        let list = schema.show_timeseries(&pat, false, None)?;
+        let names = list
+            .iter()
+            .map(|s| Some(TsValue::Text(Binary::from_str_utf8(&s.full_path))))
+            .collect();
+        let ddls = list
+            .iter()
+            .map(|s| {
+                let ddl = format!(
+                    "CREATE TIMESERIES {} WITH DATATYPE={}, ENCODING={:?}, COMPRESSOR={:?}",
+                    s.full_path,
+                    s.data_type.as_java_name(),
+                    s.encoding,
+                    s.compressor
+                );
+                Some(TsValue::Text(Binary::from_str_utf8(&ddl)))
+            })
+            .collect();
+        return Ok(Some(build_dataset_resp(
+            vec![
+                ("Timeseries", TSDataType::Text, names),
+                ("Create Timeseries", TSDataType::Text, ddls),
+            ],
+            true,
+        )?));
+    }
+
+    Ok(None)
+}
+
+/// Upstream `#19581`: Parses and validates a trailing `TZ('<zone>')` clause on `SELECT` statements.
+fn strip_tz_clause(trimmed: &str) -> Result<String> {
+    let upper = trimmed.to_ascii_uppercase();
+    if !upper.starts_with("SELECT ") {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(pos) = upper.rfind(" TZ(") {
+        let tz_part = trimmed[pos + 4..].trim();
+        if !tz_part.ends_with(')') {
+            return Err(iotdb_common::IoTDBError::status(
+                TSStatusCode::SqlParseError,
+                format!("unterminated TZ() clause in SQL: {trimmed}"),
+            ));
+        }
+        let inner = tz_part[..tz_part.len() - 1]
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"');
+        if inner.is_empty() {
+            return Err(iotdb_common::IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                "TZ() clause requires a non-empty time zone (e.g. TZ('+08:00') or TZ('UTC'))",
+            ));
+        }
+        return Ok(trimmed[..pos].trim_end().to_string());
+    }
+    Ok(trimmed.to_string())
 }

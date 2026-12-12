@@ -2060,6 +2060,7 @@ dependencies = [
  "iotdb-confignode",
  "iotdb-consensus",
  "iotdb-plan-serde",
+ "iotdb-plugin-host",
  "iotdb-query",
  "iotdb-schema",
  "iotdb-sql",

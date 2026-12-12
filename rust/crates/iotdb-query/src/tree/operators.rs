@@ -48,6 +48,24 @@ impl TreeLastCache {
         }
     }
 
+    /// Upstream `b8f49d4`: Updates the cache from a query result ONLY when all target regions
+    /// participated (`is_complete_region_result == true`), preventing partial-region results from
+    /// poisoning the authoritative LAST cache.
+    pub fn update_if_complete(
+        &self,
+        full_path: impl Into<String>,
+        time: i64,
+        value: TsValue,
+        dt: TSDataType,
+        is_complete_region_result: bool,
+    ) -> bool {
+        if !is_complete_region_result {
+            return false;
+        }
+        self.update(full_path, time, value, dt);
+        true
+    }
+
     pub fn get(&self, full_path: &str) -> Option<(i64, TsValue, TSDataType)> {
         self.entries.read().get(full_path).cloned()
     }

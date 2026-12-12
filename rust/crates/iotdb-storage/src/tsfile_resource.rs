@@ -612,6 +612,8 @@ impl TsFileResource {
 pub struct TsFileManager {
     sequence_files: BTreeMap<i64, Vec<TsFileResource>>,
     unsequence_files: BTreeMap<i64, Vec<TsFileResource>>,
+    /// Reference-counted pinned TsFiles (e.g. active Pipe historical extraction) excluded from Compaction.
+    pinned_files: std::collections::HashMap<PathBuf, usize>,
 }
 
 impl TsFileManager {
@@ -692,5 +694,27 @@ impl TsFileManager {
         }
         self.sequence_files.retain(|_, v| !v.is_empty());
         self.unsequence_files.retain(|_, v| !v.is_empty());
+    }
+
+    /// Upstream `#19508`: Pins a TsFile path (e.g. during Pipe historical TsFile extraction)
+    /// so background Compaction will not delete or compact it while it is being read.
+    pub fn pin_file(&mut self, path: PathBuf) {
+        *self.pinned_files.entry(path).or_insert(0) += 1;
+    }
+
+    /// Releases one pin reference on `path`.
+    pub fn unpin_file(&mut self, path: &Path) {
+        if let Some(cnt) = self.pinned_files.get_mut(path) {
+            if *cnt <= 1 {
+                self.pinned_files.remove(path);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    /// Returns `true` if `path` currently has an active pin (must be skipped by Compaction).
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.pinned_files.get(path).copied().unwrap_or(0) > 0
     }
 }

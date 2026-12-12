@@ -5,6 +5,13 @@ All notable changes to **UU-IoTDB** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Upstream Apache IoTDB Post-2.0.12 Fixes Ported (`iotdb-query`, `iotdb-storage`, `iotdb-plugin-host`, `iotdb-datanode`)**:
+  - `b8f49d4`: `TreeLastCache::update_if_complete` prevents partial-region results from poisoning `LAST` cache.
+  - `#19534` & `#19395`: `LOAD TsFile` and `PipeSyncReceiver` reject writes in low-disk/read-only mode (`SystemReadOnly 600`) and validate TsFile `TSFILE` magic header/trailer integrity.
+  - `#19508`: `TsFileManager::pin_file`/`unpin_file` protects historical TsFiles during Pipe extraction from concurrent Compaction.
+  - `#19535`: `SubscriptionBroker` uses `fsync` atomic persistence and deduplicates replayed events after leader failover.
+  - `#19522` & `#19581`: Added `SHOW CREATE DATABASE`, `SHOW CREATE TIMESERIES`, and `SELECT ... TZ('<zone>')` time zone clause.
+  - `#19607` & `#19577`: RFC-4180 CSV parser preserving quotes and embedded commas in `import_tree_from_csv`.
 - **REST HTTP/1.1 Keep-Alive & Chunked Encoding (`iotdb-datanode`)**: Upgraded `RestServer` to reuse persistent TCP/TLS connections (`Connection: keep-alive`) and decode `Transfer-Encoding: chunked` request bodies.
 - **JDBC / Client Compatibility RPCs (`iotdb-datanode`)**: Implemented `executeBatchStatement` (`Statement.executeBatch()`) and `fetchMetadata` (`SHOW_DATABASES`, `COLUMNS`, `DATA_TYPE`, `METADATA_IN_JSON`) + `rust/scripts/verify_clients.py`.
 - **Verified Snapshot Backup & S3/MinIO Sync (`iotdb-tools`)**: Added `snapshot-backup` and `snapshot-restore` with 128-bit FNV-1a manifest integrity verification and optional `--s3-uri` / `--s3-endpoint` sync.

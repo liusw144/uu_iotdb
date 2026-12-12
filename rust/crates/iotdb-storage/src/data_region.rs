@@ -495,7 +495,10 @@ impl DataRegion {
                     self.tsfile_manager.sequence_files(part).to_vec()
                 } else {
                     self.tsfile_manager.unsequence_files(part).to_vec()
-                };
+                }
+                .into_iter()
+                .filter(|r| !self.tsfile_manager.is_pinned(&r.tsfile_path))
+                .collect();
                 if let Some(task) =
                     crate::compaction_scheduler::CompactionSelector::select_inner_space(
                         &candidates,
