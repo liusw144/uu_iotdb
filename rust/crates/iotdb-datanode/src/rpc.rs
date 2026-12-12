@@ -27,8 +27,9 @@ use iotdb_thrift::pilota::thrift::{
     TMessageType, TOutputProtocol, TStructIdentifier, TType,
 };
 use iotdb_thrift::pilota::AHashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::auth::{Authorizer, SystemPrivilege};
@@ -157,10 +158,21 @@ impl ClientRpcServer {
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        self.serve_with_tls(listener, None, shutdown).await
+    }
+
+    /// Serves framed Thrift RPC connections (plain TCP or TLS/mTLS when `tls` is `Some`).
+    pub async fn serve_with_tls(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Option<TlsAcceptor>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let local_addr = listener.local_addr()?;
-        info!("Rust IoTDB DataNode listening on {local_addr}");
+        let proto = if tls.is_some() { "TLS" } else { "TCP" };
+        info!("Rust IoTDB DataNode listening on {local_addr} ({proto})");
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -171,6 +183,7 @@ impl ClientRpcServer {
                 }
                 accept_res = listener.accept() => {
                     let (stream, peer) = accept_res?;
+                    let _ = stream.set_nodelay(true);
                     let permit = match Arc::clone(&self.conn_semaphore).try_acquire_owned() {
                         Ok(p) => p,
                         Err(_) => {
@@ -180,10 +193,18 @@ impl ClientRpcServer {
                         }
                     };
                     let srv = Arc::clone(&self);
+                    let tls_acc = tls.clone();
                     srv.active_connections.fetch_add(1, Ordering::Relaxed);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(e) = srv.handle_connection(stream, peer).await {
+                        let res = match tls_acc {
+                            Some(acceptor) => match acceptor.accept(stream).await {
+                                Ok(tls_stream) => srv.handle_connection(tls_stream, peer).await,
+                                Err(e) => Err(anyhow::anyhow!("TLS handshake failed: {e}")),
+                            },
+                            None => srv.handle_connection(stream, peer).await,
+                        };
+                        if let Err(e) = res {
                             debug!("connection {peer} closed: {e}");
                         }
                         srv.active_connections.fetch_sub(1, Ordering::Relaxed);
@@ -194,12 +215,11 @@ impl ClientRpcServer {
         Ok(())
     }
 
-    async fn handle_connection(
+    async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        mut stream: TcpStream,
+        mut stream: S,
         peer: SocketAddr,
     ) -> anyhow::Result<()> {
-        let _ = stream.set_nodelay(true);
         let mut len_buf = [0u8; 4];
         loop {
             let read_res =

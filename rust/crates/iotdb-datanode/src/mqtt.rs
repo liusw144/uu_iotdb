@@ -8,8 +8,9 @@ use std::sync::Arc;
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
@@ -145,6 +146,16 @@ impl MqttBrokerServer {
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        self.serve_with_tls(listener, None, shutdown).await
+    }
+
+    /// Serves MQTT 3.1.1 over plain TCP or MQTTS/mTLS when `tls` is `Some`.
+    pub async fn serve_with_tls(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Option<TlsAcceptor>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         loop {
@@ -157,8 +168,18 @@ impl MqttBrokerServer {
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
                     let this = Arc::clone(&self);
+                    let tls_acc = tls.clone();
                     tokio::spawn(async move {
-                        let _ = this.handle_client(stream).await;
+                        match tls_acc {
+                            Some(acceptor) => {
+                                if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                    let _ = this.handle_client(tls_stream).await;
+                                }
+                            }
+                            None => {
+                                let _ = this.handle_client(stream).await;
+                            }
+                        }
                     });
                 }
             }
@@ -166,7 +187,10 @@ impl MqttBrokerServer {
         Ok(())
     }
 
-    async fn handle_client(&self, mut stream: TcpStream) -> anyhow::Result<()> {
+    async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: S,
+    ) -> anyhow::Result<()> {
         let mut authenticated = false;
         loop {
             let mut hdr = [0u8; 1];
@@ -246,7 +270,7 @@ impl MqttBrokerServer {
     }
 }
 
-async fn read_remaining_length(stream: &mut TcpStream) -> anyhow::Result<usize> {
+async fn read_remaining_length<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<usize> {
     let mut multiplier = 1usize;
     let mut value = 0usize;
     for _ in 0..4 {

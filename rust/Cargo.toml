@@ -50,12 +50,16 @@ flate2 = "1.1.11"
 lz4_flex = "0.14.2"
 parking_lot = "0.13.0"
 redb = "2.4"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pemfile = "2"
+rustls-rustcrypto = "0.0.2-alpha"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 snap = "1.1.2"
 sqlparser = "0.55"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 xz2 = { version = "0.1.7", features = ["static"] }

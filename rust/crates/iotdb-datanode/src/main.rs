@@ -9,8 +9,8 @@ use anyhow::Result;
 use clap::Parser;
 use iotdb_common::{IoTDBConfig, Properties};
 use iotdb_datanode::{
-    ClientRpcServer, ClusterPartitionCache, DataNodeInternalRpcServer, MetricsRegistry,
-    MqttBrokerServer, RestServer,
+    build_tls_acceptor, ClientRpcServer, ClusterPartitionCache, DataNodeInternalRpcServer,
+    MetricsRegistry, MqttBrokerServer, RestServer, TlsServerConfig,
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -73,6 +73,15 @@ struct Args {
     /// Optional seed ConfigNode address (e.g. `confignode-1:10720`) for cluster mode
     #[arg(long)]
     seed_config_node: Option<String>,
+    /// Path to PEM server certificate chain to enable TLS on Thrift / REST / MQTT
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+    /// Path to PEM server private key (required when `--tls-cert` is set)
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+    /// Optional path to PEM client CA bundle to enforce mutual TLS (mTLS)
+    #[arg(long)]
+    tls_client_ca: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -121,6 +130,26 @@ async fn main() -> Result<()> {
     server
         .storage
         .set_memtable_flush_threshold(args.memtable_flush_mb.saturating_mul(1024 * 1024));
+    let tls_acceptor = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let acc = build_tls_acceptor(&TlsServerConfig {
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+                client_ca_path: args.tls_client_ca.clone(),
+            })?;
+            if args.tls_client_ca.is_some() {
+                info!("Pure-Rust mutual TLS (mTLS) enabled for Thrift RPC, REST, and MQTT");
+            } else {
+                info!("Pure-Rust TLS enabled for Thrift RPC, REST, and MQTT");
+            }
+            Some(acc)
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("both --tls-cert and --tls-key must be specified together");
+        }
+        (None, None) => None,
+    };
+
     let (tx, rx) = tokio::sync::watch::channel(false);
 
     if args.disk_min_free_mb > 0 {
@@ -146,9 +175,11 @@ async fn main() -> Result<()> {
         let r_listener = TcpListener::bind(&r_addr).await?;
         let rest = Arc::new(RestServer::new(Arc::clone(&server)));
         let r_rx = rx.clone();
-        info!("OpenAPI REST service listening on http://{r_addr}");
+        let r_tls = tls_acceptor.clone();
+        let scheme = if r_tls.is_some() { "https" } else { "http" };
+        info!("OpenAPI REST service listening on {scheme}://{r_addr}");
         tokio::spawn(async move {
-            let _ = rest.serve(r_listener, r_rx).await;
+            let _ = rest.serve_with_tls(r_listener, r_tls, r_rx).await;
         });
     }
 
@@ -157,9 +188,11 @@ async fn main() -> Result<()> {
         let q_listener = TcpListener::bind(&q_addr).await?;
         let mqtt = Arc::new(MqttBrokerServer::new(Arc::clone(&server)));
         let q_rx = rx.clone();
-        info!("Embedded MQTT 3.1.1 broker listening on {q_addr}");
+        let q_tls = tls_acceptor.clone();
+        let scheme = if q_tls.is_some() { "mqtts" } else { "mqtt" };
+        info!("Embedded MQTT 3.1.1 broker listening on {scheme}://{q_addr}");
         tokio::spawn(async move {
-            let _ = mqtt.serve(q_listener, q_rx).await;
+            let _ = mqtt.serve_with_tls(q_listener, q_tls, q_rx).await;
         });
     }
 
@@ -199,7 +232,9 @@ async fn main() -> Result<()> {
         let _ = tx.send(true);
     });
 
-    let res = Arc::clone(&server).serve(listener, rx).await;
+    let res = Arc::clone(&server)
+        .serve_with_tls(listener, tls_acceptor, rx)
+        .await;
     // Graceful shutdown: flush active MemTables to TsFiles and checkpoint tree MTree snapshot.
     if let Err(e) = server.storage.flush_all() {
         warn!("Error flushing StorageEngine on shutdown: {e}");

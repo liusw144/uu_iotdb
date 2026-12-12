@@ -2,6 +2,13 @@
 
 All notable changes to **UU-IoTDB** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Pure-Rust TLS 1.2/1.3 & Mutual TLS (mTLS) (`iotdb-datanode`)**:
+  - Added `tls` module (`TlsServerConfig`, `build_tls_acceptor`, `build_tls_connector`) built on `rustls` + `rustls-rustcrypto` (zero C / zero assembly / zero OpenSSL, 100% compatible with Windows x64, Linux x64, ARM64, and RISC-V 64).
+  - Wired optional TLS/mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) into Thrift RPC (`ClientRpcServer::serve_with_tls`), OpenAPI REST (`RestServer::serve_with_tls`), and MQTT 3.1.1 (`MqttBrokerServer::serve_with_tls`).
+
 ## [0.2.1] - 2026-12-08
 
 ### Added

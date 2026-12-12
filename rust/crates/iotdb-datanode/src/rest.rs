@@ -11,8 +11,9 @@ use iotdb_storage::DataRegion;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
@@ -70,6 +71,16 @@ impl RestServer {
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        self.serve_with_tls(listener, None, shutdown).await
+    }
+
+    /// Serves OpenAPI REST over plain HTTP or HTTPS/mTLS when `tls` is `Some`.
+    pub async fn serve_with_tls(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Option<TlsAcceptor>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         loop {
@@ -82,8 +93,18 @@ impl RestServer {
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
                     let this = Arc::clone(&self);
+                    let tls_acc = tls.clone();
                     tokio::spawn(async move {
-                        let _ = this.handle_conn(stream).await;
+                        match tls_acc {
+                            Some(acceptor) => {
+                                if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                    let _ = this.handle_conn(tls_stream).await;
+                                }
+                            }
+                            None => {
+                                let _ = this.handle_conn(stream).await;
+                            }
+                        }
                     });
                 }
             }
@@ -91,7 +112,10 @@ impl RestServer {
         Ok(())
     }
 
-    async fn handle_conn(&self, mut stream: TcpStream) -> anyhow::Result<()> {
+    async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: S,
+    ) -> anyhow::Result<()> {
         let mut raw = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
         let read_timeout = std::time::Duration::from_secs(30);
@@ -153,6 +177,7 @@ impl RestServer {
         stream.write_all(header.as_bytes()).await?;
         stream.write_all(&resp_body).await?;
         stream.flush().await?;
+        let _ = stream.shutdown().await;
         Ok(())
     }
 

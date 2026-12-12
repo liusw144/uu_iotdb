@@ -14,6 +14,7 @@ pub mod rest;
 pub mod rpc;
 pub mod session;
 pub mod storage_engine;
+pub mod tls;
 pub mod tree_executor;
 pub mod tree_write;
 pub mod tsblock;
@@ -42,6 +43,7 @@ pub use rest::RestServer;
 pub use rpc::ClientRpcServer;
 pub use session::{ClientSession, SessionManager, SqlDialect};
 pub use storage_engine::StorageEngine;
+pub use tls::{build_tls_acceptor, build_tls_connector, TlsServerConfig};
 pub use tree_executor::execute_tree_statement;
 pub use tree_write::{
     decode_record_values_buffer, encode_record_values_buffer, encode_tablet_column,
