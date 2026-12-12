@@ -119,64 +119,124 @@ impl RestServer {
         let mut raw = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
         let read_timeout = std::time::Duration::from_secs(30);
-        let header_end;
-        loop {
-            let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => return Err(e.into()),
-                Err(_) => return Ok(()), // slowloris / idle socket timeout
+        const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_KEEP_ALIVE_REQS: usize = 1000;
+
+        for _ in 0..MAX_KEEP_ALIVE_REQS {
+            let header_end = loop {
+                if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if raw.len() > 1024 * 1024 {
+                    let _ = stream.shutdown().await;
+                    return Ok(());
+                }
+                let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => {
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                };
+                if n == 0 {
+                    let _ = stream.shutdown().await;
+                    return Ok(());
+                }
+                raw.extend_from_slice(&tmp[..n]);
             };
-            if n == 0 {
-                return Ok(());
-            }
-            raw.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
-                header_end = pos + 4;
-                break;
-            }
-            if raw.len() > 1024 * 1024 {
-                return Ok(());
-            }
-        }
 
-        let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
-        let mut lines = header_text.lines();
-        let req_line = lines.next().unwrap_or("");
-        let mut req_parts = req_line.split_whitespace();
-        let method = req_parts.next().unwrap_or("GET").to_string();
-        let path = req_parts.next().unwrap_or("/").to_string();
+            let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let mut lines = header_text.lines();
+            let req_line = lines.next().unwrap_or("");
+            let mut req_parts = req_line.split_whitespace();
+            let method = req_parts.next().unwrap_or("GET").to_string();
+            let path = req_parts.next().unwrap_or("/").to_string();
+            let http_ver = req_parts.next().unwrap_or("HTTP/1.1");
 
-        let mut content_len = 0usize;
-        let mut auth_header: Option<String> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse().unwrap_or(0);
-                } else if k.eq_ignore_ascii_case("authorization") {
-                    auth_header = Some(v.trim().to_string());
+            let mut content_len = 0usize;
+            let mut is_chunked = false;
+            let mut auth_header: Option<String> = None;
+            let mut client_wants_close = http_ver.eq_ignore_ascii_case("HTTP/1.0");
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let val = v.trim();
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = val.parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("transfer-encoding")
+                        && val.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    } else if k.eq_ignore_ascii_case("authorization") {
+                        auth_header = Some(val.to_string());
+                    } else if k.eq_ignore_ascii_case("connection") {
+                        if val.eq_ignore_ascii_case("close") {
+                            client_wants_close = true;
+                        } else if val.eq_ignore_ascii_case("keep-alive") {
+                            client_wants_close = false;
+                        }
+                    }
                 }
             }
-        }
 
-        while raw.len() < header_end + content_len {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
+            if content_len > MAX_BODY_BYTES {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+
+            let (body_vec, consumed_bytes) = if is_chunked {
+                loop {
+                    if let Some((decoded, consumed)) = try_decode_chunked(&raw[header_end..]) {
+                        break (decoded, header_end + consumed);
+                    }
+                    if raw.len() > header_end + MAX_BODY_BYTES {
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                    let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => {
+                            let _ = stream.shutdown().await;
+                            return Ok(());
+                        }
+                    };
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+            } else {
+                while raw.len() < header_end + content_len {
+                    let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let end = (header_end + content_len).min(raw.len());
+                (raw[header_end..end].to_vec(), end)
+            };
+
+            // Retain any pipelined / next-request bytes in `raw`.
+            raw.drain(..consumed_bytes);
+
+            let (status_code, status_text, resp_json) =
+                self.dispatch(&method, &path, auth_header.as_deref(), &body_vec);
+            let resp_body = serde_json::to_vec(&resp_json)?;
+            let conn_hdr = if client_wants_close {
+                "close"
+            } else {
+                "keep-alive"
+            };
+            let header = format!(
+                "HTTP/1.1 {status_code} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\nKeep-Alive: timeout=30, max={MAX_KEEP_ALIVE_REQS}\r\n\r\n",
+                resp_body.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(&resp_body).await?;
+            stream.flush().await?;
+
+            if client_wants_close {
                 break;
             }
-            raw.extend_from_slice(&tmp[..n]);
         }
-        let body = &raw[header_end..(header_end + content_len).min(raw.len())];
-
-        let (status_code, status_text, resp_json) =
-            self.dispatch(&method, &path, auth_header.as_deref(), body);
-        let resp_body = serde_json::to_vec(&resp_json)?;
-        let header = format!(
-            "HTTP/1.1 {status_code} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            resp_body.len()
-        );
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(&resp_body).await?;
-        stream.flush().await?;
         let _ = stream.shutdown().await;
         Ok(())
     }
@@ -626,5 +686,30 @@ fn opt_ts_value_to_json(v: &Option<TsValue>) -> Value {
         Some(TsValue::Text(b)) | Some(TsValue::String(b)) | Some(TsValue::Blob(b)) => {
             json!(String::from_utf8_lossy(b.values()).to_string())
         }
+    }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body if complete, returning
+/// `Some((decoded_body, total_consumed_bytes))`.
+fn try_decode_chunked(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rel_crlf = find_subsequence(&buf[pos..], b"\r\n")?;
+        let size_line = std::str::from_utf8(&buf[pos..pos + rel_crlf]).ok()?;
+        let hex_part = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            if buf.len() < pos + 2 {
+                return None;
+            }
+            return Some((out, pos + 2));
+        }
+        if buf.len() < pos + chunk_len + 2 {
+            return None;
+        }
+        out.extend_from_slice(&buf[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
     }
 }

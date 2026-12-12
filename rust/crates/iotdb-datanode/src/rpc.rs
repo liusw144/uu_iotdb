@@ -13,9 +13,10 @@ use iotdb_common::{TSStatusCode, IOTDB_VERSION};
 use iotdb_query::TreeLastCache;
 use iotdb_schema::SchemaRegion;
 use iotdb_thrift::client::{
-    ServerProperties, TsCloseOperationReq, TsCloseSessionReq, TsExecuteStatementReq,
-    TsExecuteStatementResp, TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp,
-    TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
+    ServerProperties, TsCloseOperationReq, TsCloseSessionReq, TsExecuteBatchStatementReq,
+    TsExecuteStatementReq, TsExecuteStatementResp, TsFetchMetadataReq, TsFetchMetadataResp,
+    TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp, TsInsertRecordReq,
+    TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
     TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
     TsInsertTabletsReq, TsOpenSessionReq, TsOpenSessionResp, TsProtocolVersion, TsSetTimeZoneReq,
 };
@@ -350,6 +351,19 @@ impl ClientRpcServer {
                 let resp = self.handle_fetch_results(req);
                 write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
             }
+            "executeBatchStatement" => {
+                let req: TsExecuteBatchStatementReq =
+                    read_single_struct_arg_async(&mut iprot).await?;
+                iprot.read_message_end().await?;
+                let resp = self.handle_execute_batch_statement(req);
+                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
+            }
+            "fetchMetadata" => {
+                let req: TsFetchMetadataReq = read_single_struct_arg_async(&mut iprot).await?;
+                iprot.read_message_end().await?;
+                let resp = self.handle_fetch_metadata(req);
+                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
+            }
             "executeStatementV2"
             | "executeQueryStatementV2"
             | "executeUpdateStatementV2"
@@ -516,6 +530,18 @@ impl ClientRpcServer {
                 let resp = self.handle_fetch_results(req);
                 write_struct_reply(oprot, &method, seq_id, &resp)?;
             }
+            "executeBatchStatement" => {
+                let req: TsExecuteBatchStatementReq = read_single_struct_arg(iprot)?;
+                iprot.read_message_end()?;
+                let resp = self.handle_execute_batch_statement(req);
+                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            }
+            "fetchMetadata" => {
+                let req: TsFetchMetadataReq = read_single_struct_arg(iprot)?;
+                iprot.read_message_end()?;
+                let resp = self.handle_fetch_metadata(req);
+                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            }
             "executeStatementV2"
             | "executeQueryStatementV2"
             | "executeUpdateStatementV2"
@@ -679,6 +705,121 @@ impl ClientRpcServer {
     /// Public entry point for fetching the next paginated `TsBlock` batch (`fetchResultsV2`).
     pub fn fetch_results_req(&self, req: TsFetchResultsReq) -> TsFetchResultsResp {
         self.handle_fetch_results(req)
+    }
+
+    /// Public entry point for JDBC `Statement.executeBatch()` (`executeBatchStatement`).
+    pub fn execute_batch_statement_req(&self, req: TsExecuteBatchStatementReq) -> TsStatus {
+        self.handle_execute_batch_statement(req)
+    }
+
+    /// Public entry point for JDBC `DatabaseMetaData` probes (`fetchMetadata`).
+    pub fn fetch_metadata_req(&self, req: TsFetchMetadataReq) -> TsFetchMetadataResp {
+        self.handle_fetch_metadata(req)
+    }
+
+    fn handle_execute_batch_statement(&self, req: TsExecuteBatchStatementReq) -> TsStatus {
+        let mut sub_statuses = Vec::with_capacity(req.statements.len());
+        let mut all_ok = true;
+        for stmt in req.statements {
+            let r = self.handle_execute_statement(TsExecuteStatementReq {
+                session_id: req.session_id,
+                statement: stmt,
+                statement_id: 0,
+                fetch_size: None,
+                timeout: None,
+                enable_redirect_query: None,
+                jdbc_query: None,
+            });
+            if r.status.code != TSStatusCode::SuccessStatus.code() {
+                all_ok = false;
+            }
+            sub_statuses.push(r.status);
+        }
+        if all_ok {
+            TsStatus {
+                code: TSStatusCode::SuccessStatus.code(),
+                sub_status: Some(sub_statuses),
+                ..Default::default()
+            }
+        } else {
+            TsStatus {
+                code: TSStatusCode::MultipleError.code(),
+                message: Some("One or more batch statements failed".into()),
+                sub_status: Some(sub_statuses),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn handle_fetch_metadata(&self, req: TsFetchMetadataReq) -> TsFetchMetadataResp {
+        let kind = req.r#type.to_ascii_uppercase();
+        let path_str = req
+            .column_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("root.**");
+        match kind.as_str() {
+            "COLUMNS" | "ALL_COLUMNS" => {
+                let pat = iotdb_common::PartialPath::parse(path_str)
+                    .unwrap_or_else(|_| iotdb_common::PartialPath::parse("root.**").unwrap());
+                let cols: Vec<_> = self
+                    .tree_schema
+                    .show_timeseries(&pat, false, None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.full_path.into())
+                    .collect();
+                TsFetchMetadataResp {
+                    status: ok_status(),
+                    metadata_in_json: None,
+                    columns_list: Some(cols),
+                    data_type: None,
+                }
+            }
+            "SHOW_STORAGE_GROUPS" | "SHOW_DATABASES" => {
+                let pat = iotdb_common::PartialPath::parse("root.**").unwrap();
+                let dbs: Vec<_> = self
+                    .tree_schema
+                    .list_databases(&pat)
+                    .into_iter()
+                    .map(|d| d.into())
+                    .collect();
+                TsFetchMetadataResp {
+                    status: ok_status(),
+                    metadata_in_json: None,
+                    columns_list: Some(dbs),
+                    data_type: None,
+                }
+            }
+            "DATA_TYPE" => {
+                let pat = iotdb_common::PartialPath::parse(path_str)
+                    .unwrap_or_else(|_| iotdb_common::PartialPath::parse("root.**").unwrap());
+                let dt = self
+                    .tree_schema
+                    .show_timeseries(&pat, false, None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .next()
+                    .map(|s| s.data_type.as_java_name().to_string().into());
+                TsFetchMetadataResp {
+                    status: ok_status(),
+                    metadata_in_json: None,
+                    columns_list: None,
+                    data_type: dt,
+                }
+            }
+            _ => {
+                let pat = iotdb_common::PartialPath::parse("root.**").unwrap();
+                let dbs = self.tree_schema.list_databases(&pat);
+                let json = serde_json::json!({ "databases": dbs }).to_string();
+                TsFetchMetadataResp {
+                    status: ok_status(),
+                    metadata_in_json: Some(json.into()),
+                    columns_list: None,
+                    data_type: None,
+                }
+            }
+        }
     }
 
     fn handle_fetch_results(&self, req: TsFetchResultsReq) -> TsFetchResultsResp {

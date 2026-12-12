@@ -85,6 +85,32 @@ enum Commands {
         #[arg(long = "out")]
         output: Option<PathBuf>,
     },
+    /// Create a checksum-verified full snapshot bundle (optionally synced to S3/MinIO)
+    SnapshotBackup {
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+        #[arg(long = "bundle-dir")]
+        bundle_dir: PathBuf,
+        /// Optional S3/MinIO destination URI (e.g. `s3://my-bucket/uu-iotdb/snap1`)
+        #[arg(long = "s3-uri")]
+        s3_uri: Option<String>,
+        /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:9000` for MinIO)
+        #[arg(long = "s3-endpoint")]
+        s3_endpoint: Option<String>,
+    },
+    /// Verify checksums and restore a snapshot bundle (optionally pulled from S3/MinIO)
+    SnapshotRestore {
+        #[arg(long = "bundle-dir")]
+        bundle_dir: PathBuf,
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+        /// Optional S3/MinIO source URI to download before restoring
+        #[arg(long = "s3-uri")]
+        s3_uri: Option<String>,
+        /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:9000` for MinIO)
+        #[arg(long = "s3-endpoint")]
+        s3_endpoint: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -149,6 +175,46 @@ fn main() -> Result<()> {
             if !report.matched {
                 std::process::exit(2);
             }
+        }
+        Commands::SnapshotBackup {
+            data_dir,
+            bundle_dir,
+            s3_uri,
+            s3_endpoint,
+        } => {
+            let manifest = iotdb_tools::create_verified_snapshot_bundle(&data_dir, &bundle_dir)?;
+            println!(
+                "Created verified snapshot bundle: {} files ({} bytes)",
+                manifest.file_count, manifest.total_bytes
+            );
+            if let Some(uri) = s3_uri {
+                iotdb_tools::sync_bundle_with_s3(
+                    &bundle_dir.to_string_lossy(),
+                    &uri,
+                    s3_endpoint.as_deref(),
+                )?;
+                println!("Synced snapshot bundle to {uri}");
+            }
+        }
+        Commands::SnapshotRestore {
+            bundle_dir,
+            data_dir,
+            s3_uri,
+            s3_endpoint,
+        } => {
+            if let Some(uri) = s3_uri {
+                std::fs::create_dir_all(&bundle_dir)?;
+                iotdb_tools::sync_bundle_with_s3(
+                    &uri,
+                    &bundle_dir.to_string_lossy(),
+                    s3_endpoint.as_deref(),
+                )?;
+            }
+            let count = iotdb_tools::restore_verified_snapshot_bundle(&bundle_dir, &data_dir)?;
+            println!(
+                "Verified and restored {count} snapshot files into {}",
+                data_dir.display()
+            );
         }
     }
     Ok(())
