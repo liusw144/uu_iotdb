@@ -2,7 +2,7 @@
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/protocol/thrift/impl/DataNodeInternalRPCServiceImpl.java
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/plan/analyze/cache/partition/PartitionCache.java
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +14,14 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tsfile::enums::TSDataType;
+use tsfile::reader::TsValue;
 
 use crate::rpc::ClientRpcServer;
+use crate::session::{ClientSession, SqlDialect};
+use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::execute_tree_ddl_or_insert_sql;
+use crate::tsblock::{TsBlock, TsColumn};
 
 const MAX_INTERNAL_RPC_FRAME: usize = 64 * 1024 * 1024;
 
@@ -25,16 +30,61 @@ const MAX_INTERNAL_RPC_FRAME: usize = 64 * 1024 * 1024;
 pub struct InternalRpcResponse {
     pub code: i32,
     pub message: String,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub data_types: Vec<String>,
+    #[serde(default)]
+    pub tsblock_frames: Vec<Vec<u8>>,
+}
+
+impl InternalRpcResponse {
+    fn ok() -> Self {
+        Self {
+            code: TSStatusCode::SuccessStatus.code(),
+            message: "OK".to_string(),
+            columns: Vec::new(),
+            data_types: Vec::new(),
+            tsblock_frames: Vec::new(),
+        }
+    }
+
+    fn err(code: i32, message: String) -> Self {
+        Self {
+            code,
+            message,
+            columns: Vec::new(),
+            data_types: Vec::new(),
+            tsblock_frames: Vec::new(),
+        }
+    }
 }
 
 /// Internal RPC commands sent between ConfigNode and DataNodes (`datanode.thrift`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum InternalRpcCommand {
-    CreateRegion { region: RegionReplicaSet },
-    DropRegion { region_id: ConsensusGroupId },
-    InvalidateTableCache { database: String, table: String },
-    InvalidateDatabaseCache { database: String },
-    ForwardSqlWrite { database: String, sql: String },
+    CreateRegion {
+        region: RegionReplicaSet,
+    },
+    DropRegion {
+        region_id: ConsensusGroupId,
+    },
+    InvalidateTableCache {
+        database: String,
+        table: String,
+    },
+    InvalidateDatabaseCache {
+        database: String,
+    },
+    ForwardSqlWrite {
+        database: String,
+        sql: String,
+    },
+    /// Distributed query fragment executed on a remote shard DataNode, returning wire `TsBlock`s.
+    ExecuteQueryFragment {
+        sql: String,
+        username: String,
+    },
 }
 
 /// Per-DataNode partition & table-schema metadata cache (`PartitionCache.java`).
@@ -223,35 +273,68 @@ impl DataNodeInternalRpcServer {
                     &self.server.storage,
                     &self.server.tree_write_config,
                 ) {
-                    Ok(()) => InternalRpcResponse {
-                        code: TSStatusCode::SuccessStatus.code(),
-                        message: "OK".to_string(),
-                    },
-                    Err(e) => InternalRpcResponse {
-                        code: e.status_code().code(),
-                        message: e.to_string(),
-                    },
+                    Ok(()) => InternalRpcResponse::ok(),
+                    Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+                }
+            }
+            InternalRpcCommand::ExecuteQueryFragment { sql, username } => {
+                let sess = ClientSession {
+                    session_id: 0,
+                    username,
+                    zone_id: "UTC".to_string(),
+                    database: None,
+                    sql_dialect: SqlDialect::Tree,
+                    statement_ids: Default::default(),
+                };
+                let resp = execute_tree_statement(
+                    &sql,
+                    &sess,
+                    &self.server.auth,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                    &self.server.tree_last_cache,
+                );
+                let frames = resp
+                    .query_result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| b.to_vec())
+                    .collect();
+                let columns = resp
+                    .columns
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| c.to_string())
+                    .collect();
+                let data_types = resp
+                    .data_type_list
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.to_string())
+                    .collect();
+                InternalRpcResponse {
+                    code: resp.status.code,
+                    message: resp
+                        .status
+                        .message
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "OK".to_string()),
+                    columns,
+                    data_types,
+                    tsblock_frames: frames,
                 }
             }
             InternalRpcCommand::InvalidateTableCache { database, table } => {
                 self.partition_cache.invalidate_table(&database, &table);
-                InternalRpcResponse {
-                    code: TSStatusCode::SuccessStatus.code(),
-                    message: "OK".to_string(),
-                }
+                InternalRpcResponse::ok()
             }
             InternalRpcCommand::InvalidateDatabaseCache { database } => {
                 self.partition_cache.invalidate_database(&database);
-                InternalRpcResponse {
-                    code: TSStatusCode::SuccessStatus.code(),
-                    message: "OK".to_string(),
-                }
+                InternalRpcResponse::ok()
             }
             InternalRpcCommand::CreateRegion { .. } | InternalRpcCommand::DropRegion { .. } => {
-                InternalRpcResponse {
-                    code: TSStatusCode::SuccessStatus.code(),
-                    message: "OK".to_string(),
-                }
+                InternalRpcResponse::ok()
             }
         }
     }
@@ -298,10 +381,10 @@ impl DataNodeInternalRpcServer {
                         }
                         let resp = match serde_json::from_slice::<InternalRpcCommand>(&buf) {
                             Ok(cmd) => this.handle_command(cmd),
-                            Err(e) => InternalRpcResponse {
-                                code: TSStatusCode::IllegalParameter.code(),
-                                message: format!("decode InternalRpcCommand: {e}"),
-                            },
+                            Err(e) => InternalRpcResponse::err(
+                                TSStatusCode::IllegalParameter.code(),
+                                format!("decode InternalRpcCommand: {e}"),
+                            ),
                         };
                         if let Ok(out) = serde_json::to_vec(&resp) {
                             let _ = stream.write_all(&(out.len() as u32).to_be_bytes()).await;
@@ -364,6 +447,109 @@ impl DataNodeInternalRpcClient {
                 TSStatusCode::InternalServerError,
                 format!("decode resp: {e}"),
             )
+        })
+    }
+}
+
+/// Merged result returned by [`DistributedTcpExchange::query_shards`].
+#[derive(Debug, Clone)]
+pub struct DistributedQueryResult {
+    pub columns: Vec<String>,
+    pub data_types: Vec<String>,
+    pub block: TsBlock,
+}
+
+/// Parallel TCP MPP Exchange coordinator: fans out a SQL query fragment to all target
+/// shard DataNodes over real TCP (`DataNodeInternalRpcClient`), deserializes returned
+/// `TsBlock` frames, and merges rows across shards in ascending timestamp order.
+pub struct DistributedTcpExchange;
+
+impl DistributedTcpExchange {
+    /// Executes `sql` in parallel on every DataNode internal RPC endpoint in `shard_addrs`
+    /// and merges all returned `TsBlock` batches in ascending timestamp order.
+    pub async fn query_shards(
+        shard_addrs: &[SocketAddr],
+        sql: &str,
+        username: &str,
+    ) -> Result<DistributedQueryResult> {
+        let mut tasks = Vec::with_capacity(shard_addrs.len());
+        for &addr in shard_addrs {
+            let cmd = InternalRpcCommand::ExecuteQueryFragment {
+                sql: sql.to_string(),
+                username: username.to_string(),
+            };
+            tasks.push(tokio::spawn(async move {
+                DataNodeInternalRpcClient::send(addr, &cmd).await
+            }));
+        }
+
+        let mut columns: Vec<String> = Vec::new();
+        let mut data_types: Vec<String> = Vec::new();
+        let mut col_types: Vec<TSDataType> = Vec::new();
+        let mut merged_rows: BTreeMap<i64, Vec<Option<TsValue>>> = BTreeMap::new();
+
+        for task in tasks {
+            let resp = task.await.map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("exchange shard task join error: {e}"),
+                )
+            })??;
+            if resp.code != TSStatusCode::SuccessStatus.code() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::from_code(resp.code)
+                        .unwrap_or(TSStatusCode::ExecuteStatementError),
+                    resp.message,
+                ));
+            }
+            if columns.is_empty() && !resp.columns.is_empty() {
+                columns = resp.columns.clone();
+                data_types = resp.data_types.clone();
+            }
+            for raw in &resp.tsblock_frames {
+                let blk = TsBlock::deserialize_from_bytes(raw)?;
+                if blk.position_count() == 0 {
+                    continue;
+                }
+                if col_types.is_empty() {
+                    col_types = blk.columns.iter().map(|c| c.data_type).collect();
+                }
+                let col_cnt = col_types.len();
+                for row_idx in 0..blk.position_count() {
+                    let ts = blk.times[row_idx];
+                    let entry = merged_rows.entry(ts).or_insert_with(|| vec![None; col_cnt]);
+                    for (c_idx, col) in blk.columns.iter().enumerate().take(col_cnt) {
+                        if let Some(val) = &col.values[row_idx] {
+                            entry[c_idx] = Some(val.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let row_cnt = merged_rows.len();
+        let mut times = Vec::with_capacity(row_cnt);
+        let mut cols: Vec<Vec<Option<TsValue>>> = col_types
+            .iter()
+            .map(|_| Vec::with_capacity(row_cnt))
+            .collect();
+        for (ts, vals) in merged_rows {
+            times.push(ts);
+            for (c_idx, v) in vals.into_iter().enumerate() {
+                cols[c_idx].push(v);
+            }
+        }
+        let ts_columns = col_types
+            .into_iter()
+            .zip(cols)
+            .map(|(dt, vals)| TsColumn::new(dt, vals))
+            .collect();
+        let block = TsBlock::new(times, ts_columns)?;
+
+        Ok(DistributedQueryResult {
+            columns,
+            data_types,
+            block,
         })
     }
 }

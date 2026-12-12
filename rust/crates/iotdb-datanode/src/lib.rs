@@ -27,7 +27,8 @@ pub use auth::{
 pub use catalog::{Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEntry, TableMeta};
 pub use cluster::{
     route_data_write, ClusterCacheBroadcaster, ClusterPartitionCache, DataNodeInternalRpcClient,
-    DataNodeInternalRpcServer, InternalRpcCommand, InternalRpcResponse,
+    DataNodeInternalRpcServer, DistributedQueryResult, DistributedTcpExchange, InternalRpcCommand,
+    InternalRpcResponse,
 };
 pub use guard::{
     AuditEvent, AuditLogger, DiskSpaceProbe, DiskWatermarkMonitor, MemoryManager,
