@@ -2,7 +2,7 @@
 
 All notable changes to **UU-IoTDB** are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-13
 
 ### Added
 - **Pure-Rust TLS 1.2/1.3 & Mutual TLS (mTLS) (`iotdb-datanode`)**:
@@ -10,6 +10,10 @@ All notable changes to **UU-IoTDB** are documented in this file.
   - Wired optional TLS/mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) into Thrift RPC (`ClientRpcServer::serve_with_tls`), OpenAPI REST (`RestServer::serve_with_tls`), and MQTT 3.1.1 (`MqttBrokerServer::serve_with_tls`).
 - **Distributed Cross-Node Query TCP Exchange (`iotdb-datanode`)**:
   - Added `InternalRpcCommand::ExecuteQueryFragment` and `DistributedTcpExchange::query_shards` to fan out SQL queries across multiple DataNodes over real TCP and time-order merge returned `TsBlock` frames.
+- **Cloud-Native & Open-Source Release Suite**:
+  - Added Kubernetes Helm Chart (`rust/deploy/helm/uu-iotdb/`) with StatefulSet, PVC, `/healthz` & `/readyz` probes, Prometheus annotations, and optional TLS/mTLS secret mounting.
+  - Added English `README.md` + Chinese `README_CN.md` bilingual documentation.
+  - Upgraded `release.yml` with SLSA build provenance attestations (`actions/attest-build-provenance@v2`) and automated multi-arch Docker image publishing to GHCR (`linux/amd64`, `linux/arm64`).
 
 ## [0.2.1] - 2026-12-08
 

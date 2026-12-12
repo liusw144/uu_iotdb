@@ -1,0 +1,15 @@
+apiVersion: v2
+name: uu-iotdb
+description: Production Kubernetes Helm Chart for UU-IoTDB (Pure-Rust Time-Series Database compatible with Apache IoTDB 2.0.12)
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+home: https://github.com/liusw144/uu_iotdb
+sources:
+  - https://github.com/liusw144/uu_iotdb
+keywords:
+  - iotdb
+  - timeseries
+  - rust
+  - database
+  - tsfile

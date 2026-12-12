@@ -1,0 +1,108 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-uu-iotdb
+  labels:
+    app.kubernetes.io/name: uu-iotdb
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  serviceName: {{ .Release.Name }}-uu-iotdb-headless
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: uu-iotdb
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: uu-iotdb
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- if .Values.prometheus.scrape }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.service.metricsPort }}"
+        prometheus.io/path: "/metrics"
+      {{- end }}
+    spec:
+      containers:
+        - name: uu-iotdb
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--host=0.0.0.0"
+            - "--port={{ .Values.service.rpcPort }}"
+            - "--rest-port={{ .Values.service.restPort }}"
+            - "--mqtt-port={{ .Values.service.mqttPort }}"
+            - "--metrics-port={{ .Values.service.metricsPort }}"
+            - "--internal-port={{ .Values.service.internalPort }}"
+            - "--data-dir=/iotdb/data"
+            - "--memory-budget-mb={{ .Values.config.memoryBudgetMb }}"
+            - "--memtable-flush-mb={{ .Values.config.memtableFlushMb }}"
+            - "--disk-min-free-mb={{ .Values.config.diskMinFreeMb }}"
+            - "--flush-interval-secs={{ .Values.config.flushIntervalSecs }}"
+            - "--compaction-interval-secs={{ .Values.config.compactionIntervalSecs }}"
+            - "--max-connections={{ .Values.config.maxConnections }}"
+            - "--idle-timeout-secs={{ .Values.config.idleTimeoutSecs }}"
+            - "--slow-query-ms={{ .Values.config.slowQueryMs }}"
+            {{- if .Values.tls.enabled }}
+            - "--tls-cert=/etc/uu-iotdb/tls/tls.crt"
+            - "--tls-key=/etc/uu-iotdb/tls/tls.key"
+            {{- if .Values.tls.requireClientCert }}
+            - "--tls-client-ca=/etc/uu-iotdb/tls/ca.crt"
+            {{- end }}
+            {{- end }}
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.config.rustLog | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.service.rpcPort }}
+            - name: rest
+              containerPort: {{ .Values.service.restPort }}
+            - name: mqtt
+              containerPort: {{ .Values.service.mqttPort }}
+            - name: metrics
+              containerPort: {{ .Values.service.metricsPort }}
+            - name: internal
+              containerPort: {{ .Values.service.internalPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /iotdb/data
+            {{- if .Values.tls.enabled }}
+            - name: tls-certs
+              mountPath: /etc/uu-iotdb/tls
+              readOnly: true
+            {{- end }}
+      {{- if .Values.tls.enabled }}
+      volumes:
+        - name: tls-certs
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}
