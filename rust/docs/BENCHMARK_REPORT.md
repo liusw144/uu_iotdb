@@ -32,6 +32,9 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Profile 1 (Standard)** | 8 threads × 500 rows × 10 fields | 40,000 pts | **19,087 pts/s** (1,908.7 req/s) | 4.06 / 4.85 / **5.93 ms** | **1,385.5 QPS** | 5.50 / 9.28 / **11.56 ms** | **0** |
 | **Profile 2 (Stress)** | 16 threads × 2,000 rows × 20 fields | 640,000 pts | **41,834 pts/s** (2,091.7 req/s) | 7.54 / 9.45 / **10.76 ms** | **747.8 QPS** | 18.32 / 40.64 / **53.55 ms** | **0** |
+| **Profile 3 (1M Points)** | 16 threads × 3,125 rows × 20 fields | **1,000,000 pts** | **44,818 pts/s** (2,240.9 req/s) | 6.48 / 12.85 / **15.70 ms** | **439.9 QPS** | 29.74 / 76.77 / **100.40 ms** | **0** |
+
+> After 1,000,000 points (`Profile 3`), peak RSS memory stayed at **22.57 MiB** (130 OS handles, **22.05 MiB** on-disk footprint), and abrupt force-kill recovery completed in **2,202 ms** with **200/200** unflushed WAL rows intact.
 
 ### Table Model (DataFusion SQL) Sanity Latency
 - **200-row batch `INSERT` + `GROUP BY device` (`COUNT`, `AVG`)**: **12.30 ms** total (`GROUP BY` query alone: **5.93 ms**).
@@ -70,6 +73,12 @@ During initial WSL2 `Ubuntu-24.04` (`glibc 2.39`) testing of the `v0.4.0` releas
 ---
 
 ## 6. Reproducing Locally
+
+```powershell
+# Windows 10/11 (PowerShell):
+powershell -NoProfile -ExecutionPolicy Bypass -File rust\scripts\bench_windows.ps1 `
+  -Threads 16 -RowsPerThread 3125 -Measurements 20
+```
 
 ```bash
 # Linux / Ubuntu / WSL2:
