@@ -4,6 +4,8 @@ All notable changes to **UU-IoTDB** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
 ### Security & Quality Hardening
 - **Zero-CVE TLS Stack (`iotdb-datanode`)**: Replaced `rustls-rustcrypto 0.0.2-alpha` and deprecated `rustls-pemfile` with `rustls` built-in `ring 0.17.14` + `rustls-pki-types` PEM parser, eliminating all 5 Dependabot GHSA vulnerabilities (`rustls-webpki 0.102.8` × 4, `rsa 0.9.10` Marvin Attack) and reducing total locked crates from 463 to 408 while retaining full Windows x64 / Linux x64 / ARM64 / RISC-V 64 cross-compilation support.
 - **Workspace Lints & Release Profile (`rust/Cargo.toml`)**: Enforced `[workspace.lints]` (`unsafe_code = "deny"`, `dbg_macro = "deny"`, `todo = "deny"`, `unimplemented = "deny"`) across all 13 handwritten crates and added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
