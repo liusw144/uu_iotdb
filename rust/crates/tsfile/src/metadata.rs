@@ -304,8 +304,14 @@ impl TableSchema {
 
     pub fn deserialize_slice(buf: &mut &[u8]) -> Result<Self> {
         let cnt = read_unsigned_var_int_slice(buf)? as usize;
-        let mut schemas = Vec::with_capacity(cnt);
-        let mut cats = Vec::with_capacity(cnt);
+        if cnt > buf.len() {
+            return Err(TsFileError::UnexpectedEof {
+                needed: cnt,
+                remaining: buf.len(),
+            });
+        }
+        let mut schemas = Vec::with_capacity(cnt.min(1024));
+        let mut cats = Vec::with_capacity(cnt.min(1024));
         for _ in 0..cnt {
             let mut ms = MeasurementSchema::deserialize_slice(buf)?;
             ms.measurement_name = ms.measurement_name.to_lowercase();
@@ -837,7 +843,13 @@ impl MetadataIndexNode {
         version_number: u8,
     ) -> Result<Self> {
         let size = read_unsigned_var_int_slice(buf)? as usize;
-        let mut children = Vec::with_capacity(size);
+        if size > buf.len() {
+            return Err(TsFileError::UnexpectedEof {
+                needed: size,
+                remaining: buf.len(),
+            });
+        }
+        let mut children = Vec::with_capacity(size.min(1024));
         for _ in 0..size {
             children.push(MetadataIndexEntry::deserialize_slice(
                 buf,

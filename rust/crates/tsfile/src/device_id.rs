@@ -207,7 +207,13 @@ impl StringArrayDeviceID {
                 segments: vec![Some(String::new())],
             });
         }
-        let mut segments = Vec::with_capacity(cnt);
+        if cnt > buf.len() {
+            return Err(TsFileError::UnexpectedEof {
+                needed: cnt,
+                remaining: buf.len(),
+            });
+        }
+        let mut segments = Vec::with_capacity(cnt.min(256));
         for _ in 0..cnt {
             segments.push(read_var_opt_string_slice(buf)?);
         }
@@ -221,7 +227,7 @@ impl StringArrayDeviceID {
                 segments: vec![Some(String::new())],
             });
         }
-        let mut segments = Vec::with_capacity(cnt);
+        let mut segments = Vec::with_capacity(cnt.min(256));
         for _ in 0..cnt {
             segments.push(read_var_opt_string_reader(reader)?);
         }

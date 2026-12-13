@@ -255,6 +255,11 @@ pub fn read_opt_string_reader(reader: &mut impl Read) -> Result<Option<String>> 
     if len == 0 {
         return Ok(Some(String::new()));
     }
+    if len > 64 * 1024 * 1024 {
+        return Err(TsFileError::Corrupted(format!(
+            "string length {len} exceeds 64 MiB safety limit"
+        )));
+    }
     let mut bytes = vec![0u8; len];
     reader.read_exact(&mut bytes)?;
     Ok(Some(String::from_utf8(bytes)?))
@@ -309,6 +314,11 @@ pub fn read_var_opt_string_reader(reader: &mut impl Read) -> Result<Option<Strin
     let len = str_len as usize;
     if len == 0 {
         return Ok(Some(String::new()));
+    }
+    if len > 64 * 1024 * 1024 {
+        return Err(TsFileError::Corrupted(format!(
+            "string length {len} exceeds 64 MiB safety limit"
+        )));
     }
     let mut bytes = vec![0u8; len];
     reader.read_exact(&mut bytes)?;

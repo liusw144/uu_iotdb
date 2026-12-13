@@ -51,6 +51,11 @@ fn read_binary_reader(reader: &mut impl Read) -> Result<Binary> {
         )));
     }
     let ulen = len as usize;
+    if ulen > 64 * 1024 * 1024 {
+        return Err(TsFileError::Corrupted(format!(
+            "Binary length {ulen} in Statistics exceeds 64 MiB safety limit"
+        )));
+    }
     let mut bytes = vec![0u8; ulen];
     reader.read_exact(&mut bytes)?;
     Ok(Binary::new(bytes))

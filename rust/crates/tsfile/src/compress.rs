@@ -86,6 +86,15 @@ pub fn uncompress(
         return Ok(Vec::new());
     }
 
+    const MAX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+    if let Some(expected) = uncompressed_len {
+        if expected > MAX_UNCOMPRESSED_BYTES {
+            return Err(TsFileError::Compression(format!(
+                "{codec:?} uncompressed length {expected} exceeds safety cap ({MAX_UNCOMPRESSED_BYTES} bytes)"
+            )));
+        }
+    }
+
     let out = match codec {
         CompressionType::Uncompressed => compressed.to_vec(),
         CompressionType::Snappy => snap::raw::Decoder::new()
@@ -93,7 +102,11 @@ pub fn uncompress(
             .map_err(|e| TsFileError::Compression(format!("Snappy uncompress failed: {e}")))?,
         CompressionType::Gzip => {
             let mut dec = GzDecoder::new(compressed);
-            let mut out = Vec::with_capacity(uncompressed_len.unwrap_or(compressed.len() * 2));
+            let mut out = Vec::with_capacity(
+                uncompressed_len
+                    .unwrap_or(compressed.len() * 2)
+                    .min(1024 * 1024),
+            );
             dec.read_to_end(&mut out)
                 .map_err(|e| TsFileError::Compression(format!("GZIP uncompress failed: {e}")))?;
             out
@@ -112,7 +125,11 @@ pub fn uncompress(
         }
         CompressionType::Lzma2 => {
             let mut dec = XzDecoder::new(compressed);
-            let mut out = Vec::with_capacity(uncompressed_len.unwrap_or(compressed.len() * 2));
+            let mut out = Vec::with_capacity(
+                uncompressed_len
+                    .unwrap_or(compressed.len() * 2)
+                    .min(1024 * 1024),
+            );
             dec.read_to_end(&mut out).map_err(|e| {
                 TsFileError::Compression(format!("LZMA2/XZ uncompress failed: {e}"))
             })?;
