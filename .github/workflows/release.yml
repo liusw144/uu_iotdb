@@ -24,19 +24,19 @@ jobs:
             ext: ".exe"
             archive: "zip"
             cross: "false"
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
             ext: ""
             archive: "tar.gz"
             cross: "false"
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
             ext: ""
             archive: "tar.gz"
             cross: "aarch64"
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: riscv64gc-unknown-linux-gnu
             platform: linux-riscv64
             ext: ""

@@ -14,6 +14,8 @@ All notable changes to **UU-IoTDB** are documented in this file.
 ### Ecosystem & Tooling
 - **Interactive Native SQL CLI (`iotdb-tools shell`)**: Added interactive REPL and single-shot (`-e`) SQL CLI supporting both Tree and Table dialects, ASCII table grid rendering, execution timing, and meta-commands (`\help`, `\dialect`, `\db`, `\ping`, `\q`) with zero extra crate dependencies.
 - **Official Client Protocol Matrix CI (`verify_clients.py`, `.github/workflows/rust-ci.yml`)**: Upgraded CI `protocol-smoke-test` to run live `iotdb-tools shell`, HTTP/1.1 Keep-Alive Tree+Table REST CRUD, and the official `apache-iotdb` Python SDK over Thrift `6667` (`--require-python-sdk`).
+- **Linux Release glibc Compatibility Fix (`.github/workflows/release.yml`)**: Pinned Linux release build runners from `ubuntu-latest` (glibc 2.43) to `ubuntu-22.04` (glibc 2.35) so release binaries run cleanly on Ubuntu 22.04 / 24.04 / Debian 12 / RHEL 9+.
+- **Quasi-Production Benchmark & Crash-Recovery Report (`rust/docs/BENCHMARK_REPORT.md`)**: Documented 680k-point concurrent write/query throughput (41.8k pts/s, 21.1 MiB RSS, 0 errors) and abrupt force-kill WAL recovery (200/200 rows, 0 lost).
 
 ## [0.4.0] - 2026-12-13
 

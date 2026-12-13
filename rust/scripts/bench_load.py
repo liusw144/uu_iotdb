@@ -35,11 +35,26 @@ def post_json(
 ) -> Tuple[int, str, float]:
     body = json.dumps(payload)
     t0 = time.perf_counter()
-    conn.request("POST", path, body=body, headers=headers)
-    resp = conn.getresponse()
-    raw = resp.read().decode("utf-8", errors="replace")
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    return resp.status, raw, dt_ms
+    for attempt in range(2):
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            return resp.status, raw, dt_ms
+        except (
+            http.client.RemoteDisconnected,
+            http.client.CannotSendRequest,
+            http.client.BadStatusLine,
+            ConnectionAbortedError,
+            ConnectionResetError,
+            BrokenPipeError,
+        ):
+            conn.close()
+            if attempt == 1:
+                raise
+            conn.connect()
+    raise RuntimeError("unreachable")
 
 
 def percentile(sorted_vals: List[float], pct: float) -> float:
