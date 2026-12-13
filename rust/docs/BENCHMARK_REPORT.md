@@ -59,7 +59,33 @@
 
 ---
 
-## 5. Real-World Compatibility Finding & Fix
+## 5. Six-Category Production Verification Suite (`v0.5.0`)
+
+All 6 production-grade verification categories were executed end-to-end with **0 errors**:
+
+| # | Category | Measured Result |
+| --- | --- | --- |
+| **1** | **Binary Thrift `insertTablet` Batch Throughput** (`8 threads × 15 tablets × 1,000 rows × 10 cols = 1,200,000 pts`, Release) | **1,189,967 pts/s** (1.008 s total), full 1.2M-point `flush_all()` in **515.1 ms** into 2 sealed TsFiles (**26.5×** faster than single-row HTTP JSON SQL) |
+| **2** | **Sustained Mixed Soak + Compaction + TTL** (`20 s`, 4 seq/unseq writers + 2 readers + background Flush/Compaction + TTL purge) | **22,210 writes + 7,500 queries**, **80 live Inner+Cross-Space Compactions**, **1 expired TsFile reclaimed by TTL**, **0 errors** |
+| **3** | **Bidirectional Java IoTDB 2.0.12 ↔ UU-IoTDB TsFile Interop** | Java 2.0.12 Golden TsFile loaded (`1 device, 8 pts`); Rust-generated TsFile v4 (`637 B`) passed `TsFileSequenceReader` spec check & cross-node `LOAD` (`25 rows / 75 pts`, 100% match) |
+| **4** | **High-Cardinality 10,000 Devices + OOM & Read-Only Guards** | **10,000 distinct devices** ingested in `10.39 s`; **cold restart MTree recovery in `87.2 ms`**; `MemoryManager` OOM guard & `SET SYSTEM TO READONLY (600)` → `RUNNING` verified |
+| **5** | **Real 6-Process 3C3D Cluster Fault Injection + TLS 1.3 / mTLS** | 3 TCP-Raft `iotdb-confignode` + 3 `iotdb-datanode` launched; force-killed CN1 & DN3 mid-flight → surviving cluster remained writable (`code=200`), restarted DN3 recovered WAL (`0 lost`); TLS 1.3 & mTLS unauthorized-client rejection passed (`3/3`) |
+| **6** | **WSL2 `Ubuntu-24.04` (`glibc 2.39`) Native ext4 1M-Point Test (`v0.5.0` `ubuntu-22.04` binary)** | Cold start **64 ms**, `kill -9` (`SIGKILL`) WAL recovery **68 ms** (`200/200` rows, 0 lost), 1,000,000 pts (**0 errors**), Query P99 **48.13 ms**, Peak RSS **51.6 MiB**, Open FDs **18 → 22**, Disk **22 MiB** |
+
+### Dual-Platform 1,000,000-Point Comparison (Windows 10 vs WSL2 `Ubuntu-24.04` Native ext4)
+
+| Metric (16T × 3,125 rows × 20 fields = 1M pts) | Windows 10 Pro (NTFS) | WSL2 `Ubuntu-24.04` (ext4, `v0.5.0`) |
+| --- | --- | --- |
+| **Cold Start Time** | 2,740 ms | **64 ms** |
+| **`SIGKILL` / Force-Kill WAL Recovery** | 2,202 ms (`200/200`) | **68 ms** (`200/200`) |
+| **Single-Row Sync REST Write Throughput** | **44,818 pts/s** (P99 15.70 ms) | 6,842 pts/s (P99 67.64 ms, strict ext4 `fdatasync`) |
+| **Post-FLUSH Query P99 Latency (800 queries)** | 100.40 ms (439.9 QPS) | **48.13 ms** (364.1 QPS) |
+| **Peak RSS Memory / Open Handles (FDs)** | **22.57 MiB** / 130 handles | 51.6 MiB / **22 FDs** |
+| **On-Disk Footprint (1M pts)** | **22.05 MiB** | **22 MiB** |
+
+---
+
+## 6. Real-World Compatibility Finding & Fix
 
 During initial WSL2 `Ubuntu-24.04` (`glibc 2.39`) testing of the `v0.4.0` release tarball, we discovered:
 

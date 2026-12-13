@@ -66,6 +66,7 @@ trap cleanup EXIT
 
 ulimit -n 65535 2>/dev/null || true
 
+LAST_START_MS=0
 start_datanode() {
   local t0 t1
   t0=$(date +%s%3N)
@@ -76,10 +77,10 @@ start_datanode() {
     --metrics-port "$METRICS_PORT" \
     --data-dir "$DATA_DIR" >"$DATA_DIR/datanode.log" 2>&1 &
   DN_PID=$!
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 120); do
     if curl -sf "http://127.0.0.1:${METRICS_PORT}/healthz" >/dev/null; then
       t1=$(date +%s%3N)
-      echo $((t1 - t0))
+      LAST_START_MS=$((t1 - t0))
       return 0
     fi
     sleep 0.05
@@ -103,7 +104,8 @@ echo " Host: $(uname -srm) | CPUs: $(nproc) | Mem: $(free -h | awk '/Mem:/ {prin
 echo " Binary: $DATANODE ($(du -h "$DATANODE" | awk '{print $1}'))"
 echo "============================================================"
 
-COLD_START_MS="$(start_datanode)"
+start_datanode
+COLD_START_MS="$LAST_START_MS"
 IDLE_RSS="$(rss_mib "$DN_PID")"
 IDLE_FD="$(fd_count "$DN_PID")"
 echo "[1/5] Cold start: ${COLD_START_MS} ms | Idle RSS: ${IDLE_RSS} MiB | Open FDs: ${IDLE_FD}"
@@ -126,7 +128,7 @@ echo "[3/5] Post-load RSS: ${PEAK_RSS} MiB | Open FDs: ${PEAK_FD} | Data Dir Siz
 
 if [[ -x "$TOOLS" ]]; then
   echo "[4/5] Verifying interactive CLI single-shot execution (iotdb-tools shell -e)..."
-  "$TOOLS" shell -H 127.0.0.1 -p "$REST_PORT" -e "SHOW DATABASES"
+  "$TOOLS" shell -H 127.0.0.1 -p "$REST_PORT" -e "SELECT s0, s1 FROM root.bench.d0 LIMIT 3"
 fi
 
 echo "[5/5] Real SIGKILL (kill -9) abrupt crash & WAL recovery test..."
@@ -141,7 +143,8 @@ wait "$DN_PID" 2>/dev/null || true
 DN_PID=""
 echo "      Sent SIGKILL (kill -9); restarting iotdb-datanode..."
 
-RECOVERY_MS="$(start_datanode)"
+start_datanode
+RECOVERY_MS="$LAST_START_MS"
 python3 "$SCRIPT_DIR/bench_load.py" \
   --host 127.0.0.1 \
   --rest-port "$REST_PORT" \
