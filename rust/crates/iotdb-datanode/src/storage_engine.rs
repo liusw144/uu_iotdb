@@ -216,11 +216,14 @@ impl StorageEngine {
                         }
                     }
                     _ = ticker.tick() => {
-                        if let Err(e) = self.flush_all() {
-                            warn!("background flush error: {e}");
-                        } else {
-                            debug!("background flush cycle completed");
-                        }
+                        let st = Arc::clone(&self);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = st.flush_all() {
+                                warn!("background flush error: {e}");
+                            } else {
+                                debug!("background flush cycle completed");
+                            }
+                        }).await;
                     }
                 }
             }
@@ -267,11 +270,18 @@ impl StorageEngine {
         Ok(region)
     }
 
-    /// Flush all open DataRegions to TsFiles on disk.
+    /// Flush all open DataRegions to TsFiles on disk using 3-phase decoupled flush:
+    /// detaches immutable MemTables briefly under the region lock, performs heavy TsFile encoding
+    /// and disk I/O completely unlocked so foreground writes/reads proceed concurrently, then
+    /// commits the sealed TsFile resources.
     pub fn flush_all(&self) -> Result<()> {
         let regions: Vec<Arc<Mutex<DataRegion>>> = self.regions.read().values().cloned().collect();
         for reg in regions {
-            reg.lock().sync_flush()?;
+            let tasks = reg.lock().prepare_flush_tasks();
+            for task in tasks {
+                let done = task.execute()?;
+                reg.lock().commit_flush_result(done)?;
+            }
         }
         Ok(())
     }

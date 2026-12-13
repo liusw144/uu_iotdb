@@ -75,7 +75,23 @@ sequenceDiagram
 - **ConfigNode Cluster**: 3+ nodes running real TCP Raft (`TcpRaftTransport`), managing DataNode registration, partition routing (`SeriesPartitionSlot` / `TimePartitionSlot`), greedy load balancing, and crash-recoverable DDL `Procedure` state machines.
 - **DataNode Cluster**: Multi-leader `IoTConsensus` over TCP (`TcpIoTTransport`), internal RPC forwarding (`DataNodeInternalRpcServer/Client`), and cross-node distributed query merging (`DistributedTcpExchange`).
 
-## 4. Benchmarks & Verification
+## 4. Client Compatibility & Interactive CLI
+
+| Client / Protocol | Transport | Verified In |
+| --- | --- | --- |
+| Native CLI (`iotdb-tools shell`) | HTTP/1.1 REST (`18080`) | CI `protocol-smoke-test` (Tree + Table) |
+| Official `apache-iotdb` Python SDK | Thrift RPC (`6667`) | CI `protocol-smoke-test` (`--require-python-sdk`) |
+| Official IoTDB JDBC Driver (`executeBatchStatement`, `fetchMetadata`) | Thrift RPC (`6667`) | `keepalive_batch_metadata_tests` |
+| REST API v2 (Tree) & Table v1 (Keep-Alive + Chunked) | HTTP/1.1 / HTTPS (`18080`) | `verify_clients.py` + `tls_mtls_tests` |
+| MQTT 3.1.1 / 5.0 | TCP / TLS (`1883`) | `protocol_service_tests` + `tls_mtls_tests` |
+
+Launch the interactive SQL shell:
+
+```bash
+iotdb-tools shell --host 127.0.0.1 --port 18080 -u root -p root
+```
+
+## 5. Benchmarks & Verification
 
 Run the end-to-end DataNode Criterion benchmarks locally:
 

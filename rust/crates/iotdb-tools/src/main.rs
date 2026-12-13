@@ -111,6 +111,30 @@ enum Commands {
         #[arg(long = "s3-endpoint")]
         s3_endpoint: Option<String>,
     },
+    /// Interactive (or single-shot `-e`) SQL CLI shell for Tree and Table models
+    Shell {
+        /// DataNode REST host
+        #[arg(short = 'H', long = "host", default_value = "127.0.0.1")]
+        host: String,
+        /// DataNode REST port
+        #[arg(short = 'p', long = "port", default_value_t = 18080)]
+        port: u16,
+        /// Username
+        #[arg(short = 'u', long = "user", default_value = "root")]
+        user: String,
+        /// Password
+        #[arg(short = 'P', long = "password", default_value = "root")]
+        password: String,
+        /// SQL dialect: `tree` or `table`
+        #[arg(short = 'd', long = "dialect", default_value = "tree")]
+        dialect: String,
+        /// Optional default database (for `table` dialect)
+        #[arg(long = "db")]
+        database: Option<String>,
+        /// Execute a single SQL statement and exit
+        #[arg(short = 'e', long = "execute")]
+        execute: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -215,6 +239,25 @@ fn main() -> Result<()> {
                 "Verified and restored {count} snapshot files into {}",
                 data_dir.display()
             );
+        }
+        Commands::Shell {
+            host,
+            port,
+            user,
+            password,
+            dialect,
+            database,
+            execute,
+        } => {
+            iotdb_tools::run_shell(iotdb_tools::ShellConfig {
+                host,
+                port,
+                username: user,
+                password,
+                dialect,
+                database,
+                execute,
+            })?;
         }
     }
     Ok(())

@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use iotdb_plan_serde::{serialize_to_wal, WritePlanNode};
@@ -51,6 +53,12 @@ pub struct WALNodeConfig {
     pub wal_buffer_size_in_byte: usize,
     pub wal_file_size_threshold_in_byte: u64,
     pub compression: CompressionType,
+    /// Optional leader coalescing window in microseconds before issuing a group-commit `fsync`.
+    /// `0` means the leader flushes immediately while still coalescing all writers that arrive
+    /// during the in-flight `fsync`.
+    pub group_commit_wait_us: u64,
+    /// Maximum number of queued entries coalesced before ending the wait window early.
+    pub group_commit_max_batch: usize,
 }
 
 impl WALNodeConfig {
@@ -61,6 +69,8 @@ impl WALNodeConfig {
             wal_buffer_size_in_byte: 32 * 1024 * 1024,
             wal_file_size_threshold_in_byte: 30 * 1024 * 1024,
             compression: CompressionType::Uncompressed,
+            group_commit_wait_us: 0,
+            group_commit_max_batch: 64,
         }
     }
 }
@@ -81,20 +91,36 @@ struct ActiveWalFile {
     has_entries: bool,
 }
 
-/// Write-Ahead Log node with group-commit buffering, file rolling, fsync policy,
-/// checkpointing, and expired file cleanup (`WALNode.java` + `WALBuffer.java`).
+/// Write-Ahead Log node with 2-phase leader/follower group-commit buffering, file rolling,
+/// fsync policy, checkpointing, and expired file cleanup (`WALNode.java` + `WALBuffer.java`).
 pub struct WALNode {
     config: WALNodeConfig,
-    inner: Mutex<WALNodeState>,
+    /// Short-lived lock protecting only the in-memory pending queue & group-commit sequence.
+    /// Released while disk I/O (`write_all` + `sync_data`) runs so concurrent writers can
+    /// enqueue into the next group-commit batch without blocking on disk I/O.
+    queue: Mutex<PendingQueue>,
+    commit_cv: Condvar,
+    /// Serializes physical WAL file & checkpoint disk I/O.
+    io: Mutex<WalIoState>,
+    fsync_count: AtomicU64,
+    group_commit_batches: AtomicU64,
+    group_committed_entries: AtomicU64,
 }
 
-struct WALNodeState {
+struct PendingQueue {
+    pending: Vec<PendingEntry>,
+    pending_bytes: usize,
+    commit_seq: u64,
+    synced_seq: u64,
+    flushing: bool,
+    last_active_version: u64,
+    closed: bool,
+}
+
+struct WalIoState {
     checkpoint_mgr: CheckpointManager,
     active_file: Option<ActiveWalFile>,
     next_version_id: u64,
-    pending: Vec<PendingEntry>,
-    pending_bytes: usize,
-    closed: bool,
 }
 
 impl WALNode {
@@ -109,20 +135,46 @@ impl WALNode {
         )?;
         Ok(Self {
             config,
-            inner: Mutex::new(WALNodeState {
+            queue: Mutex::new(PendingQueue {
+                pending: Vec::new(),
+                pending_bytes: 0,
+                commit_seq: 0,
+                synced_seq: 0,
+                flushing: false,
+                last_active_version: next_version_id,
+                closed: false,
+            }),
+            commit_cv: Condvar::new(),
+            io: Mutex::new(WalIoState {
                 checkpoint_mgr,
                 active_file: None,
                 next_version_id,
-                pending: Vec::new(),
-                pending_bytes: 0,
-                closed: false,
             }),
+            fsync_count: AtomicU64::new(0),
+            group_commit_batches: AtomicU64::new(0),
+            group_committed_entries: AtomicU64::new(0),
         })
+    }
+
+    /// Total `sync_data()` (`fsync`) syscalls issued by this `WALNode`.
+    pub fn fsync_count(&self) -> u64 {
+        self.fsync_count.load(Ordering::Relaxed)
+    }
+
+    /// Total group-commit flush batches written to disk.
+    pub fn group_commit_batches(&self) -> u64 {
+        self.group_commit_batches.load(Ordering::Relaxed)
+    }
+
+    /// Total WAL entries durably committed across all group-commit batches.
+    pub fn group_committed_entries(&self) -> u64 {
+        self.group_committed_entries.load(Ordering::Relaxed)
     }
 
     /// Logs a single write `PlanNode`.
     /// - `WALMode::Disable`: no-op.
-    /// - `WALMode::Sync`: buffers, flushes segment immediately, and fsyncs.
+    /// - `WALMode::Sync`: participates in 2-phase leader/follower group commit (coalescing concurrent
+    ///   writers into a single `fsync`).
     /// - `WALMode::Async`: appends to group-commit buffer; flushes when buffer threshold is reached.
     pub fn log(&self, memtable_id: i64, node: &WritePlanNode) -> Result<u64> {
         self.log_batch(&[(memtable_id, node)])
@@ -133,6 +185,7 @@ impl WALNode {
         if self.config.wal_mode == WALMode::Disable || batch.is_empty() {
             return Ok(0);
         }
+        // Serialize completely outside any mutex.
         let mut encoded_batch = Vec::with_capacity(batch.len());
         let mut added_bytes = 0usize;
         for &(memtable_id, node) in batch {
@@ -150,30 +203,89 @@ impl WALNode {
             });
         }
 
-        let mut st = self
-            .inner
+        let mut q = self
+            .queue
             .lock()
-            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode mutex poisoned"))?;
-        if st.closed {
+            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode queue poisoned"))?;
+        if q.closed {
             return Err(IoTDBError::status(
                 TSStatusCode::WalError,
                 "WALNode is already closed",
             ));
         }
 
-        st.pending.extend(encoded_batch);
-        st.pending_bytes += added_bytes;
+        q.pending.extend(encoded_batch);
+        q.pending_bytes += added_bytes;
+        q.commit_seq += 1;
+        let my_seq = q.commit_seq;
 
-        let should_flush = self.config.wal_mode == WALMode::Sync
-            || st.pending_bytes >= self.config.wal_buffer_size_in_byte;
-        if should_flush {
-            self.flush_locked(&mut st, self.config.wal_mode == WALMode::Sync)?;
+        if self.config.wal_mode == WALMode::Async {
+            if q.pending_bytes < self.config.wal_buffer_size_in_byte {
+                return Ok(q.last_active_version);
+            }
+            let pending = std::mem::take(&mut q.pending);
+            let pending_bytes = q.pending_bytes;
+            q.pending_bytes = 0;
+            drop(q);
+            let ver = self.write_batch_to_io(pending, pending_bytes, false)?;
+            if let Ok(mut q2) = self.queue.lock() {
+                q2.last_active_version = ver;
+            }
+            return Ok(ver);
         }
-        let ver = st
-            .active_file
-            .as_ref()
-            .map_or(st.next_version_id, |f| f.version_id);
-        Ok(ver)
+
+        // WALMode::Sync — 2-phase leader/follower group commit.
+        loop {
+            if q.synced_seq >= my_seq {
+                return Ok(q.last_active_version);
+            }
+            if q.flushing {
+                q = self.commit_cv.wait(q).map_err(|_| {
+                    IoTDBError::status(TSStatusCode::WalError, "WALNode condvar poisoned")
+                })?;
+                continue;
+            }
+
+            // Elected as group-commit leader.
+            q.flushing = true;
+            if self.config.group_commit_wait_us > 0
+                && q.pending.len() < self.config.group_commit_max_batch
+            {
+                let (guard, _) = self
+                    .commit_cv
+                    .wait_timeout(q, Duration::from_micros(self.config.group_commit_wait_us))
+                    .map_err(|_| {
+                        IoTDBError::status(TSStatusCode::WalError, "WALNode condvar poisoned")
+                    })?;
+                q = guard;
+            }
+
+            let pending = std::mem::take(&mut q.pending);
+            let pending_bytes = q.pending_bytes;
+            q.pending_bytes = 0;
+            let target_seq = q.commit_seq;
+            // Release queue lock before disk I/O so concurrent writers enqueue into the next batch.
+            drop(q);
+
+            let io_res = self.write_batch_to_io(pending, pending_bytes, true);
+
+            let mut q2 = self.queue.lock().map_err(|_| {
+                IoTDBError::status(TSStatusCode::WalError, "WALNode queue poisoned")
+            })?;
+            q2.flushing = false;
+            match io_res {
+                Ok(ver) => {
+                    q2.synced_seq = q2.synced_seq.max(target_seq);
+                    q2.last_active_version = ver;
+                    self.commit_cv.notify_all();
+                    return Ok(ver);
+                }
+                Err(e) => {
+                    self.commit_cv.notify_all();
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// Flushes all buffered entries to disk; if `fsync` is true, calls `sync_data()`.
@@ -181,11 +293,29 @@ impl WALNode {
         if self.config.wal_mode == WALMode::Disable {
             return Ok(());
         }
-        let mut st = self
-            .inner
-            .lock()
-            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode mutex poisoned"))?;
-        self.flush_locked(&mut st, fsync)
+        let (pending, pending_bytes, target_seq) = {
+            let mut q = self.queue.lock().map_err(|_| {
+                IoTDBError::status(TSStatusCode::WalError, "WALNode queue poisoned")
+            })?;
+            while q.flushing {
+                q = self.commit_cv.wait(q).map_err(|_| {
+                    IoTDBError::status(TSStatusCode::WalError, "WALNode condvar poisoned")
+                })?;
+            }
+            let p = std::mem::take(&mut q.pending);
+            let pb = q.pending_bytes;
+            q.pending_bytes = 0;
+            (p, pb, q.commit_seq)
+        };
+        let ver = self.write_batch_to_io(pending, pending_bytes, fsync)?;
+        if let Ok(mut q) = self.queue.lock() {
+            if fsync {
+                q.synced_seq = q.synced_seq.max(target_seq);
+            }
+            q.last_active_version = ver;
+            self.commit_cv.notify_all();
+        }
+        Ok(())
     }
 
     /// Registers a newly created MemTable in the checkpoint log.
@@ -194,9 +324,9 @@ impl WALNode {
             return Ok(());
         }
         let mut st = self
-            .inner
+            .io
             .lock()
-            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode mutex poisoned"))?;
+            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode io mutex poisoned"))?;
         let first_ver = st
             .active_file
             .as_ref()
@@ -214,9 +344,9 @@ impl WALNode {
             return Ok(());
         }
         let mut st = self
-            .inner
+            .io
             .lock()
-            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode mutex poisoned"))?;
+            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode io mutex poisoned"))?;
         st.checkpoint_mgr.make_flush_memtable_cp(memtable_id)
     }
 
@@ -224,9 +354,9 @@ impl WALNode {
     /// unflushed MemTable's `first_file_version_id` (or all sealed files if no MemTable is active).
     pub fn delete_outdated_files(&self) -> Result<usize> {
         let st = self
-            .inner
+            .io
             .lock()
-            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode mutex poisoned"))?;
+            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode io mutex poisoned"))?;
         let active_ver = st.active_file.as_ref().map(|f| f.version_id);
         let min_needed = st.checkpoint_mgr.first_valid_wal_version_id();
 
@@ -264,35 +394,61 @@ impl WALNode {
 
     /// Gracefully flushes pending entries and seals the active `.wal` file.
     pub fn close(&self) -> Result<()> {
-        let mut st = self
-            .inner
-            .lock()
-            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode mutex poisoned"))?;
-        if st.closed {
-            return Ok(());
-        }
+        let (pending, pending_bytes) = {
+            let mut q = self.queue.lock().map_err(|_| {
+                IoTDBError::status(TSStatusCode::WalError, "WALNode queue poisoned")
+            })?;
+            if q.closed {
+                return Ok(());
+            }
+            while q.flushing {
+                q = self.commit_cv.wait(q).map_err(|_| {
+                    IoTDBError::status(TSStatusCode::WalError, "WALNode condvar poisoned")
+                })?;
+            }
+            q.closed = true;
+            let p = std::mem::take(&mut q.pending);
+            let pb = q.pending_bytes;
+            q.pending_bytes = 0;
+            (p, pb)
+        };
         if self.config.wal_mode != WALMode::Disable {
-            self.flush_locked(&mut st, true)?;
+            let _ = self.write_batch_to_io(pending, pending_bytes, true)?;
+            let mut st = self.io.lock().map_err(|_| {
+                IoTDBError::status(TSStatusCode::WalError, "WALNode io mutex poisoned")
+            })?;
             if let Some(active) = st.active_file.take() {
                 seal_wal_file(active, true)?;
             }
         }
-        st.closed = true;
         Ok(())
     }
 
-    fn flush_locked(&self, st: &mut WALNodeState, fsync: bool) -> Result<()> {
-        if st.pending.is_empty() {
+    fn write_batch_to_io(
+        &self,
+        pending: Vec<PendingEntry>,
+        pending_bytes: usize,
+        fsync: bool,
+    ) -> Result<u64> {
+        let mut st = self
+            .io
+            .lock()
+            .map_err(|_| IoTDBError::status(TSStatusCode::WalError, "WALNode io mutex poisoned"))?;
+        if pending.is_empty() {
             if fsync {
                 if let Some(active) = st.active_file.as_mut() {
                     active.file.sync_data()?;
+                    self.fsync_count.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            return Ok(());
+            return Ok(st
+                .active_file
+                .as_ref()
+                .map_or(st.next_version_id, |f| f.version_id));
         }
 
         if st.active_file.is_none() {
-            let first_search_idx = st.pending.first().map_or(0, |e| e.search_index);
+            let first_search_idx = pending.first().map_or(0, |e| e.search_index);
             let ver = st.next_version_id;
             st.next_version_id += 1;
             st.active_file = Some(open_new_wal_file(
@@ -302,10 +458,8 @@ impl WALNode {
             )?);
         }
 
-        let mut segment_raw = Vec::with_capacity(st.pending_bytes);
-        let pending = std::mem::take(&mut st.pending);
-        st.pending_bytes = 0;
-
+        let entry_count = pending.len() as u64;
+        let mut segment_raw = Vec::with_capacity(pending_bytes);
         let active = st.active_file.as_mut().expect("active file initialized");
         for entry in &pending {
             let _ = entry.entry_type;
@@ -324,14 +478,19 @@ impl WALNode {
 
         if fsync {
             active.file.sync_data()?;
+            self.fsync_count.fetch_add(1, Ordering::Relaxed);
         }
+        self.group_commit_batches.fetch_add(1, Ordering::Relaxed);
+        self.group_committed_entries
+            .fetch_add(entry_count, Ordering::Relaxed);
 
+        let ver = active.version_id;
         // Roll file if size threshold is reached.
         if active.bytes_written >= self.config.wal_file_size_threshold_in_byte {
             let finished = st.active_file.take().expect("active file present");
             seal_wal_file(finished, fsync)?;
         }
-        Ok(())
+        Ok(ver)
     }
 }
 
@@ -535,6 +694,8 @@ impl WALManager {
             wal_buffer_size_in_byte: self.buffer_size,
             wal_file_size_threshold_in_byte: self.file_size_threshold,
             compression: self.compression,
+            group_commit_wait_us: 0,
+            group_commit_max_batch: 64,
         };
         let node = Arc::new(WALNode::open(cfg)?);
         map.insert(identifier.to_string(), Arc::clone(&node));

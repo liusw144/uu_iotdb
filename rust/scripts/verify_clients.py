@@ -38,27 +38,60 @@ def verify_rest_keep_alive(host: str, rest_port: int, user: str, password: str) 
         b2 = r2.read().decode()
         assert r2.status == 200 and '"code":200' in b2, f"INSERT failed: {r2.status} {b2}"
 
-        # 3. Reuse SAME TCP connection for SELECT
+        # 3. Reuse SAME TCP connection for Tree SELECT
         qbody = json.dumps({"sql": "SELECT temp FROM root.py_verify.d1"})
         conn.request("POST", "/rest/v2/query", body=qbody, headers=headers)
         r3 = conn.getresponse()
         b3 = r3.read().decode()
         assert r3.status == 200 and "28.5" in b3, f"SELECT failed: {r3.status} {b3}"
-        print("[OK] REST HTTP/1.1 Keep-Alive (3 requests on 1 reused TCP connection) passed.")
+
+        # 4. Reuse SAME TCP connection for Table Model CREATE + INSERT + SELECT
+        for tsql in [
+            "CREATE DATABASE IF NOT EXISTS py_tbl",
+            "CREATE TABLE IF NOT EXISTS py_tbl.metrics (device STRING TAG, temp DOUBLE FIELD)",
+            "INSERT INTO py_tbl.metrics(time, device, temp) VALUES (1000, 'd1', 42.5)",
+        ]:
+            conn.request(
+                "POST",
+                "/rest/table/v1/nonQuery",
+                body=json.dumps({"sql": tsql, "database": "py_tbl"}),
+                headers=headers,
+            )
+            rt = conn.getresponse()
+            bt = rt.read().decode()
+            assert rt.status == 200 and '"code":200' in bt, f"Table nonQuery failed: {rt.status} {bt}"
+
+        conn.request(
+            "POST",
+            "/rest/table/v1/query",
+            body=json.dumps({"sql": "SELECT device, temp FROM metrics", "database": "py_tbl"}),
+            headers=headers,
+        )
+        rq = conn.getresponse()
+        bq = rq.read().decode()
+        assert rq.status == 200 and "42.5" in bq, f"Table query failed: {rq.status} {bq}"
+        print("[OK] REST HTTP/1.1 Keep-Alive (Tree + Table CRUD on 1 reused TCP connection) passed.")
     finally:
         conn.close()
 
 
-def verify_official_python_sdk(host: str, rpc_port: int, user: str, password: str) -> None:
+def verify_official_python_sdk(
+    host: str, rpc_port: int, user: str, password: str, required: bool = False
+) -> None:
     try:
         from iotdb.Session import Session  # type: ignore
-    except ImportError:
+    except ImportError as exc:
+        if required:
+            raise RuntimeError(
+                "`apache-iotdb` Python SDK is required (--require-python-sdk) but not installed"
+            ) from exc
         print("[SKIP] `apache-iotdb` Python SDK not installed (`pip install apache-iotdb` to test Thrift).")
         return
 
     session = Session(host, rpc_port, user, password)
     session.open(False)
     try:
+        session.execute_non_query_statement("CREATE DATABASE root.py_sdk")
         session.execute_non_query_statement(
             "INSERT INTO root.py_sdk.d1(timestamp, v) VALUES (1000, 99.0)"
         )
@@ -80,10 +113,13 @@ def main() -> int:
     ap.add_argument("--rest-port", type=int, default=18080)
     ap.add_argument("--user", default="root")
     ap.add_argument("--password", default="root")
+    ap.add_argument("--require-python-sdk", action="store_true")
     args = ap.parse_args()
 
     verify_rest_keep_alive(args.host, args.rest_port, args.user, args.password)
-    verify_official_python_sdk(args.host, args.rpc_port, args.user, args.password)
+    verify_official_python_sdk(
+        args.host, args.rpc_port, args.user, args.password, required=args.require_python_sdk
+    )
     return 0
 
 

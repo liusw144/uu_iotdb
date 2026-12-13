@@ -65,10 +65,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
-      - name: Build iotdb-datanode
+      - name: Build iotdb-datanode and iotdb-tools
         working-directory: rust
-        run: cargo build --bin iotdb-datanode
-      - name: Run live REST/Thrift/Prometheus protocol smoke test
+        run: cargo build --bin iotdb-datanode --bin iotdb-tools
+      - name: Install official Apache IoTDB Python SDK
+        run: python3 -m pip install --quiet apache-iotdb
+      - name: Run live REST/Thrift/CLI/Prometheus protocol smoke test
         run: |
           DATA_DIR=$(mktemp -d)
           ./rust/target/debug/iotdb-datanode --host 127.0.0.1 --port 6667 --rest-port 18080 --metrics-port 9091 --data-dir "$DATA_DIR" &
@@ -82,4 +84,7 @@ jobs:
           done
           curl -sf http://127.0.0.1:9091/readyz | grep -q '"status":"ready"'
           curl -sf http://127.0.0.1:9091/metrics | grep -q 'iotdb_rust_up 1'
-          python3 rust/scripts/verify_clients.py --host 127.0.0.1 --rpc-port 6667 --rest-port 18080
+          ./rust/target/debug/iotdb-tools shell -H 127.0.0.1 -p 18080 -e "CREATE DATABASE root.cli_ci"
+          ./rust/target/debug/iotdb-tools shell -H 127.0.0.1 -p 18080 -e "INSERT INTO root.cli_ci.d1(timestamp, s1) VALUES (1000, 12.5)"
+          ./rust/target/debug/iotdb-tools shell -H 127.0.0.1 -p 18080 -e "SELECT s1 FROM root.cli_ci.d1" | grep -q "12.5"
+          python3 rust/scripts/verify_clients.py --host 127.0.0.1 --rpc-port 6667 --rest-port 18080 --require-python-sdk

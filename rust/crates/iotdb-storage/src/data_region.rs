@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode, TimePartitionCalculator};
@@ -56,8 +57,8 @@ impl DataRegionConfig {
     }
 }
 
-/// Core storage region managing sequence/unsequence TsFiles, active MemTables, WAL,
-/// `.mods2` deletions, flush, and crash recovery (`DataRegion.java`).
+/// Core storage region managing sequence/unsequence TsFiles, active & immutable MemTables, WAL,
+/// `.mods2` deletions, decoupled flush, and crash recovery (`DataRegion.java`).
 pub struct DataRegion {
     config: DataRegionConfig,
     partition_calc: TimePartitionCalculator,
@@ -66,6 +67,9 @@ pub struct DataRegion {
     active_seq_memtables: BTreeMap<i64, PrimitiveMemTable>,
     /// Per-partition active unsequence MemTable.
     active_unseq_memtables: BTreeMap<i64, PrimitiveMemTable>,
+    /// Immutable MemTables currently flushing to TsFiles outside the region write lock.
+    /// Readers still scan these so foreground reads observe zero visibility gaps during flush.
+    immutable_memtables: Vec<Arc<PrimitiveMemTable>>,
     /// Last flushed timestamp per `(time_partition, DeviceID)` for seq vs unseq classification.
     last_flush_time: HashMap<(i64, DeviceID), i64>,
     wal_node: Option<WALNode>,
@@ -73,6 +77,49 @@ pub struct DataRegion {
     next_file_version: i64,
     next_memtable_id: i64,
     ttl_lower_bound: Option<i64>,
+}
+
+/// Detached MemTable flush task that executes heavy TsFile encoding, compression, and disk I/O
+/// completely outside the [`DataRegion`] write lock.
+pub struct PendingFlushTask {
+    pub partition_id: i64,
+    pub is_seq: bool,
+    pub memtable: Arc<PrimitiveMemTable>,
+    pub tsfile_dir: PathBuf,
+    pub tsfile_path: PathBuf,
+}
+
+/// Result of executing a [`PendingFlushTask`] off-lock, ready to be committed atomically back into
+/// the owning [`DataRegion`].
+pub struct CompletedFlush {
+    pub partition_id: i64,
+    pub is_seq: bool,
+    pub memtable_id: i64,
+    pub mem_size: u64,
+    pub tsfile_size: u64,
+    pub resource: TsFileResource,
+}
+
+impl PendingFlushTask {
+    /// Flushes the immutable MemTable into a sealed `.tsfile` + `.resource` on disk without
+    /// holding any [`DataRegion`] lock.
+    pub fn execute(self) -> Result<CompletedFlush> {
+        fs::create_dir_all(&self.tsfile_dir)?;
+        let mut writer = TsFileIOWriter::new(&self.tsfile_path)?;
+        let mut resource = TsFileResource::new(&self.tsfile_path, self.is_seq);
+        let stats = MemTableFlushTask::flush(&self.memtable, &mut writer, &mut resource)?;
+        let tsfile_bytes = writer.end_file()?;
+        resource.status = TsFileResourceStatus::Normal;
+        resource.serialize_to_file()?;
+        Ok(CompletedFlush {
+            partition_id: self.partition_id,
+            is_seq: self.is_seq,
+            memtable_id: self.memtable.memtable_id(),
+            mem_size: stats.mem_size as u64,
+            tsfile_size: tsfile_bytes.len() as u64,
+            resource,
+        })
+    }
 }
 
 impl DataRegion {
@@ -204,6 +251,7 @@ impl DataRegion {
             tsfile_manager,
             active_seq_memtables,
             active_unseq_memtables,
+            immutable_memtables: Vec::new(),
             last_flush_time,
             wal_node,
             compression_ratio,
@@ -233,13 +281,24 @@ impl DataRegion {
         &mut self.tsfile_manager
     }
 
-    /// Returns total estimated bytes currently buffered in active seq + unseq MemTables.
+    /// Returns total estimated bytes currently buffered in active + immutable MemTables.
     pub fn memtable_bytes(&self) -> u64 {
         self.active_seq_memtables
             .values()
             .chain(self.active_unseq_memtables.values())
+            .chain(self.immutable_memtables.iter().map(|m| m.as_ref()))
             .map(|mt| mt.mem_size() as u64)
             .sum()
+    }
+
+    /// Number of immutable MemTables currently in-flight for background/off-lock flushing.
+    pub fn immutable_memtable_count(&self) -> usize {
+        self.immutable_memtables.len()
+    }
+
+    /// Exposes the underlying [`WALNode`] for group-commit observability/testing.
+    pub fn wal_node(&self) -> Option<&WALNode> {
+        self.wal_node.as_ref()
     }
 
     /// Executes a write or delete `WritePlanNode` through WAL -> MemTable (and `.mods2` for deletes),
@@ -326,23 +385,95 @@ impl DataRegion {
 
     /// Synchronously flushes all active sequence and unsequence MemTables to TsFiles + `.resource`.
     pub fn sync_flush(&mut self) -> Result<usize> {
-        let seq_parts: Vec<i64> = self.active_seq_memtables.keys().copied().collect();
-        let unseq_parts: Vec<i64> = self.active_unseq_memtables.keys().copied().collect();
-        let mut flushed = 0;
-        for p in seq_parts {
-            if self.flush_partition(p, true)? {
-                flushed += 1;
-            }
-        }
-        for p in unseq_parts {
-            if self.flush_partition(p, false)? {
-                flushed += 1;
-            }
-        }
-        if let Some(ref wal) = self.wal_node {
-            let _ = wal.delete_outdated_files();
+        let tasks = self.prepare_flush_tasks();
+        let mut flushed = 0usize;
+        for task in tasks {
+            let done = task.execute()?;
+            self.commit_flush_result(done)?;
+            flushed += 1;
         }
         Ok(flushed)
+    }
+
+    /// Phase 1 of 3-phase decoupled flush: atomically detaches all non-empty active MemTables
+    /// into `immutable_memtables` (keeping them readable) and returns off-lock [`PendingFlushTask`]s.
+    ///
+    /// Callers can drop the `DataRegion` mutex while executing each task's disk I/O, then re-lock
+    /// briefly to call [`Self::commit_flush_result`].
+    pub fn prepare_flush_tasks(&mut self) -> Vec<PendingFlushTask> {
+        let mut tasks = Vec::new();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let seq_parts: Vec<i64> = self.active_seq_memtables.keys().copied().collect();
+        let unseq_parts: Vec<i64> = self.active_unseq_memtables.keys().copied().collect();
+
+        for (parts, is_seq) in [(seq_parts, true), (unseq_parts, false)] {
+            for partition_id in parts {
+                let mt_opt = if is_seq {
+                    self.active_seq_memtables.remove(&partition_id)
+                } else {
+                    self.active_unseq_memtables.remove(&partition_id)
+                };
+                let Some(mt) = mt_opt else {
+                    continue;
+                };
+                if mt.is_empty() {
+                    continue;
+                }
+                let arc_mt = Arc::new(mt);
+                self.immutable_memtables.push(Arc::clone(&arc_mt));
+                let tsfile_dir = region_space_dir(
+                    &self.config.datanode_dir,
+                    is_seq,
+                    &self.config.database,
+                    &self.config.region_id,
+                )
+                .join(partition_id.to_string());
+                let version = self.next_file_version;
+                self.next_file_version += 1;
+                let tsfile_path =
+                    tsfile_dir.join(TsFileName::new(now_ms, version, 0, 0).to_tsfile_name());
+                tasks.push(PendingFlushTask {
+                    partition_id,
+                    is_seq,
+                    memtable: arc_mt,
+                    tsfile_dir,
+                    tsfile_path,
+                });
+            }
+        }
+        tasks
+    }
+
+    /// Phase 3 of 3-phase decoupled flush: registers the sealed TsFile, updates `last_flush_time`
+    /// and WAL checkpoints, and retires the immutable MemTable.
+    pub fn commit_flush_result(&mut self, done: CompletedFlush) -> Result<()> {
+        if done.is_seq {
+            for (dev, &(_, end_t)) in &done.resource.time_index.devices {
+                let entry = self
+                    .last_flush_time
+                    .entry((done.partition_id, dev.clone()))
+                    .or_insert(i64::MIN);
+                if end_t > *entry {
+                    *entry = end_t;
+                }
+            }
+        }
+        if let Some(ref cr) = self.compression_ratio {
+            cr.update_ratio(done.mem_size, done.tsfile_size, &self.config.region_id)?;
+        }
+        if let Some(ref wal) = self.wal_node {
+            wal.on_memtable_flushed(done.memtable_id)?;
+            let _ = wal.delete_outdated_files();
+        }
+        self.next_memtable_id += 1;
+        self.tsfile_manager.add(done.partition_id, done.resource);
+        self.immutable_memtables
+            .retain(|m| m.memtable_id() != done.memtable_id);
+        Ok(())
     }
 
     fn flush_partition(&mut self, partition_id: i64, is_seq: bool) -> Result<bool> {
@@ -357,55 +488,31 @@ impl DataRegion {
         if mt.is_empty() {
             return Ok(false);
         }
-
-        let dir = region_space_dir(
+        let arc_mt = Arc::new(mt);
+        self.immutable_memtables.push(Arc::clone(&arc_mt));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let tsfile_dir = region_space_dir(
             &self.config.datanode_dir,
             is_seq,
             &self.config.database,
             &self.config.region_id,
         )
         .join(partition_id.to_string());
-        fs::create_dir_all(&dir)?;
-
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
         let version = self.next_file_version;
         self.next_file_version += 1;
-        let tsfile_path = dir.join(TsFileName::new(now_ms, version, 0, 0).to_tsfile_name());
-
-        let mut writer = TsFileIOWriter::new(&tsfile_path)?;
-        let mut resource = TsFileResource::new(&tsfile_path, is_seq);
-        let stats = MemTableFlushTask::flush(&mt, &mut writer, &mut resource)?;
-        let tsfile_bytes = writer.end_file()?;
-        resource.status = TsFileResourceStatus::Normal;
-        resource.serialize_to_file()?;
-
-        if is_seq {
-            for (dev, &(_, end_t)) in &resource.time_index.devices {
-                let entry = self
-                    .last_flush_time
-                    .entry((partition_id, dev.clone()))
-                    .or_insert(i64::MIN);
-                if end_t > *entry {
-                    *entry = end_t;
-                }
-            }
-        }
-
-        if let Some(ref cr) = self.compression_ratio {
-            cr.update_ratio(
-                stats.mem_size as u64,
-                tsfile_bytes.len() as u64,
-                &self.config.region_id,
-            )?;
-        }
-        if let Some(ref wal) = self.wal_node {
-            wal.on_memtable_flushed(mt.memtable_id())?;
-        }
-        self.next_memtable_id += 1;
-        self.tsfile_manager.add(partition_id, resource);
+        let tsfile_path = tsfile_dir.join(TsFileName::new(now_ms, version, 0, 0).to_tsfile_name());
+        let task = PendingFlushTask {
+            partition_id,
+            is_seq,
+            memtable: arc_mt,
+            tsfile_dir,
+            tsfile_path,
+        };
+        let done = task.execute()?;
+        self.commit_flush_result(done)?;
         Ok(true)
     }
 
@@ -420,6 +527,7 @@ impl DataRegion {
             .active_seq_memtables
             .values()
             .chain(self.active_unseq_memtables.values())
+            .chain(self.immutable_memtables.iter().map(|m| m.as_ref()))
             .collect();
         let source = QueryDataSource::new(
             self.tsfile_manager.all_sequence_files(),
@@ -459,6 +567,7 @@ impl DataRegion {
             .active_seq_memtables
             .values()
             .chain(self.active_unseq_memtables.values())
+            .chain(self.immutable_memtables.iter().map(|m| m.as_ref()))
         {
             for (dev, group) in mt.devices() {
                 let set = map.entry(dev.clone()).or_default();
