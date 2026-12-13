@@ -110,8 +110,8 @@ pub fn deserialize_from_wal_body(
         }
         PlanNodeType::InsertRows => {
             let search_index = read_i64_slice(buf)?;
-            let count = read_i32_slice(buf)? as usize;
-            let mut rows = Vec::with_capacity(count);
+            let count = read_bounded_count(buf, 12, "InsertRows count")?;
+            let mut rows = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
                 rows.push(sub_deserialize_insert_row_wal(buf)?);
             }
@@ -129,7 +129,13 @@ pub fn deserialize_from_wal_body(
         }
         PlanNodeType::RelationalInsertTablet => {
             let inner = sub_deserialize_insert_tablet_wal(buf)?;
-            let mut cats = Vec::with_capacity(inner.schemas.len());
+            if inner.schemas.len() > buf.len() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::WalError,
+                    "truncated RelationalInsertTablet column categories",
+                ));
+            }
+            let mut cats = Vec::with_capacity(inner.schemas.len().min(1024));
             for _ in 0..inner.schemas.len() {
                 cats.push(TsTableColumnCategory::from_u8(read_u8_slice(buf)?)?);
             }
@@ -142,8 +148,8 @@ pub fn deserialize_from_wal_body(
         }
         PlanNodeType::RelationalInsertRows => {
             let search_index = read_i64_slice(buf)?;
-            let count = read_i32_slice(buf)? as usize;
-            let mut rows = Vec::with_capacity(count);
+            let count = read_bounded_count(buf, 12, "RelationalInsertRows count")?;
+            let mut rows = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
                 rows.push(sub_deserialize_relational_insert_row_wal(buf)?);
             }
@@ -157,8 +163,8 @@ pub fn deserialize_from_wal_body(
         }
         PlanNodeType::DeleteData => {
             let search_index = read_i64_slice(buf)?;
-            let count = read_i32_slice(buf)? as usize;
-            let mut paths = Vec::with_capacity(count);
+            let count = read_bounded_count(buf, 4, "DeleteData path count")?;
+            let mut paths = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
                 paths.push(read_opt_string_slice(buf)?.unwrap_or_default());
             }
@@ -208,15 +214,36 @@ fn sub_serialize_insert_row_wal(n: &InsertRowNode, out: &mut Vec<u8>) -> Result<
     Ok(())
 }
 
+fn read_bounded_count(buf: &mut &[u8], min_bytes_per_item: usize, label: &str) -> Result<usize> {
+    let raw = read_i32_slice(buf)?;
+    if raw < 0 {
+        return Err(IoTDBError::status(
+            TSStatusCode::WalError,
+            format!("negative {label}: {raw}"),
+        ));
+    }
+    let n = raw as usize;
+    if n.saturating_mul(min_bytes_per_item) > buf.len() {
+        return Err(IoTDBError::status(
+            TSStatusCode::WalError,
+            format!(
+                "{label} ({n}) exceeds remaining buffer ({} bytes)",
+                buf.len()
+            ),
+        ));
+    }
+    Ok(n)
+}
+
 fn sub_deserialize_insert_row_wal(buf: &mut &[u8]) -> Result<InsertRowNode> {
     let time = read_i64_slice(buf)?;
     let device_path = read_opt_string_slice(buf)?.unwrap_or_default();
-    let m_count = read_i32_slice(buf)? as usize;
-    let mut schemas = Vec::with_capacity(m_count);
+    let m_count = read_bounded_count(buf, 4, "InsertRow measurement count")?;
+    let mut schemas = Vec::with_capacity(m_count.min(1024));
     for _ in 0..m_count {
         schemas.push(MeasurementSchema::deserialize_slice(buf)?);
     }
-    let mut values = Vec::with_capacity(m_count);
+    let mut values = Vec::with_capacity(m_count.min(1024));
     for _ in 0..m_count {
         let type_byte = read_u8_slice(buf)? as i8;
         if type_byte == TYPE_NULL_WITHOUT_TYPE {
@@ -325,13 +352,13 @@ fn sub_serialize_insert_tablet_wal(n: &InsertTabletNode, out: &mut Vec<u8>) -> R
 fn sub_deserialize_insert_tablet_wal(buf: &mut &[u8]) -> Result<InsertTabletNode> {
     let search_index = read_i64_slice(buf)?;
     let device_path = read_opt_string_slice(buf)?.unwrap_or_default();
-    let m_count = read_i32_slice(buf)? as usize;
-    let mut schemas = Vec::with_capacity(m_count);
+    let m_count = read_bounded_count(buf, 4, "InsertTablet measurement count")?;
+    let mut schemas = Vec::with_capacity(m_count.min(1024));
     for _ in 0..m_count {
         schemas.push(MeasurementSchema::deserialize_slice(buf)?);
     }
-    let row_count = read_i32_slice(buf)? as usize;
-    let mut times = Vec::with_capacity(row_count);
+    let row_count = read_bounded_count(buf, 8, "InsertTablet row count")?;
+    let mut times = Vec::with_capacity(row_count.min(1024));
     for _ in 0..row_count {
         times.push(read_i64_slice(buf)?);
     }
@@ -356,9 +383,9 @@ fn sub_deserialize_insert_tablet_wal(buf: &mut &[u8]) -> Result<InsertTabletNode
         }
     }
 
-    let mut columns = Vec::with_capacity(m_count);
+    let mut columns = Vec::with_capacity(m_count.min(1024));
     for (c, s) in schemas.iter().enumerate() {
-        let mut col = Vec::with_capacity(row_count);
+        let mut col = Vec::with_capacity(row_count.min(1024));
         for r in 0..row_count {
             let v = read_wal_scalar(s.data_type, buf)?;
             let is_null = bitmaps[c].as_ref().is_some_and(|bm| bm.is_marked(r));

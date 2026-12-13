@@ -92,13 +92,13 @@ impl Checkpoint {
         let code = read_u8_slice(cursor)?;
         let checkpoint_type = CheckpointType::from_code(code)?;
         let count = read_i32_slice(cursor)?;
-        if count < 0 {
+        if count < 0 || (count as usize).saturating_mul(16) > cursor.len() {
             return Err(IoTDBError::status(
                 TSStatusCode::WalError,
-                format!("negative checkpoint memtable count: {count}"),
+                format!("corrupted checkpoint memtable count: {count}"),
             ));
         }
-        let mut memtable_infos = Vec::with_capacity(count as usize);
+        let mut memtable_infos = Vec::with_capacity((count as usize).min(1024));
         for _ in 0..count {
             memtable_infos.push(MemTableInfo::deserialize(cursor)?);
         }

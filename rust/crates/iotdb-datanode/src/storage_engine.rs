@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
-use iotdb_storage::{purge_expired_tsfiles, DataRegion, DataRegionConfig, TTLManager};
+use iotdb_storage::{
+    purge_expired_tsfiles, CompactionRateLimiter, DataRegion, DataRegionConfig, TTLManager,
+};
 use parking_lot::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 
@@ -21,6 +23,7 @@ pub struct StorageEngine {
     read_only: AtomicBool,
     ttl_manager: RwLock<TTLManager>,
     compactions_total: AtomicU64,
+    compaction_rate_limiter: CompactionRateLimiter,
     ttl_purged_files_total: AtomicU64,
     memtable_flush_threshold_bytes: AtomicU64,
     auto_flushes_total: AtomicU64,
@@ -34,6 +37,7 @@ impl StorageEngine {
             read_only: AtomicBool::new(false),
             ttl_manager: RwLock::new(TTLManager::new()),
             compactions_total: AtomicU64::new(0),
+            compaction_rate_limiter: CompactionRateLimiter::unlimited(),
             ttl_purged_files_total: AtomicU64::new(0),
             memtable_flush_threshold_bytes: AtomicU64::new(256 * 1024 * 1024),
             auto_flushes_total: AtomicU64::new(0),
@@ -98,13 +102,29 @@ impl StorageEngine {
             .sum()
     }
 
-    /// Runs one inner-space compaction pass across all open DataRegions.
+    /// Configures maximum background compaction IO throughput in bytes/sec (`0` = unlimited).
+    pub fn set_compaction_throughput_bytes_per_sec(&self, bytes_per_sec: u64) {
+        self.compaction_rate_limiter
+            .set_bytes_per_sec(bytes_per_sec);
+    }
+
+    pub fn compacted_bytes_total(&self) -> u64 {
+        self.compaction_rate_limiter.compacted_bytes_total()
+    }
+
+    /// Runs one inner-space AND cross-space compaction pass across all open DataRegions
+    /// with configured IO rate limiting.
     pub fn compact_all(&self, min_file_num: usize, max_file_num: usize) -> Result<usize> {
         let regions: Vec<Arc<Mutex<DataRegion>>> = self.regions.read().values().cloned().collect();
         let mut total = 0usize;
         for reg in regions {
-            let n = reg.lock().compact_inner_space(min_file_num, max_file_num)?;
-            total += n;
+            let mut g = reg.lock();
+            total += g.compact_inner_space_throttled(
+                min_file_num,
+                max_file_num,
+                Some(&self.compaction_rate_limiter),
+            )?;
+            total += g.compact_cross_space(Some(&self.compaction_rate_limiter))?;
         }
         if total > 0 {
             self.compactions_total

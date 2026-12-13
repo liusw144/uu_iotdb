@@ -8,6 +8,9 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 
@@ -365,6 +368,82 @@ fn recover_single_compaction_log(datanode_dir: &Path, log_path: &Path) -> Result
     }
     let _ = fs::remove_file(log_path);
     Ok(())
+}
+
+/// Token-bucket IO rate limiter for background compaction (`CompactionRateLimiter`).
+///
+/// Caps compaction write throughput (`bytes_per_sec`) so background inner/cross-space merges
+/// never starve foreground write/query I/O. `bytes_per_sec == 0` disables throttling.
+pub struct CompactionRateLimiter {
+    bytes_per_sec: AtomicU64,
+    compacted_bytes_total: AtomicU64,
+    bucket: Mutex<TokenBucket>,
+}
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl CompactionRateLimiter {
+    /// Creates a rate limiter capped at `bytes_per_sec` (`0` = unlimited).
+    pub fn new(bytes_per_sec: u64) -> Self {
+        Self {
+            bytes_per_sec: AtomicU64::new(bytes_per_sec),
+            compacted_bytes_total: AtomicU64::new(0),
+            bucket: Mutex::new(TokenBucket {
+                tokens: bytes_per_sec as f64,
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn unlimited() -> Self {
+        Self::new(0)
+    }
+
+    pub fn set_bytes_per_sec(&self, bytes_per_sec: u64) {
+        self.bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    pub fn bytes_per_sec(&self) -> u64 {
+        self.bytes_per_sec.load(Ordering::Relaxed)
+    }
+
+    pub fn compacted_bytes_total(&self) -> u64 {
+        self.compacted_bytes_total.load(Ordering::Relaxed)
+    }
+
+    /// Consumes `bytes` from the token bucket, sleeping briefly if the configured compaction
+    /// bandwidth budget is exceeded.
+    pub fn consume(&self, bytes: u64) {
+        self.compacted_bytes_total
+            .fetch_add(bytes, Ordering::Relaxed);
+        let rate = self.bytes_per_sec.load(Ordering::Relaxed);
+        if rate == 0 || bytes == 0 {
+            return;
+        }
+        let sleep_dur = {
+            let Ok(mut b) = self.bucket.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            let elapsed = now.duration_since(b.last_refill).as_secs_f64();
+            b.last_refill = now;
+            let rate_f = rate as f64;
+            b.tokens = (b.tokens + elapsed * rate_f).min(rate_f);
+            b.tokens -= bytes as f64;
+            if b.tokens < 0.0 {
+                let deficit = -b.tokens;
+                Duration::from_secs_f64((deficit / rate_f).min(2.0))
+            } else {
+                Duration::ZERO
+            }
+        };
+        if !sleep_dur.is_zero() {
+            std::thread::sleep(sleep_dur);
+        }
+    }
 }
 
 /// Selects candidate inner-space and cross-space compaction tasks (`CompactionSelector`).

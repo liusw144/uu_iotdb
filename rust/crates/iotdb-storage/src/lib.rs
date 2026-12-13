@@ -17,8 +17,8 @@ pub use compaction::{
     ReadPointCompactionPerformer,
 };
 pub use compaction_scheduler::{
-    recover_compaction_logs, CompactionCrashPoint, CompactionLogEntries, CompactionSelector,
-    CompactionTask, CompactionTaskType, TsFileIdentifier,
+    recover_compaction_logs, CompactionCrashPoint, CompactionLogEntries, CompactionRateLimiter,
+    CompactionSelector, CompactionTask, CompactionTaskType, TsFileIdentifier,
 };
 pub use data_region::{
     dump_database_storage, CompletedFlush, DataRegion, DataRegionConfig, PendingFlushTask,

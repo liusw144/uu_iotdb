@@ -59,12 +59,16 @@ pub struct QueryDeviceSpec {
 /// - **Projection pushdown**: only reads projected `FIELD` measurements from `DataRegion`.
 /// - **Time predicate pushdown**: pushes `time` comparisons into `SeriesScan` `Filter`.
 /// - **TAG / ATTRIBUTE pruning**: prunes devices using `=` and `IN (...)` predicates before scanning storage.
+/// - **Early-stop `LIMIT` pushdown**: stops scanning remaining devices when unfiltered `LIMIT` is satisfied.
+/// - **Chunked streaming `RecordBatch`es & `max_scan_rows` OOM guard**: avoids giant single-batch allocations.
 pub struct IoTDBTableProvider {
     table_name: String,
     columns: Vec<QueryColumnSpec>,
     devices: Vec<QueryDeviceSpec>,
     region: Arc<Mutex<DataRegion>>,
     schema: SchemaRef,
+    batch_size: usize,
+    max_scan_rows: Option<usize>,
 }
 
 impl std::fmt::Debug for IoTDBTableProvider {
@@ -107,7 +111,21 @@ impl IoTDBTableProvider {
             devices,
             region,
             schema,
+            batch_size: 4096,
+            max_scan_rows: None,
         }
+    }
+
+    /// Configures the Arrow `RecordBatch` chunk size emitted during table scans (default: `4096`).
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size.max(1);
+        self
+    }
+
+    /// Configures an OOM safety cap on the maximum rows materialized by a single table scan.
+    pub fn with_max_scan_rows(mut self, max_rows: usize) -> Self {
+        self.max_scan_rows = Some(max_rows);
+        self
     }
 
     pub fn table_name(&self) -> &str {
@@ -200,7 +218,7 @@ impl TableProvider for IoTDBTableProvider {
         _state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        _limit: Option<usize>,
+        limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let proj_indices: Vec<usize> = match projection {
             Some(p) => p.clone(),
@@ -228,11 +246,14 @@ impl TableProvider for IoTDBTableProvider {
         let tag_idx_map: HashMap<&str, usize> =
             tag_names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
 
-        // 4. Scan DataRegion per surviving device and assemble rows.
+        // Only apply early-stop LIMIT pushdown when there are no residual unpushed filters.
+        let early_limit = if filters.is_empty() { limit } else { None };
+
+        // 4. Scan DataRegion per surviving device and assemble rows with OOM row guard.
         let mut out_rows: Vec<(i64, &QueryDeviceSpec, HashMap<String, TsValue>)> = Vec::new();
         {
             let region = self.region.lock();
-            for dev in pruned_devices {
+            'dev_loop: for dev in pruned_devices {
                 let mut by_ts: BTreeMap<i64, HashMap<String, TsValue>> = BTreeMap::new();
                 for fcol in &fields_to_scan {
                     let pts = region
@@ -244,22 +265,39 @@ impl TableProvider for IoTDBTableProvider {
                 }
                 for (ts, field_map) in by_ts {
                     out_rows.push((ts, dev, field_map));
+                    if let Some(cap) = self.max_scan_rows {
+                        if out_rows.len() > cap {
+                            return Err(DataFusionError::ResourcesExhausted(format!(
+                                "table '{}' scan exceeded max_scan_rows limit ({cap})",
+                                self.table_name
+                            )));
+                        }
+                    }
+                    if let Some(lim) = early_limit {
+                        if out_rows.len() >= lim {
+                            break 'dev_loop;
+                        }
+                    }
                 }
             }
         }
 
-        // 5. Build Arrow RecordBatch matching projected schema.
+        // 5. Build chunked Arrow RecordBatches matching projected schema.
         let batches = if out_rows.is_empty() {
             vec![RecordBatch::new_empty(Arc::clone(&proj_schema))]
         } else {
-            let mut arrays: Vec<ArrayRef> = Vec::with_capacity(proj_indices.len());
-            for &col_idx in &proj_indices {
-                let spec = &self.columns[col_idx];
-                let arr = build_arrow_column(spec, &out_rows, &tag_idx_map);
-                arrays.push(arr);
+            let chunk_sz = self.batch_size.max(1);
+            let mut result = Vec::with_capacity(out_rows.len().div_ceil(chunk_sz));
+            for chunk in out_rows.chunks(chunk_sz) {
+                let mut arrays: Vec<ArrayRef> = Vec::with_capacity(proj_indices.len());
+                for &col_idx in &proj_indices {
+                    let spec = &self.columns[col_idx];
+                    let arr = build_arrow_column(spec, chunk, &tag_idx_map);
+                    arrays.push(arr);
+                }
+                result.push(RecordBatch::try_new(Arc::clone(&proj_schema), arrays)?);
             }
-            let batch = RecordBatch::try_new(Arc::clone(&proj_schema), arrays)?;
-            vec![batch]
+            result
         };
 
         let exec = MemorySourceConfig::try_new_exec(&[batches], proj_schema, None)?;

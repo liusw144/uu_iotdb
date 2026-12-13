@@ -596,6 +596,16 @@ impl DataRegion {
         min_file_num: usize,
         max_file_num: usize,
     ) -> Result<usize> {
+        self.compact_inner_space_throttled(min_file_num, max_file_num, None)
+    }
+
+    /// Runs one inner-space compaction pass with optional IO bandwidth rate limiting.
+    pub fn compact_inner_space_throttled(
+        &mut self,
+        min_file_num: usize,
+        max_file_num: usize,
+        rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
+    ) -> Result<usize> {
         let mut completed = 0usize;
         let partitions = self.tsfile_manager.partition_ids();
         for part in partitions {
@@ -623,10 +633,66 @@ impl DataRegion {
                         .map(|r| r.tsfile_path.clone())
                         .collect();
                     let new_res = task.execute()?;
+                    if let Some(lim) = rate_limiter {
+                        let out_bytes = fs::metadata(&new_res.tsfile_path)
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        lim.consume(out_bytes);
+                    }
                     self.tsfile_manager.remove_by_paths(&src_paths);
                     self.tsfile_manager.add(part, new_res);
                     completed += 1;
                 }
+            }
+        }
+        Ok(completed)
+    }
+
+    /// Runs one cross-space compaction pass across all time partitions, merging unpinned
+    /// unsequence TsFiles into overlapping sequence TsFiles (with optional IO throttling).
+    /// Returns the number of cross-space compaction tasks executed.
+    pub fn compact_cross_space(
+        &mut self,
+        rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
+    ) -> Result<usize> {
+        let mut completed = 0usize;
+        let partitions = self.tsfile_manager.partition_ids();
+        for part in partitions {
+            let seq_candidates: Vec<TsFileResource> = self
+                .tsfile_manager
+                .sequence_files(part)
+                .iter()
+                .filter(|r| !self.tsfile_manager.is_pinned(&r.tsfile_path))
+                .cloned()
+                .collect();
+            let unseq_candidates: Vec<TsFileResource> = self
+                .tsfile_manager
+                .unsequence_files(part)
+                .iter()
+                .filter(|r| !self.tsfile_manager.is_pinned(&r.tsfile_path))
+                .cloned()
+                .collect();
+
+            if let Some(task) = crate::compaction_scheduler::CompactionSelector::select_cross_space(
+                &seq_candidates,
+                &unseq_candidates,
+            ) {
+                let src_paths: Vec<PathBuf> = task
+                    .seq_files
+                    .iter()
+                    .chain(task.unseq_files.iter())
+                    .map(|r| r.tsfile_path.clone())
+                    .collect();
+                let new_res = task.execute()?;
+                if let Some(lim) = rate_limiter {
+                    let out_bytes = fs::metadata(&new_res.tsfile_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    lim.consume(out_bytes);
+                }
+                self.tsfile_manager.remove_by_paths(&src_paths);
+                self.tsfile_manager.add(part, new_res);
+                completed += 1;
             }
         }
         Ok(completed)

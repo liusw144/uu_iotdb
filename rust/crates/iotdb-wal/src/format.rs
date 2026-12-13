@@ -318,8 +318,15 @@ impl WALMetaData {
             }
             let default_node_id = read_i16_slice(buf)?;
             node_ids = vec![default_node_id; n];
-            let override_cnt = read_i32_slice(buf)? as usize;
-            let mut indices = Vec::with_capacity(override_cnt);
+            let override_cnt_i32 = read_i32_slice(buf)?;
+            if override_cnt_i32 < 0 || (override_cnt_i32 as usize).saturating_mul(6) > buf.len() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::WalError,
+                    format!("corrupted WALMetaData override_cnt: {override_cnt_i32}"),
+                ));
+            }
+            let override_cnt = override_cnt_i32 as usize;
+            let mut indices = Vec::with_capacity(override_cnt.min(1024));
             for _ in 0..override_cnt {
                 indices.push(read_i32_slice(buf)? as usize);
             }

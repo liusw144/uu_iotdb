@@ -37,6 +37,7 @@ tsfile.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+datafusion.workspace = true
 iotdb-plugin-host.workspace = true
 iotdb-wal.workspace = true
 proptest.workspace = true
