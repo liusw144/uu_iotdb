@@ -4,6 +4,8 @@ All notable changes to **UU-IoTDB** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
 ### Performance & Concurrency
 - **2-Phase WAL Group Commit (`iotdb-wal`)**: Split `WALNode` queue and disk I/O locks with leader/follower coalescing (`group_commit_wait_us`, `group_commit_max_batch`) so concurrent `WALMode::Sync` writers share a single `fsync` without blocking on disk I/O; exposed `fsync_count()`, `group_commit_batches()`, and `group_committed_entries()`.
 - **3-Phase Decoupled Lock-Free MemTable Flush (`iotdb-storage`, `iotdb-datanode`)**: Added `DataRegion::immutable_memtables`, `prepare_flush_tasks()`, `PendingFlushTask::execute()`, and `commit_flush_result()`. `StorageEngine::flush_all()` now executes TsFile encoding and disk I/O completely outside the region lock while foreground writes and reads proceed concurrently with zero visibility gaps.
