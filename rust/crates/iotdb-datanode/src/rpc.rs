@@ -890,9 +890,36 @@ impl ClientRpcServer {
             )
         };
 
+        let elapsed = started.elapsed();
         self.query_manager
-            .observe_latency(&username, &req.statement, started.elapsed());
+            .observe_latency(&username, &req.statement, elapsed);
+        if let Err(e) = self
+            .query_manager
+            .check_timeout(&username, &req.statement, elapsed)
+        {
+            return TsExecuteStatementResp {
+                status: TsStatus {
+                    code: TSStatusCode::QueryTimeout.code(),
+                    message: Some(e.to_string().into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        }
         if resp.status.code == TSStatusCode::SuccessStatus.code() {
+            if let Err(e) = self
+                .query_manager
+                .check_response_memory(&self.memory, &resp)
+            {
+                return TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::QueryExecutionMemoryNotEnough.code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+            }
             self.query_manager.paginate_response(
                 req.session_id,
                 &username,

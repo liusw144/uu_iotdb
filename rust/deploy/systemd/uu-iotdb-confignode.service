@@ -1,0 +1,31 @@
+[Unit]
+Description=UU-IoTDB (Rust) ConfigNode Cluster Coordinator
+Documentation=https://github.com/liusw144/uu_iotdb
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=uu-iotdb
+Group=uu-iotdb
+WorkingDirectory=/var/lib/uu-iotdb
+ExecStart=/usr/local/bin/iotdb-confignode \
+  --node-id 1 \
+  --host 0.0.0.0 \
+  --consensus-port 10720 \
+  --data-dir /var/lib/uu-iotdb/confignode
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+LimitNOFILE=65535
+StandardOutput=append:/var/log/uu-iotdb/confignode.log
+StandardError=append:/var/log/uu-iotdb/confignode.log
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/uu-iotdb /var/log/uu-iotdb
+
+[Install]
+WantedBy=multi-user.target

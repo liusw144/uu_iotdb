@@ -70,7 +70,12 @@ jobs:
         run: cargo build --bin iotdb-datanode --bin iotdb-tools
       - name: Install official Apache IoTDB Python SDK
         run: python3 -m pip install --quiet apache-iotdb
-      - name: Run live REST/Thrift/CLI/Prometheus protocol smoke test
+      - name: Download official Apache IoTDB 2.0.12 JDBC driver
+        run: |
+          curl -fsSL -o /tmp/iotdb-jdbc.jar \
+            https://repo1.maven.org/maven2/org/apache/iotdb/iotdb-jdbc/2.0.12/iotdb-jdbc-2.0.12-jar-with-dependencies.jar
+          javac -cp /tmp/iotdb-jdbc.jar rust/scripts/JdbcSmokeTest.java
+      - name: Run live REST/Thrift/CLI/JDBC/Prometheus protocol smoke test
         run: |
           DATA_DIR=$(mktemp -d)
           ./rust/target/debug/iotdb-datanode --host 127.0.0.1 --port 6667 --rest-port 18080 --metrics-port 9091 --data-dir "$DATA_DIR" &
@@ -88,3 +93,4 @@ jobs:
           ./rust/target/debug/iotdb-tools shell -H 127.0.0.1 -p 18080 -e "INSERT INTO root.cli_ci.d1(timestamp, s1) VALUES (1000, 12.5)"
           ./rust/target/debug/iotdb-tools shell -H 127.0.0.1 -p 18080 -e "SELECT s1 FROM root.cli_ci.d1" | grep -q "12.5"
           python3 rust/scripts/verify_clients.py --host 127.0.0.1 --rpc-port 6667 --rest-port 18080 --require-python-sdk
+          java -cp rust/scripts:/tmp/iotdb-jdbc.jar JdbcSmokeTest 127.0.0.1 6667

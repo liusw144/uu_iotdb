@@ -107,10 +107,15 @@ impl MetricsRegistry {
                 ),
                 None => (0, 0, 0, 0, 0),
             };
-        let (active_queries, slow_queries_total) = match &self.query_manager {
-            Some(q) => (q.active_queries_count(), q.slow_queries_total()),
-            None => (0, 0),
-        };
+        let (active_queries, slow_queries_total, timed_out_queries_total) =
+            match &self.query_manager {
+                Some(q) => (
+                    q.active_queries_count(),
+                    q.slow_queries_total(),
+                    q.timed_out_queries_total(),
+                ),
+                None => (0, 0, 0),
+            };
         let active_conns = self
             .active_connections
             .as_ref()
@@ -180,6 +185,9 @@ impl MetricsRegistry {
              # HELP iotdb_rust_slow_queries_total Total queries exceeding slow_query_threshold_ms.\n\
              # TYPE iotdb_rust_slow_queries_total counter\n\
              iotdb_rust_slow_queries_total {slow_queries_total}\n\
+             # HELP iotdb_rust_timed_out_queries_total Total queries cancelled by query_timeout_ms.\n\
+             # TYPE iotdb_rust_timed_out_queries_total counter\n\
+             iotdb_rust_timed_out_queries_total {timed_out_queries_total}\n\
              # HELP iotdb_rust_memtable_bytes Estimated bytes currently buffered in active MemTables.\n\
              # TYPE iotdb_rust_memtable_bytes gauge\n\
              iotdb_rust_memtable_bytes {memtable_bytes}\n\

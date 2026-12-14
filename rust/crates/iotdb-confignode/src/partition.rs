@@ -286,4 +286,125 @@ impl PartitionManager {
         self.raft.propose(req)?;
         Ok(chosen)
     }
+
+    /// Online Region migration: moves one replica of `region_id` from `from_dn_id` to `to_dn_id`
+    /// and commits the updated [`RegionReplicaSet`] atomically through Raft.
+    /// Reassigns `leader_id` if `from_dn_id` was the previous leader.
+    pub fn migrate_region(
+        &self,
+        region_id: ConsensusGroupId,
+        from_dn_id: i32,
+        to_dn_id: i32,
+    ) -> Result<RegionReplicaSet> {
+        if from_dn_id == to_dn_id {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                "source and target DataNode IDs must differ",
+            ));
+        }
+        let running_ids: Vec<i32> = self
+            .sm
+            .running_data_nodes()
+            .into_iter()
+            .map(|d| d.location.node_id)
+            .collect();
+        if !running_ids.contains(&to_dn_id) {
+            return Err(IoTDBError::status(
+                TSStatusCode::NoEnoughDataNode,
+                format!("target DataNode {to_dn_id} is not Running"),
+            ));
+        }
+
+        let mut region = self
+            .list_all_regions()
+            .into_iter()
+            .find(|r| r.region_id == region_id)
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("region {region_id:?} not found"),
+                )
+            })?;
+
+        let Some(pos) = region.data_node_ids.iter().position(|&id| id == from_dn_id) else {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("DataNode {from_dn_id} does not host region {region_id:?}"),
+            ));
+        };
+        if region.data_node_ids.contains(&to_dn_id) {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("DataNode {to_dn_id} already hosts region {region_id:?}"),
+            ));
+        }
+
+        region.data_node_ids[pos] = to_dn_id;
+        if region.leader_id == from_dn_id {
+            region.leader_id = region.data_node_ids[0];
+        }
+
+        let key = format!("{}:{}", region.region_id.dir_name(), region.region_id.id);
+        let val = serde_json::to_string(&region)
+            .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
+        let req = encode_command(&ClusterCommand::PutMeta {
+            namespace: NS_REGIONS.to_string(),
+            key,
+            value: val,
+        })?;
+        self.raft.propose(req)?;
+        Ok(region)
+    }
+
+    /// Safely removes `dn_id` from the cluster by migrating every replica hosted on `dn_id`
+    /// onto the least-loaded surviving `Running` DataNodes, then committing
+    /// [`ClusterCommand::RemoveDataNode`] through Raft. Returns the number of migrated replicas.
+    pub fn remove_datanode_and_rebalance(&self, dn_id: i32) -> Result<usize> {
+        let surviving: Vec<i32> = self
+            .sm
+            .running_data_nodes()
+            .into_iter()
+            .map(|d| d.location.node_id)
+            .filter(|&id| id != dn_id)
+            .collect();
+
+        let affected: Vec<RegionReplicaSet> = self
+            .list_all_regions()
+            .into_iter()
+            .filter(|r| r.data_node_ids.contains(&dn_id))
+            .collect();
+
+        let mut migrated = 0usize;
+        for reg in affected {
+            let current_all = self.list_all_regions();
+            let mut load: HashMap<i32, usize> = surviving.iter().map(|&id| (id, 0)).collect();
+            for r in &current_all {
+                for &d in &r.data_node_ids {
+                    if let Some(c) = load.get_mut(&d) {
+                        *c += 1;
+                    }
+                }
+            }
+            let target_dn = surviving
+                .iter()
+                .copied()
+                .filter(|id| !reg.data_node_ids.contains(id))
+                .min_by_key(|id| (load[id], *id))
+                .ok_or_else(|| {
+                    IoTDBError::status(
+                        TSStatusCode::NoEnoughDataNode,
+                        format!(
+                            "no surviving DataNode available to take over replica of {:?} from DataNode {dn_id}",
+                            reg.region_id
+                        ),
+                    )
+                })?;
+            self.migrate_region(reg.region_id, dn_id, target_dn)?;
+            migrated += 1;
+        }
+
+        let rm_req = encode_command(&ClusterCommand::RemoveDataNode { node_id: dn_id })?;
+        self.raft.propose(rm_req)?;
+        Ok(migrated)
+    }
 }

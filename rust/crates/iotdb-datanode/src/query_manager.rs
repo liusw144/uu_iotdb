@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -12,6 +13,7 @@ use iotdb_thrift::common::TsStatus;
 use parking_lot::Mutex;
 use tracing::warn;
 
+use crate::guard::MemoryManager;
 use crate::tsblock::{TsBlock, TsColumn};
 
 /// Snapshot of an active server-side query cursor returned by `SHOW QUERIES`.
@@ -36,12 +38,15 @@ struct QueryCursor {
 }
 
 /// Manages server-side paginated query cursors (`fetchResultsV2`), active query cancellation
-/// (`KILL QUERY`), and slow query tracking (`iotdb_rust_slow_queries_total`).
+/// (`KILL QUERY`), query execution timeouts (`query_timeout_ms`), memory budget checks,
+/// and slow query tracking (`iotdb_rust_slow_queries_total`).
 pub struct QueryManager {
     next_query_id: AtomicI64,
     cursors: Mutex<HashMap<i64, QueryCursor>>,
     slow_query_threshold_ms: AtomicU64,
     slow_queries_total: AtomicU64,
+    query_timeout_ms: AtomicU64,
+    timed_out_queries_total: AtomicU64,
 }
 
 impl Default for QueryManager {
@@ -57,6 +62,8 @@ impl QueryManager {
             cursors: Mutex::new(HashMap::new()),
             slow_query_threshold_ms: AtomicU64::new(slow_query_threshold.as_millis() as u64),
             slow_queries_total: AtomicU64::new(0),
+            query_timeout_ms: AtomicU64::new(60_000),
+            timed_out_queries_total: AtomicU64::new(0),
         }
     }
 
@@ -65,8 +72,67 @@ impl QueryManager {
             .store(threshold.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// Configures maximum query execution / cursor lifetime (`Duration::ZERO` disables timeout).
+    pub fn set_query_timeout(&self, timeout: Duration) {
+        self.query_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn query_timeout_ms(&self) -> u64 {
+        self.query_timeout_ms.load(Ordering::Relaxed)
+    }
+
     pub fn slow_queries_total(&self) -> u64 {
         self.slow_queries_total.load(Ordering::Relaxed)
+    }
+
+    pub fn timed_out_queries_total(&self) -> u64 {
+        self.timed_out_queries_total.load(Ordering::Relaxed)
+    }
+
+    /// Enforces `query_timeout_ms` against a completed/in-flight query duration.
+    /// Returns `TSStatusCode::QueryTimeout (720)` and increments `timed_out_queries_total` if exceeded.
+    pub fn check_timeout(&self, username: &str, sql: &str, elapsed: Duration) -> Result<()> {
+        let timeout_ms = self.query_timeout_ms.load(Ordering::Relaxed);
+        let elapsed_ms = elapsed.as_millis() as u64;
+        if timeout_ms > 0 && elapsed_ms >= timeout_ms {
+            self.timed_out_queries_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                username = username,
+                elapsed_ms = elapsed_ms,
+                timeout_ms = timeout_ms,
+                sql = sql,
+                "Query timed out and was cancelled"
+            );
+            return Err(IoTDBError::status(
+                TSStatusCode::QueryTimeout,
+                format!("query exceeded timeout ({elapsed_ms} ms >= {timeout_ms} ms)"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reserves the serialized `TsBlock` result size against `MemoryManager` to prevent oversized
+    /// query responses from OOM-crashing the DataNode (`TSStatusCode::QueryExecutionMemoryNotEnough = 719`).
+    pub fn check_response_memory(
+        &self,
+        memory: &Arc<MemoryManager>,
+        resp: &TsExecuteStatementResp,
+    ) -> Result<()> {
+        let Some(ref blocks) = resp.query_result else {
+            return Ok(());
+        };
+        let total_bytes: u64 = blocks.iter().map(|b| b.len() as u64).sum();
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        let _guard = memory.try_reserve(total_bytes).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::QueryExecutionMemoryNotEnough,
+                format!("query result ({total_bytes} bytes) rejected by MemoryManager: {e}"),
+            )
+        })?;
+        Ok(())
     }
 
     pub fn active_queries_count(&self) -> usize {
@@ -153,6 +219,32 @@ impl QueryManager {
     /// Fetches the next paginated `TsBlock` page for `query_id` (`fetchResultsV2`).
     pub fn fetch_next(&self, query_id: i64) -> TsFetchResultsResp {
         let mut guard = self.cursors.lock();
+        let timeout_ms = self.query_timeout_ms.load(Ordering::Relaxed);
+        if let Some(cursor) = guard.get(&query_id) {
+            if timeout_ms > 0 && (cursor.started_at.elapsed().as_millis() as u64) >= timeout_ms {
+                let expired = guard.remove(&query_id).unwrap();
+                self.timed_out_queries_total.fetch_add(1, Ordering::Relaxed);
+                return TsFetchResultsResp {
+                    status: TsStatus {
+                        code: TSStatusCode::QueryTimeout.code(),
+                        message: Some(
+                            format!(
+                                "query {} exceeded timeout ({timeout_ms} ms): {}",
+                                expired.query_id, expired.sql
+                            )
+                            .into(),
+                        ),
+                        ..Default::default()
+                    },
+                    has_result_set: false,
+                    is_align: true,
+                    query_data_set: None,
+                    non_align_query_data_set: None,
+                    query_result: None,
+                    more_data: Some(false),
+                };
+            }
+        }
         let Some(cursor) = guard.get_mut(&query_id) else {
             return TsFetchResultsResp {
                 status: TsStatus {

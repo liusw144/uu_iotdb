@@ -66,6 +66,9 @@ fn execute_tree_statement_inner(
     if let Some(resp) = try_execute_show_create(trimmed, user, auth, schema)? {
         return Ok(resp);
     }
+    if let Some(resp) = try_execute_cluster_show(trimmed, user, auth, schema, storage)? {
+        return Ok(resp);
+    }
 
     // Upstream #19581: Support trailing `TZ('<zone>')` time zone clause on SELECT queries.
     let effective_sql = strip_tz_clause(trimmed)?;
@@ -486,6 +489,86 @@ fn err_resp(code: TSStatusCode, msg: String) -> TsExecuteStatementResp {
         },
         ..Default::default()
     }
+}
+
+/// Handles `SHOW CLUSTER`, `SHOW DATANODES`, and `SHOW REGIONS` cluster inspection statements.
+fn try_execute_cluster_show(
+    trimmed: &str,
+    user: &str,
+    auth: &Authorizer,
+    schema: &SchemaRegion,
+    storage: &StorageEngine,
+) -> Result<Option<TsExecuteStatementResp>> {
+    let upper = trimmed.to_ascii_uppercase();
+    let tokens: Vec<&str> = upper.split_whitespace().collect();
+    if tokens.as_slice() == ["SHOW", "CLUSTER"] || tokens.as_slice() == ["SHOW", "DATANODES"] {
+        auth.check_system_privilege(user, SystemPrivilege::Audit)?;
+        let status_str = if storage.is_read_only() {
+            "ReadOnly"
+        } else {
+            "Running"
+        };
+        let cols = vec![
+            ("NodeID", TSDataType::Int32, vec![Some(TsValue::Int32(1))]),
+            (
+                "NodeType",
+                TSDataType::Text,
+                vec![Some(TsValue::Text(Binary::from_str_utf8("DataNode")))],
+            ),
+            (
+                "Status",
+                TSDataType::Text,
+                vec![Some(TsValue::Text(Binary::from_str_utf8(status_str)))],
+            ),
+            (
+                "InternalAddress",
+                TSDataType::Text,
+                vec![Some(TsValue::Text(Binary::from_str_utf8("127.0.0.1")))],
+            ),
+            (
+                "InternalPort",
+                TSDataType::Int32,
+                vec![Some(TsValue::Int32(6667))],
+            ),
+            (
+                "Version",
+                TSDataType::Text,
+                vec![Some(TsValue::Text(Binary::from_str_utf8(IOTDB_VERSION)))],
+            ),
+        ];
+        return Ok(Some(build_dataset_resp(cols, true)?));
+    }
+    if tokens.as_slice() == ["SHOW", "REGIONS"] {
+        auth.check_system_privilege(user, SystemPrivilege::Audit)?;
+        let pat = PartialPath::parse("root.**")?;
+        let dbs = schema.list_databases(&pat);
+        let status_str = if storage.is_read_only() {
+            "ReadOnly"
+        } else {
+            "Running"
+        };
+        let mut rids = Vec::with_capacity(dbs.len());
+        let mut types = Vec::with_capacity(dbs.len());
+        let mut statuses = Vec::with_capacity(dbs.len());
+        let mut db_vals = Vec::with_capacity(dbs.len());
+        let mut dn_ids = Vec::with_capacity(dbs.len());
+        for (idx, db) in dbs.into_iter().enumerate() {
+            rids.push(Some(TsValue::Int32((idx + 1) as i32)));
+            types.push(Some(TsValue::Text(Binary::from_str_utf8("DataRegion"))));
+            statuses.push(Some(TsValue::Text(Binary::from_str_utf8(status_str))));
+            db_vals.push(Some(TsValue::Text(Binary::from_str_utf8(&db))));
+            dn_ids.push(Some(TsValue::Int32(1)));
+        }
+        let cols = vec![
+            ("RegionId", TSDataType::Int32, rids),
+            ("Type", TSDataType::Text, types),
+            ("Status", TSDataType::Text, statuses),
+            ("Database", TSDataType::Text, db_vals),
+            ("DataNodeId", TSDataType::Int32, dn_ids),
+        ];
+        return Ok(Some(build_dataset_resp(cols, true)?));
+    }
+    Ok(None)
 }
 
 /// Upstream `#19522`: Executes `SHOW CREATE DATABASE <db>` and `SHOW CREATE TIMESERIES <path>`.

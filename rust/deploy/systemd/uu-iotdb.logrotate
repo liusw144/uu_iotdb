@@ -1,0 +1,11 @@
+/var/log/uu-iotdb/*.log {
+    daily
+    rotate 14
+    size 100M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 uu-iotdb uu-iotdb
+}
