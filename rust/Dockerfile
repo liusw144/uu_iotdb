@@ -3,7 +3,8 @@ FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config build-essential cmake ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    rustup component add rustfmt
 
 WORKDIR /src
 COPY rust ./rust
