@@ -259,13 +259,22 @@ fn scan_series(
     time_filter: Option<&Filter>,
     source: &dyn TreeDataSource,
 ) -> Result<Vec<(i64, TsValue)>> {
+    scan_series_with_limit(s, time_filter, None, source)
+}
+
+fn scan_series_with_limit(
+    s: &ExpandedSeries,
+    time_filter: Option<&Filter>,
+    limit: Option<usize>,
+    source: &dyn TreeDataSource,
+) -> Result<Vec<(i64, TsValue)>> {
     let Some(region) = source.get_region(&s.info.database)? else {
         return Ok(Vec::new());
     };
     let dev_id = DeviceID::from_path_str(&s.device_path)?;
     let res = region
         .lock()
-        .query_series(&dev_id, &s.measurement, time_filter);
+        .query_series_with_limit(&dev_id, &s.measurement, time_filter, limit);
     res
 }
 
@@ -278,11 +287,19 @@ fn execute_align_by_time_raw(
         col_defs.push((s.output_name.clone(), s.info.data_type));
     }
 
+    // Push `offset + limit` down to storage-level SeriesScan when ordering is ascending
+    // and there are no residual value predicates.
+    let pushdown_limit = if !plan.order_time_desc && plan.value_predicates.is_empty() {
+        plan.limit.map(|lim| plan.offset.saturating_add(lim))
+    } else {
+        None
+    };
+
     // Outer-join all series by timestamp.
     let mut timeline: BTreeMap<i64, Vec<Option<TsValue>>> = BTreeMap::new();
     let num_series = plan.series.len();
     for (col_idx, s) in plan.series.iter().enumerate() {
-        let pts = scan_series(s, plan.time_filter.as_ref(), source)?;
+        let pts = scan_series_with_limit(s, plan.time_filter.as_ref(), pushdown_limit, source)?;
         for (ts, val) in pts {
             let row = timeline.entry(ts).or_insert_with(|| vec![None; num_series]);
             row[col_idx] = Some(val);
@@ -358,14 +375,24 @@ fn execute_align_by_device_raw(
         device_keys.reverse();
     }
 
+    let target_total = if !plan.order_time_desc && plan.value_predicates.is_empty() {
+        plan.limit.map(|lim| plan.offset.saturating_add(lim))
+    } else {
+        None
+    };
+
     let mut rows = Vec::new();
     let num_meas = meas_order.len();
     for dev in device_keys {
+        if target_total.is_some_and(|tot| rows.len() >= tot) {
+            break;
+        }
+        let dev_limit = target_total.map(|tot| tot.saturating_sub(rows.len()));
         let dev_series = &by_device[&dev];
         let mut dev_timeline: BTreeMap<i64, Vec<Option<TsValue>>> = BTreeMap::new();
         for s in dev_series {
             let col_idx = meas_index[&s.output_name];
-            let pts = scan_series(s, plan.time_filter.as_ref(), source)?;
+            let pts = scan_series_with_limit(s, plan.time_filter.as_ref(), dev_limit, source)?;
             for (ts, val) in pts {
                 let row = dev_timeline
                     .entry(ts)

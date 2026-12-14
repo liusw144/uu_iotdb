@@ -15,6 +15,73 @@ use tracing::{info, warn};
 
 use crate::storage_engine::StorageEngine;
 
+/// Default `MemoryManager` budget (2 GiB) when neither `--memory-budget-mb` nor a smaller
+/// Linux container cgroup limit is active.
+pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Parses a Linux cgroup v1/v2 memory limit file (`memory.max` or `memory.limit_in_bytes`).
+///
+/// Returns `None` when the cgroup is unlimited (`"max"`, `0`, or kernel sentinel `>= 2^60`).
+pub fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let val = trimmed.parse::<u64>().ok()?;
+    // Linux cgroup v1 reports PAGE_ALIGN(LLONG_MAX) (~9.2e18) when unlimited.
+    if val == 0 || val >= (1u64 << 60) {
+        return None;
+    }
+    Some(val)
+}
+
+/// Detects the active Linux container cgroup memory limit (cgroup v2 `memory.max`, falling back
+/// to cgroup v1 `memory.limit_in_bytes`). Returns `None` on non-Linux hosts or unlimited cgroups.
+pub fn detect_cgroup_memory_limit() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in [
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ] {
+            if let Ok(contents) = fs::read_to_string(path) {
+                if let Some(limit) = parse_cgroup_memory_limit(&contents) {
+                    return Some(limit);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Resolves the effective `MemoryManager` byte budget from an optional explicit CLI flag
+/// (`--memory-budget-mb`) and an optional detected cgroup memory ceiling.
+///
+/// Returns `(effective_bytes, capped_by_cgroup)`. When the user does not explicitly specify
+/// `--memory-budget-mb` and a container cgroup limit is active, the budget is capped at 75%
+/// of the cgroup limit (with a 32 MiB floor, never exceeding the cgroup limit itself) so the
+/// node engages graceful `709` backpressure before the kernel OOM-killer fires.
+pub fn resolve_effective_memory_budget_bytes(
+    cli_budget_mb: Option<u64>,
+    detected_cgroup_bytes: Option<u64>,
+) -> (u64, bool) {
+    if let Some(mb) = cli_budget_mb {
+        return (mb.saturating_mul(1024 * 1024), false);
+    }
+    if let Some(cg) = detected_cgroup_bytes {
+        let floor = 32 * 1024 * 1024;
+        let cg_safe = (cg.saturating_mul(75) / 100).max(floor).min(cg);
+        if cg_safe < DEFAULT_MEMORY_BUDGET_BYTES {
+            return (cg_safe, true);
+        }
+    }
+    (DEFAULT_MEMORY_BUDGET_BYTES, false)
+}
+
 /// Global memory watermark manager preventing OOM kills by enforcing a hard byte budget
 /// across MemTables, query operators, and RPC frame buffers.
 pub struct MemoryManager {

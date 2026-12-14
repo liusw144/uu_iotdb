@@ -14,7 +14,7 @@ pub mod tvlist;
 
 pub use compaction::{
     CompactionPerformer, FastCompactionPerformer, ReadChunkCompactionPerformer,
-    ReadPointCompactionPerformer,
+    ReadPointCompactionPerformer, COMPACTION_MAX_POINTS_PER_CHUNK,
 };
 pub use compaction_scheduler::{
     recover_compaction_logs, CompactionCrashPoint, CompactionLogEntries, CompactionRateLimiter,

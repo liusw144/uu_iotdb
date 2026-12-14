@@ -254,10 +254,19 @@ impl TableProvider for IoTDBTableProvider {
         {
             let region = self.region.lock();
             'dev_loop: for dev in pruned_devices {
+                let remaining_limit = early_limit.map(|lim| lim.saturating_sub(out_rows.len()));
+                if remaining_limit == Some(0) {
+                    break 'dev_loop;
+                }
                 let mut by_ts: BTreeMap<i64, HashMap<String, TsValue>> = BTreeMap::new();
                 for fcol in &fields_to_scan {
                     let pts = region
-                        .query_series(&dev.device_id, &fcol.name, time_filter.as_ref())
+                        .query_series_with_limit(
+                            &dev.device_id,
+                            &fcol.name,
+                            time_filter.as_ref(),
+                            remaining_limit,
+                        )
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     for (ts, val) in pts {
                         by_ts.entry(ts).or_default().insert(fcol.name.clone(), val);

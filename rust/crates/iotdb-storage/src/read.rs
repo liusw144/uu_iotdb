@@ -110,8 +110,20 @@ impl PriorityMergeReader {
     }
 
     /// Consumes all streams into a strictly ascending, deduplicated `Vec<(i64, TsValue)>`.
-    pub fn collect_all(mut self) -> Vec<(i64, TsValue)> {
-        let mut out = Vec::new();
+    pub fn collect_all(self) -> Vec<(i64, TsValue)> {
+        self.collect_limit(None)
+    }
+
+    /// Consumes streams in strictly ascending timestamp order, stopping early once `max_points`
+    /// deduplicated points have been emitted (or consuming all streams when `max_points` is `None`).
+    pub fn collect_limit(mut self, max_points: Option<usize>) -> Vec<(i64, TsValue)> {
+        if max_points == Some(0) {
+            return Vec::new();
+        }
+        let mut out = match max_points {
+            Some(lim) => Vec::with_capacity(lim.min(4096)),
+            None => Vec::new(),
+        };
         while let Some(top) = self.heap.pop() {
             let t = top.time;
             let winner_val = top.value;
@@ -126,6 +138,9 @@ impl PriorityMergeReader {
                 self.advance_stream(dup.stream_idx);
             }
             out.push((t, winner_val));
+            if max_points.is_some_and(|lim| out.len() >= lim) {
+                break;
+            }
         }
         out
     }
@@ -290,6 +305,25 @@ impl SeriesScan {
         measurement: &str,
         time_filter: Option<&Filter>,
     ) -> Result<Vec<(i64, TsValue)>> {
+        Self::scan_series_with_limit(source, device, measurement, time_filter, None)
+    }
+
+    /// Scans a single `(device, measurement)` series with optional early-stop `limit` pushdown.
+    ///
+    /// When `limit` is `Some(k)`, each TsFile without `.mods2` deletions or partial-file TTL cutoff
+    /// is queried with `Pagination::new(0, Some(k))` (stopping chunk/page decoding as soon as `k`
+    /// points are decoded), and `PriorityMergeReader` stops immediately after emitting `k` merged
+    /// ascending points.
+    pub fn scan_series_with_limit(
+        source: &QueryDataSource<'_>,
+        device: &DeviceID,
+        measurement: &str,
+        time_filter: Option<&Filter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(i64, TsValue)>> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut merger = PriorityMergeReader::new();
 
         // 1. Sequence and unsequence TsFiles.
@@ -317,13 +351,15 @@ impl SeriesScan {
             }
 
             let deletions = load_series_deletions(res, device, measurement)?;
+            let can_push_pagination =
+                deletions.is_empty() && source.ttl_lower_bound.is_none_or(|ttl| dev_start >= ttl);
+            let pagination = if can_push_pagination {
+                Pagination::new(0, limit)
+            } else {
+                Pagination::unlimited()
+            };
             let reader = TsFileSequenceReader::open(&res.tsfile_path)?;
-            let qres = match reader.query_series(
-                device,
-                measurement,
-                time_filter,
-                Pagination::unlimited(),
-            ) {
+            let qres = match reader.query_series(device, measurement, time_filter, pagination) {
                 Ok(r) => r,
                 Err(_) => continue, // measurement not present in this file
             };
@@ -342,6 +378,9 @@ impl SeriesScan {
                     continue;
                 }
                 pts.push((t, v));
+                if limit.is_some_and(|lim| pts.len() >= lim) {
+                    break;
+                }
             }
             if !pts.is_empty() {
                 merger.add_stream(file_priority(res, idx as i64), pts);
@@ -355,6 +394,9 @@ impl SeriesScan {
                 for (t, v) in snap.points {
                     if keep_point(t, &v, time_filter, source.ttl_lower_bound) {
                         pts.push((t, v));
+                        if limit.is_some_and(|lim| pts.len() >= lim) {
+                            break;
+                        }
                     }
                 }
             } else if let Some(asnap) = mt.query_aligned(device, Some(&[measurement]), &[]) {
@@ -362,6 +404,9 @@ impl SeriesScan {
                     if let Some(Some(v)) = row.values.into_iter().next() {
                         if keep_point(row.time, &v, time_filter, source.ttl_lower_bound) {
                             pts.push((row.time, v));
+                            if limit.is_some_and(|lim| pts.len() >= lim) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -371,7 +416,7 @@ impl SeriesScan {
             }
         }
 
-        Ok(merger.collect_all())
+        Ok(merger.collect_limit(limit))
     }
 
     /// Scans multiple measurements of an aligned (or non-aligned) device into aligned rows.

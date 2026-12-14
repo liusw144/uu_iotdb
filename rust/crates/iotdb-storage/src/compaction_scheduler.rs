@@ -228,6 +228,43 @@ pub struct CompactionTask {
 }
 
 impl CompactionTask {
+    /// Executes the compaction merge and writes `.compaction.log` + target TsFile,
+    /// leaving source files and `.compaction.log` intact until [`Self::cleanup_sources_and_log`]
+    /// is called after the in-memory `TsFileManager` swap (eliminates concurrent reader races).
+    pub fn execute_keep_sources(&self) -> Result<TsFileResource> {
+        let mut log = CompactionLogEntries::default();
+        for s in self.seq_files.iter().chain(self.unseq_files.iter()) {
+            log.sources
+                .push(TsFileIdentifier::from_path(&s.tsfile_path)?);
+        }
+        log.targets
+            .push(TsFileIdentifier::from_path(&self.target_path)?);
+        log.write_to_file(&self.log_path)?;
+
+        let target_is_seq = self.task_type != CompactionTaskType::InnerUnseq;
+        match self.task_type {
+            CompactionTaskType::InnerSeq => {
+                ReadChunkCompactionPerformer.perform(&self.seq_files, &[], &self.target_path, true)
+            }
+            CompactionTaskType::InnerUnseq | CompactionTaskType::Cross => FastCompactionPerformer
+                .perform(
+                    &self.seq_files,
+                    &self.unseq_files,
+                    &self.target_path,
+                    target_is_seq,
+                ),
+        }
+    }
+
+    /// Removes source TsFiles (and sidecars) and the `.compaction.log` after the target TsFile
+    /// has been atomically swapped into `TsFileManager`.
+    pub fn cleanup_sources_and_log(&self) {
+        for src in self.seq_files.iter().chain(self.unseq_files.iter()) {
+            remove_tsfile_and_sidecars(&src.tsfile_path);
+        }
+        let _ = fs::remove_file(&self.log_path);
+    }
+
     /// Executes the compaction task with crash-safe `.compaction.log` journaling.
     pub fn execute(&self) -> Result<TsFileResource> {
         self.execute_with_crash_point(None)

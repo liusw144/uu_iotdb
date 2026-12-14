@@ -31,8 +31,9 @@ pub use cluster::{
     InternalRpcResponse,
 };
 pub use guard::{
+    detect_cgroup_memory_limit, parse_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
     AuditEvent, AuditLogger, DiskSpaceProbe, DiskWatermarkMonitor, MemoryManager,
-    MemoryReservation, OsDiskSpaceProbe,
+    MemoryReservation, OsDiskSpaceProbe, DEFAULT_MEMORY_BUDGET_BYTES,
 };
 pub use load_export::{
     export_tree_to_csv, import_tree_from_csv, load_tsfile_into_tree, LoadTsFileReport,

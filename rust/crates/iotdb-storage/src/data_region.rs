@@ -104,16 +104,18 @@ pub struct CompletedCompaction {
     pub src_paths: Vec<PathBuf>,
     pub new_resource: TsFileResource,
     pub output_bytes: u64,
+    pub task: crate::compaction_scheduler::CompactionTask,
 }
 
 impl PendingCompaction {
     /// Executes the compaction merge and optional IO rate-limiting completely outside any
-    /// [`DataRegion`] mutex.
+    /// [`DataRegion`] mutex. Source TsFiles are kept intact until [`DataRegion::commit_compaction_result`]
+    /// atomically swaps `TsFileManager`, eliminating concurrent reader `CannotReadTsFile` races.
     pub fn execute(
         self,
         rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
     ) -> Result<CompletedCompaction> {
-        let new_resource = self.task.execute()?;
+        let new_resource = self.task.execute_keep_sources()?;
         let output_bytes = fs::metadata(&new_resource.tsfile_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -125,6 +127,7 @@ impl PendingCompaction {
             src_paths: self.src_paths,
             new_resource,
             output_bytes,
+            task: self.task,
         })
     }
 }
@@ -563,6 +566,17 @@ impl DataRegion {
         measurement: &str,
         time_filter: Option<&Filter>,
     ) -> Result<Vec<(i64, TsValue)>> {
+        self.query_series_with_limit(device, measurement, time_filter, None)
+    }
+
+    /// Queries a single `(device, measurement)` series with optional early-stop `limit` pushdown.
+    pub fn query_series_with_limit(
+        &self,
+        device: &DeviceID,
+        measurement: &str,
+        time_filter: Option<&Filter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(i64, TsValue)>> {
         let memtables: Vec<&PrimitiveMemTable> = self
             .active_seq_memtables
             .values()
@@ -575,7 +589,7 @@ impl DataRegion {
             memtables,
         )
         .with_ttl_lower_bound(self.ttl_lower_bound);
-        SeriesScan::scan_series(&source, device, measurement, time_filter)
+        SeriesScan::scan_series_with_limit(&source, device, measurement, time_filter, limit)
     }
 
     /// Discovers all `(DeviceID, BTreeSet<measurement_name>)` present in this region
@@ -721,7 +735,7 @@ impl DataRegion {
     }
 
     /// Phase 3 of 3-phase decoupled compaction: atomically swaps source files for the merged
-    /// TsFile and releases source file pins.
+    /// TsFile, releases source file pins, and only then removes old source files and `.compaction.log`.
     pub fn commit_compaction_result(&mut self, done: CompletedCompaction) {
         for p in &done.src_paths {
             self.tsfile_manager.unpin_file(p);
@@ -729,6 +743,7 @@ impl DataRegion {
         self.tsfile_manager.remove_by_paths(&done.src_paths);
         self.tsfile_manager
             .add(done.partition_id, done.new_resource);
+        done.task.cleanup_sources_and_log();
     }
 
     /// Releases source file pins if an off-lock [`PendingCompaction::execute`] fails.

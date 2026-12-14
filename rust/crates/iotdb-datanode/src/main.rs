@@ -9,8 +9,9 @@ use anyhow::Result;
 use clap::Parser;
 use iotdb_common::{IoTDBConfig, Properties};
 use iotdb_datanode::{
-    build_tls_acceptor, ClientRpcServer, ClusterPartitionCache, DataNodeInternalRpcServer,
-    MetricsRegistry, MqttBrokerServer, RestServer, TlsServerConfig,
+    build_tls_acceptor, detect_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
+    ClientRpcServer, ClusterPartitionCache, DataNodeInternalRpcServer, MetricsRegistry,
+    MqttBrokerServer, RestServer, TlsServerConfig,
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -46,9 +47,9 @@ struct Args {
     /// Background MemTable flush interval in seconds (0 disables periodic flusher)
     #[arg(long, default_value_t = 30)]
     flush_interval_secs: u64,
-    /// Global MemoryManager OOM ceiling in MiB (default 2048 MiB)
-    #[arg(long, default_value_t = 2048)]
-    memory_budget_mb: u64,
+    /// Global MemoryManager OOM ceiling in MiB (default 2048 MiB, auto-capped to 75% of Linux cgroup limit when unset)
+    #[arg(long)]
+    memory_budget_mb: Option<u64>,
     /// Maximum concurrent Thrift TCP client connections (default 1024)
     #[arg(long, default_value_t = 1024)]
     max_connections: usize,
@@ -64,9 +65,9 @@ struct Args {
     /// Slow query warning threshold in milliseconds (default 5000ms)
     #[arg(long, default_value_t = 5000)]
     slow_query_ms: u64,
-    /// MemTable auto-flush backpressure threshold in MiB (default 256 MiB, 0 disables)
-    #[arg(long, default_value_t = 256)]
-    memtable_flush_mb: u64,
+    /// MemTable auto-flush backpressure threshold in MiB (default 256 MiB, auto-scaled in small containers; 0 disables)
+    #[arg(long)]
+    memtable_flush_mb: Option<u64>,
     /// DataNode internal RPC port for cross-node forwarding & cache sync (0 disables; standard: 10730)
     #[arg(long, default_value_t = 0)]
     internal_port: u16,
@@ -115,7 +116,16 @@ async fn main() -> Result<()> {
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
-    let mem_bytes = args.memory_budget_mb.saturating_mul(1024 * 1024);
+    let detected_cgroup = detect_cgroup_memory_limit();
+    let (mem_bytes, capped_by_cgroup) =
+        resolve_effective_memory_budget_bytes(args.memory_budget_mb, detected_cgroup);
+    if capped_by_cgroup {
+        info!(
+            cgroup_mib = detected_cgroup.unwrap_or(0) / (1024 * 1024),
+            effective_budget_mib = mem_bytes / (1024 * 1024),
+            "Detected Linux cgroup memory limit; auto-capped MemoryManager budget to 75%"
+        );
+    }
     let disk_min_bytes = args.disk_min_free_mb.saturating_mul(1024 * 1024);
     let server = Arc::new(ClientRpcServer::open_with_limits(
         &data_dir,
@@ -127,9 +137,20 @@ async fn main() -> Result<()> {
     server
         .query_manager
         .set_slow_query_threshold(Duration::from_millis(args.slow_query_ms));
+    let memtable_flush_bytes = match args.memtable_flush_mb {
+        Some(mb) => mb.saturating_mul(1024 * 1024),
+        None => {
+            let default_flush = 256 * 1024 * 1024;
+            if capped_by_cgroup {
+                default_flush.min((mem_bytes / 4).max(8 * 1024 * 1024))
+            } else {
+                default_flush
+            }
+        }
+    };
     server
         .storage
-        .set_memtable_flush_threshold(args.memtable_flush_mb.saturating_mul(1024 * 1024));
+        .set_memtable_flush_threshold(memtable_flush_bytes);
     let tls_acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert_path), Some(key_path)) => {
             let acc = build_tls_acceptor(&TlsServerConfig {

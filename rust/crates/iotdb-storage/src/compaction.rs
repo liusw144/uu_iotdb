@@ -97,6 +97,13 @@ struct DeviceSchemaInfo {
     measurements: BTreeMap<String, MeasurementSchema>,
 }
 
+/// Maximum data points written into a single TsFile chunk during compaction before splitting
+/// into a new chunk (`MAX_NUMBER_OF_POINTS_IN_PAGE` / chunk size guard).
+///
+/// Splitting large histories into bounded chunks prevents multi-hundred-thousand-point monolithic
+/// chunks from causing O(N) decompression latency and OOM spikes on `LIMIT` or narrow-range queries.
+pub const COMPACTION_MAX_POINTS_PER_CHUNK: usize = 65_536;
+
 fn compact_files(
     seq_files: &[TsFileResource],
     unseq_files: &[TsFileResource],
@@ -193,9 +200,18 @@ fn compact_files(
                     started = true;
                 }
                 let mut cw = ChunkWriter::new(schema.clone())?;
+                let mut in_chunk = 0usize;
                 for (t, v) in &pts {
                     cw.write(*t, v)?;
                     target_res.update_time(&device_id, *t);
+                    in_chunk += 1;
+                    if in_chunk >= COMPACTION_MAX_POINTS_PER_CHUNK {
+                        if let Some(serialized) = cw.finish_chunk()? {
+                            writer.write_chunk(&serialized)?;
+                        }
+                        cw = ChunkWriter::new(schema.clone())?;
+                        in_chunk = 0;
+                    }
                 }
                 if let Some(serialized) = cw.finish_chunk()? {
                     writer.write_chunk(&serialized)?;
@@ -216,8 +232,9 @@ fn compact_files(
                 continue;
             }
             writer.start_chunk_group(device_id.clone())?;
-            let mut acw = AlignedChunkWriter::new(schemas)?;
+            let mut acw = AlignedChunkWriter::new(schemas.clone())?;
             let mut row_refs: Vec<Option<&TsValue>> = Vec::with_capacity(col_cnt);
+            let mut in_chunk = 0usize;
             for row in &rows {
                 row_refs.clear();
                 for v_opt in &row.values {
@@ -225,6 +242,14 @@ fn compact_files(
                 }
                 acw.write_row(row.time, &row_refs)?;
                 target_res.update_time(&device_id, row.time);
+                in_chunk += 1;
+                if in_chunk >= COMPACTION_MAX_POINTS_PER_CHUNK {
+                    if let Some((time_chunk, value_chunks)) = acw.finish_chunks()? {
+                        writer.write_aligned_chunks(&time_chunk, &value_chunks)?;
+                    }
+                    acw = AlignedChunkWriter::new(schemas.clone())?;
+                    in_chunk = 0;
+                }
             }
             if let Some((time_chunk, value_chunks)) = acw.finish_chunks()? {
                 writer.write_aligned_chunks(&time_chunk, &value_chunks)?;
