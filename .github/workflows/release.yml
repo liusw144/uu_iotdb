@@ -31,6 +31,12 @@ jobs:
             archive: "tar.gz"
             cross: "false"
           - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            platform: linux-x86_64-musl
+            ext: ""
+            archive: "tar.gz"
+            cross: "musl"
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
             ext: ""
@@ -58,11 +64,14 @@ jobs:
             sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu pkg-config cmake
           elif [ "${{ matrix.cross }}" = "riscv64" ]; then
             sudo apt-get install -y gcc-riscv64-linux-gnu g++-riscv64-linux-gnu pkg-config cmake
+          elif [ "${{ matrix.cross }}" = "musl" ]; then
+            sudo apt-get install -y musl-tools pkg-config cmake
           fi
 
       - name: Build release binaries
         shell: bash
         env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++

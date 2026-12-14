@@ -83,6 +83,18 @@ All 6 production-grade verification categories were executed end-to-end with **0
 | **Peak RSS Memory / Open Handles (FDs)** | **22.57 MiB** / 130 handles | 51.6 MiB / **22 FDs** |
 | **On-Disk Footprint (1M pts)** | **22.05 MiB** | **22 MiB** |
 
+### Cloud Host Verification (CentOS 7 / Kernel 3.10 / 4 vCPU / 757 MiB Free RAM / 0 Swap)
+
+Executed on a constrained production-like cloud VM (`CentOS 7`, `glibc 2.17`, `757 MiB` available RAM, `0 Swap`) running `v0.5.0` in a local-only Docker container (`127.0.0.1`):
+
+| Verification Item | Measured Result |
+| --- | --- |
+| **Cold Start / Idle Container Memory** | **674 ms** / **11.44 MiB** |
+| **Official Java JDBC Driver (`iotdb-jdbc 2.0.12`, JDK 25)** | **PASS** (`CREATE DATABASE`, `INSERT`, `executeBatch()`, `ResultSet`, `DatabaseMetaData.getCatalogs()`) |
+| **40,000-Point Concurrent Benchmark (4T × 1,000 rows × 10 fields)** | **0 errors**, Query P50 **3.50 ms** (189.3 QPS), Post-load Mem **36.15 MiB**, Disk **1.7 MiB** |
+| **Real `docker kill -s SIGKILL` WAL Recovery** | **347 ms** restart, **200 / 200** unflushed WAL rows recovered (**0 lost**) |
+| **Soak Monitor CSV Sampler (`soak_monitor.py`, 20s)** | 866 writes + 86 queries, **0 errors**, flat P99 (`44.7–48.0 ms` write, `40.0 ms` query) |
+
 ---
 
 ## 6. Real-World Compatibility Finding & Fix
