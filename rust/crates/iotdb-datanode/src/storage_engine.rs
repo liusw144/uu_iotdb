@@ -113,18 +113,46 @@ impl StorageEngine {
     }
 
     /// Runs one inner-space AND cross-space compaction pass across all open DataRegions
-    /// with configured IO rate limiting.
+    /// using 3-phase lock-free decoupled execution: pins candidate files briefly under the region
+    /// lock, performs heavy TsFile merge/compression/IO completely unlocked so foreground writes
+    /// and reads suffer zero P99 blocking, then commits the merged TsFile and releases pins.
     pub fn compact_all(&self, min_file_num: usize, max_file_num: usize) -> Result<usize> {
         let regions: Vec<Arc<Mutex<DataRegion>>> = self.regions.read().values().cloned().collect();
         let mut total = 0usize;
         for reg in regions {
-            let mut g = reg.lock();
-            total += g.compact_inner_space_throttled(
-                min_file_num,
-                max_file_num,
-                Some(&self.compaction_rate_limiter),
-            )?;
-            total += g.compact_cross_space(Some(&self.compaction_rate_limiter))?;
+            // Phase 1-3: Inner-space compaction (lock dropped during disk I/O)
+            let inner_tasks = reg
+                .lock()
+                .prepare_inner_compaction_tasks(min_file_num, max_file_num);
+            for pending in inner_tasks {
+                let src_paths = pending.src_paths.clone();
+                match pending.execute(Some(&self.compaction_rate_limiter)) {
+                    Ok(done) => {
+                        reg.lock().commit_compaction_result(done);
+                        total += 1;
+                    }
+                    Err(e) => {
+                        reg.lock().abort_compaction(&src_paths);
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Phase 1-3: Cross-space compaction (lock dropped during disk I/O)
+            let cross_tasks = reg.lock().prepare_cross_compaction_tasks();
+            for pending in cross_tasks {
+                let src_paths = pending.src_paths.clone();
+                match pending.execute(Some(&self.compaction_rate_limiter)) {
+                    Ok(done) => {
+                        reg.lock().commit_compaction_result(done);
+                        total += 1;
+                    }
+                    Err(e) => {
+                        reg.lock().abort_compaction(&src_paths);
+                        return Err(e);
+                    }
+                }
+            }
         }
         if total > 0 {
             self.compactions_total

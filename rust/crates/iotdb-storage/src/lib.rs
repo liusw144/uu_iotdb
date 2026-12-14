@@ -21,7 +21,8 @@ pub use compaction_scheduler::{
     CompactionSelector, CompactionTask, CompactionTaskType, TsFileIdentifier,
 };
 pub use data_region::{
-    dump_database_storage, CompletedFlush, DataRegion, DataRegionConfig, PendingFlushTask,
+    dump_database_storage, CompletedCompaction, CompletedFlush, DataRegion, DataRegionConfig,
+    PendingCompaction, PendingFlushTask,
 };
 pub use flush::{
     parse_ratio_filename, CompressionRatio, FlushStats, MemTableFlushTask, TsFileProcessor,

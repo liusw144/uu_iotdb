@@ -107,8 +107,31 @@ def main() -> int:
     window_query_lats: List[float] = []
     counters = {"writes_ok": 0, "queries_ok": 0, "errors": 0}
 
+    def post_keepalive(conn_box: list, path: str, payload: dict) -> tuple:
+        body = json.dumps(payload)
+        t0 = time.perf_counter()
+        for attempt in range(2):
+            try:
+                conn_box[0].request("POST", path, body=body, headers=headers)
+                r = conn_box[0].getresponse()
+                raw = r.read().decode("utf-8", errors="replace")
+                return r.status, raw, (time.perf_counter() - t0) * 1000.0
+            except (
+                http.client.RemoteDisconnected,
+                http.client.CannotSendRequest,
+                http.client.BadStatusLine,
+                ConnectionAbortedError,
+                ConnectionResetError,
+                BrokenPipeError,
+            ):
+                conn_box[0].close()
+                conn_box[0] = http.client.HTTPConnection(args.host, args.rest_port, timeout=15)
+                if attempt == 1:
+                    raise
+        raise RuntimeError("unreachable")
+
     def worker(wid: int) -> None:
-        conn = http.client.HTTPConnection(args.host, args.rest_port, timeout=15)
+        conn_box = [http.client.HTTPConnection(args.host, args.rest_port, timeout=15)]
         seq = 0
         dev = f"root.soak_long.d{wid}"
         while not stop_ev.is_set():
@@ -116,44 +139,32 @@ def main() -> int:
             # Mix 80% sequential + 20% out-of-order writes
             ts = (seq - 5) * 1000 if (seq > 10 and seq % 5 == 0) else seq * 1000
             sql = f"INSERT INTO {dev}(timestamp, temp, hum) VALUES ({ts}, {20.0 + (seq % 50) * 0.2:.2f}, {55.0 + (seq % 20) * 0.1:.2f})"
-            t0 = time.perf_counter()
             try:
-                conn.request("POST", "/rest/v2/nonQuery", body=json.dumps({"sql": sql}), headers=headers)
-                r = conn.getresponse()
-                body = r.read().decode("utf-8", errors="replace")
-                dt = (time.perf_counter() - t0) * 1000.0
+                status, body, dt = post_keepalive(conn_box, "/rest/v2/nonQuery", {"sql": sql})
                 with lock:
-                    if r.status == 200 and '"code":200' in body:
+                    if status == 200 and '"code":200' in body:
                         counters["writes_ok"] += 1
                         window_write_lats.append(dt)
                     else:
                         counters["errors"] += 1
             except Exception:
-                conn.close()
-                conn = http.client.HTTPConnection(args.host, args.rest_port, timeout=15)
                 with lock:
                     counters["errors"] += 1
 
             if seq % 10 == 0:
                 qsql = f"SELECT temp FROM {dev} LIMIT 20"
-                tq0 = time.perf_counter()
                 try:
-                    conn.request("POST", "/rest/v2/query", body=json.dumps({"sql": qsql}), headers=headers)
-                    r = conn.getresponse()
-                    r.read()
-                    qdt = (time.perf_counter() - tq0) * 1000.0
+                    status, _, qdt = post_keepalive(conn_box, "/rest/v2/query", {"sql": qsql})
                     with lock:
-                        if r.status == 200:
+                        if status == 200:
                             counters["queries_ok"] += 1
                             window_query_lats.append(qdt)
                         else:
                             counters["errors"] += 1
                 except Exception:
-                    conn.close()
-                    conn = http.client.HTTPConnection(args.host, args.rest_port, timeout=15)
                     with lock:
                         counters["errors"] += 1
-        conn.close()
+        conn_box[0].close()
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(args.threads)]
     for t in threads:

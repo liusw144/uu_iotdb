@@ -89,6 +89,46 @@ pub struct PendingFlushTask {
     pub tsfile_path: PathBuf,
 }
 
+/// Detached compaction task holding pinned source TsFiles so heavy TsFile reading, merging,
+/// compression, and disk I/O execute completely outside the [`DataRegion`] write lock.
+pub struct PendingCompaction {
+    pub partition_id: i64,
+    pub src_paths: Vec<PathBuf>,
+    pub task: crate::compaction_scheduler::CompactionTask,
+}
+
+/// Result of executing a [`PendingCompaction`] off-lock, ready to be committed atomically back
+/// into the owning [`DataRegion`].
+pub struct CompletedCompaction {
+    pub partition_id: i64,
+    pub src_paths: Vec<PathBuf>,
+    pub new_resource: TsFileResource,
+    pub output_bytes: u64,
+}
+
+impl PendingCompaction {
+    /// Executes the compaction merge and optional IO rate-limiting completely outside any
+    /// [`DataRegion`] mutex.
+    pub fn execute(
+        self,
+        rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
+    ) -> Result<CompletedCompaction> {
+        let new_resource = self.task.execute()?;
+        let output_bytes = fs::metadata(&new_resource.tsfile_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if let Some(lim) = rate_limiter {
+            lim.consume(output_bytes);
+        }
+        Ok(CompletedCompaction {
+            partition_id: self.partition_id,
+            src_paths: self.src_paths,
+            new_resource,
+            output_bytes,
+        })
+    }
+}
+
 /// Result of executing a [`PendingFlushTask`] off-lock, ready to be committed atomically back into
 /// the owning [`DataRegion`].
 pub struct CompletedFlush {
@@ -588,25 +628,15 @@ impl DataRegion {
         Ok(map)
     }
 
-    /// Runs one inner-space compaction pass across all time partitions that have at least
-    /// `min_file_num` sequence or unsequence TsFiles, merging up to `max_file_num` files per task.
-    /// Returns the number of compaction tasks executed.
-    pub fn compact_inner_space(
+    /// Phase 1 of 3-phase decoupled inner-space compaction: selects unpinned candidate files,
+    /// pins them against concurrent TTL/Pipe/compaction access, and returns off-lock
+    /// [`PendingCompaction`] tasks so callers can drop the `DataRegion` mutex during disk I/O.
+    pub fn prepare_inner_compaction_tasks(
         &mut self,
         min_file_num: usize,
         max_file_num: usize,
-    ) -> Result<usize> {
-        self.compact_inner_space_throttled(min_file_num, max_file_num, None)
-    }
-
-    /// Runs one inner-space compaction pass with optional IO bandwidth rate limiting.
-    pub fn compact_inner_space_throttled(
-        &mut self,
-        min_file_num: usize,
-        max_file_num: usize,
-        rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
-    ) -> Result<usize> {
-        let mut completed = 0usize;
+    ) -> Vec<PendingCompaction> {
+        let mut tasks = Vec::new();
         let partitions = self.tsfile_manager.partition_ids();
         for part in partitions {
             for is_seq in [true, false] {
@@ -632,30 +662,24 @@ impl DataRegion {
                         .chain(task.unseq_files.iter())
                         .map(|r| r.tsfile_path.clone())
                         .collect();
-                    let new_res = task.execute()?;
-                    if let Some(lim) = rate_limiter {
-                        let out_bytes = fs::metadata(&new_res.tsfile_path)
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        lim.consume(out_bytes);
+                    for p in &src_paths {
+                        self.tsfile_manager.pin_file(p.clone());
                     }
-                    self.tsfile_manager.remove_by_paths(&src_paths);
-                    self.tsfile_manager.add(part, new_res);
-                    completed += 1;
+                    tasks.push(PendingCompaction {
+                        partition_id: part,
+                        src_paths,
+                        task,
+                    });
                 }
             }
         }
-        Ok(completed)
+        tasks
     }
 
-    /// Runs one cross-space compaction pass across all time partitions, merging unpinned
-    /// unsequence TsFiles into overlapping sequence TsFiles (with optional IO throttling).
-    /// Returns the number of cross-space compaction tasks executed.
-    pub fn compact_cross_space(
-        &mut self,
-        rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
-    ) -> Result<usize> {
-        let mut completed = 0usize;
+    /// Phase 1 of 3-phase decoupled cross-space compaction: selects unpinned unsequence files
+    /// and overlapping sequence files, pins them, and returns off-lock [`PendingCompaction`] tasks.
+    pub fn prepare_cross_compaction_tasks(&mut self) -> Vec<PendingCompaction> {
+        let mut tasks = Vec::new();
         let partitions = self.tsfile_manager.partition_ids();
         for part in partitions {
             let seq_candidates: Vec<TsFileResource> = self
@@ -683,16 +707,93 @@ impl DataRegion {
                     .chain(task.unseq_files.iter())
                     .map(|r| r.tsfile_path.clone())
                     .collect();
-                let new_res = task.execute()?;
-                if let Some(lim) = rate_limiter {
-                    let out_bytes = fs::metadata(&new_res.tsfile_path)
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    lim.consume(out_bytes);
+                for p in &src_paths {
+                    self.tsfile_manager.pin_file(p.clone());
                 }
-                self.tsfile_manager.remove_by_paths(&src_paths);
-                self.tsfile_manager.add(part, new_res);
-                completed += 1;
+                tasks.push(PendingCompaction {
+                    partition_id: part,
+                    src_paths,
+                    task,
+                });
+            }
+        }
+        tasks
+    }
+
+    /// Phase 3 of 3-phase decoupled compaction: atomically swaps source files for the merged
+    /// TsFile and releases source file pins.
+    pub fn commit_compaction_result(&mut self, done: CompletedCompaction) {
+        for p in &done.src_paths {
+            self.tsfile_manager.unpin_file(p);
+        }
+        self.tsfile_manager.remove_by_paths(&done.src_paths);
+        self.tsfile_manager
+            .add(done.partition_id, done.new_resource);
+    }
+
+    /// Releases source file pins if an off-lock [`PendingCompaction::execute`] fails.
+    pub fn abort_compaction(&mut self, src_paths: &[PathBuf]) {
+        for p in src_paths {
+            self.tsfile_manager.unpin_file(p);
+        }
+    }
+
+    /// Runs one inner-space compaction pass across all time partitions that have at least
+    /// `min_file_num` sequence or unsequence TsFiles, merging up to `max_file_num` files per task.
+    /// Returns the number of compaction tasks executed.
+    pub fn compact_inner_space(
+        &mut self,
+        min_file_num: usize,
+        max_file_num: usize,
+    ) -> Result<usize> {
+        self.compact_inner_space_throttled(min_file_num, max_file_num, None)
+    }
+
+    /// Runs one inner-space compaction pass with optional IO bandwidth rate limiting.
+    pub fn compact_inner_space_throttled(
+        &mut self,
+        min_file_num: usize,
+        max_file_num: usize,
+        rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
+    ) -> Result<usize> {
+        let tasks = self.prepare_inner_compaction_tasks(min_file_num, max_file_num);
+        let mut completed = 0usize;
+        for pending in tasks {
+            let src_paths = pending.src_paths.clone();
+            match pending.execute(rate_limiter) {
+                Ok(done) => {
+                    self.commit_compaction_result(done);
+                    completed += 1;
+                }
+                Err(e) => {
+                    self.abort_compaction(&src_paths);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(completed)
+    }
+
+    /// Runs one cross-space compaction pass across all time partitions, merging unpinned
+    /// unsequence TsFiles into overlapping sequence TsFiles (with optional IO throttling).
+    /// Returns the number of cross-space compaction tasks executed.
+    pub fn compact_cross_space(
+        &mut self,
+        rate_limiter: Option<&crate::compaction_scheduler::CompactionRateLimiter>,
+    ) -> Result<usize> {
+        let tasks = self.prepare_cross_compaction_tasks();
+        let mut completed = 0usize;
+        for pending in tasks {
+            let src_paths = pending.src_paths.clone();
+            match pending.execute(rate_limiter) {
+                Ok(done) => {
+                    self.commit_compaction_result(done);
+                    completed += 1;
+                }
+                Err(e) => {
+                    self.abort_compaction(&src_paths);
+                    return Err(e);
+                }
             }
         }
         Ok(completed)

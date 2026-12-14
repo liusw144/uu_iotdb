@@ -203,3 +203,128 @@ async fn table_provider_chunked_batches_limit_pushdown_and_oom_row_guard() {
         "expected ResourcesExhausted max_scan_rows error, got: {err}"
     );
 }
+
+#[test]
+fn decoupled_three_phase_compaction_allows_concurrent_writes_and_reads_off_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = ClientRpcServer::open(dir.path()).unwrap();
+    let sess = root_session();
+
+    assert_eq!(
+        execute_tree_statement(
+            "CREATE DATABASE root.dc",
+            &sess,
+            &srv.auth,
+            &srv.tree_schema,
+            &srv.storage,
+            &srv.tree_write_config,
+            &srv.tree_last_cache,
+        )
+        .status
+        .code,
+        200
+    );
+
+    // Create 1 seq file + 1 overlapping unseq file.
+    for (t, v) in [(1000_i64, 1.0_f64), (3000, 3.0)] {
+        let sql = format!("INSERT INTO root.dc.d1(timestamp, v) VALUES ({t}, {v:.1})");
+        assert_eq!(
+            execute_tree_statement(
+                &sql,
+                &sess,
+                &srv.auth,
+                &srv.tree_schema,
+                &srv.storage,
+                &srv.tree_write_config,
+                &srv.tree_last_cache,
+            )
+            .status
+            .code,
+            200
+        );
+    }
+    srv.storage.flush_all().unwrap();
+    assert_eq!(
+        execute_tree_statement(
+            "INSERT INTO root.dc.d1(timestamp, v) VALUES (2000, 2.0)",
+            &sess,
+            &srv.auth,
+            &srv.tree_schema,
+            &srv.storage,
+            &srv.tree_write_config,
+            &srv.tree_last_cache,
+        )
+        .status
+        .code,
+        200
+    );
+    srv.storage.flush_all().unwrap();
+
+    // Phase 1: detach & pin cross-space compaction task, then DROP region lock!
+    let reg = srv.storage.get_or_open_tree_region("root.dc").unwrap();
+    let tasks = {
+        let mut g = reg.lock();
+        let t = g.prepare_cross_compaction_tasks();
+        assert_eq!(t.len(), 1);
+        // Second prepare call while pinned MUST NOT pick the same files again.
+        assert!(g.prepare_cross_compaction_tasks().is_empty());
+        t
+    };
+
+    // While compaction is in-flight OFF-LOCK, foreground write (t=4000) & query succeed immediately!
+    assert_eq!(
+        execute_tree_statement(
+            "INSERT INTO root.dc.d1(timestamp, v) VALUES (4000, 4.0)",
+            &sess,
+            &srv.auth,
+            &srv.tree_schema,
+            &srv.storage,
+            &srv.tree_write_config,
+            &srv.tree_last_cache,
+        )
+        .status
+        .code,
+        200
+    );
+    let mid_q = execute_tree_statement(
+        "SELECT v FROM root.dc.d1",
+        &sess,
+        &srv.auth,
+        &srv.tree_schema,
+        &srv.storage,
+        &srv.tree_write_config,
+        &srv.tree_last_cache,
+    );
+    assert_eq!(mid_q.status.code, 200);
+    assert_eq!(
+        TsBlock::deserialize_from_bytes(&mid_q.query_result.unwrap()[0])
+            .unwrap()
+            .position_count(),
+        4
+    );
+
+    // Phase 2 (off-lock disk merge) + Phase 3 (atomic commit & unpin).
+    for pending in tasks {
+        let done = pending.execute(None).unwrap();
+        reg.lock().commit_compaction_result(done);
+    }
+    assert_eq!(reg.lock().tsfile_manager().all_unsequence_files().len(), 0);
+    assert_eq!(reg.lock().tsfile_manager().all_sequence_files().len(), 1);
+
+    let final_q = execute_tree_statement(
+        "SELECT v FROM root.dc.d1",
+        &sess,
+        &srv.auth,
+        &srv.tree_schema,
+        &srv.storage,
+        &srv.tree_write_config,
+        &srv.tree_last_cache,
+    );
+    assert_eq!(final_q.status.code, 200);
+    assert_eq!(
+        TsBlock::deserialize_from_bytes(&final_q.query_result.unwrap()[0])
+            .unwrap()
+            .position_count(),
+        4
+    );
+}

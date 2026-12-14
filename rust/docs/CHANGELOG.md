@@ -8,7 +8,8 @@ All notable changes to **UU-IoTDB** are documented in this file.
 - **Query Timeout & Tree Memory Budget Guard (`iotdb-datanode`)**: Enforced `query_timeout_ms` (`TSStatusCode::QueryTimeout = 720`, cursor expiration in `fetchResultsV2`, `iotdb_rust_timed_out_queries_total` Prometheus metric) and `MemoryManager` response budget checks (`TSStatusCode::QueryExecutionMemoryNotEnough = 719`).
 - **Cluster Ops SQL & Online Region Migration (`iotdb-confignode`, `iotdb-datanode`)**: Added `PartitionManager::migrate_region` and `remove_datanode_and_rebalance` (Raft-persisted online replica rebalancing) plus `SHOW CLUSTER`, `SHOW DATANODES`, and `SHOW REGIONS` SQL.
 - **Official Java JDBC Live CI Smoke Test (`rust/scripts/JdbcSmokeTest.java`, `.github/workflows/rust-ci.yml`)**: Added live official `org.apache.iotdb.jdbc.IoTDBDriver` (`iotdb-jdbc 2.0.12`) verification covering `CREATE DATABASE`, `INSERT`, `executeBatch()`, `ResultSet`, and `DatabaseMetaData.getCatalogs()`.
-- **Production Operations Assets (`rust/deploy/systemd/`, `rust/scripts/soak_monitor.py`)**: Added hardened `systemd` units (`uu-iotdb-datanode.service`, `uu-iotdb-confignode.service`), `logrotate` policy, installer script, and 24h/72h overnight soak CSV sampler.
+- **Production Operations Assets (`rust/deploy/systemd/`, `rust/scripts/soak_monitor.py`)**: Added hardened `systemd` units (`uu-iotdb-datanode.service`, `uu-iotdb-confignode.service`), `logrotate` policy, installer script, and 24h/72h overnight soak CSV sampler (with automatic HTTP/1.1 Keep-Alive rotation reconnect).
+- **3-Phase Lock-Free Decoupled Compaction (`iotdb-storage`, `iotdb-datanode`)**: Refactored Inner-Space and Cross-Space Compaction into `prepare_*_compaction_tasks` (pinning source TsFiles) -> off-lock `PendingCompaction::execute` -> `commit_compaction_result` / `abort_compaction`, eliminating foreground write P99 latency drift during long-term soak compaction.
 
 ## [0.5.0] - 2026-12-14
 
