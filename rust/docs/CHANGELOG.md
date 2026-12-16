@@ -4,6 +4,10 @@ All notable changes to **UU-IoTDB** are documented in this file.
 
 ## [Unreleased]
 
+### Query Engine & Storage I/O
+- **Positional On-Demand TsFile Reader (`tsfile`)**: Replaced whole-file `std::fs::read` in `TsFileSequenceReader::open` with positional random-access I/O (`ByteSource::File` via `FileExt::read_exact_at` / `seek_read`), reading only head/tail magic + `TsFileMetadata` on open and fetching index nodes and target chunks on demand.
+- **Cross-Partition `LIMIT` TsFile Pruning (`iotdb-storage`)**: `SeriesScan::scan_series_with_limit` now scans in-memory MemTables first, orders candidate TsFiles by device start time, and skips opening any TsFile whose `dev_start` is strictly after the `limit`-th earliest distinct timestamp (`EarliestTimestamps`), eliminating multi-partition query latency drift (~8× faster `LIMIT 20` across 8 partitions / 800K points in release benchmarks).
+
 ## [0.5.1] - 2026-12-15
 
 ### Production Governance, Cluster Ops & Long-Soak Hardening

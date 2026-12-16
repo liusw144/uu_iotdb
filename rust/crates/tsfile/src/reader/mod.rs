@@ -16,8 +16,11 @@ pub use aligned::{
 pub use query::{Pagination, QueryStats, SeriesQueryResult};
 pub use table::{DeviceTableModelReader, ResultSetMetadata, TableResultSet, TableRow};
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -328,10 +331,87 @@ impl ChunkReader {
     }
 }
 
+/// Backing byte storage for [`TsFileSequenceReader`].
+///
+/// `File` performs positional reads of only the byte ranges a query actually needs
+/// (metadata index nodes, timeseries metadata, and individual chunks), so opening a
+/// TsFile no longer loads the whole file into memory.
+#[derive(Debug, Clone)]
+enum ByteSource {
+    Memory(Arc<Vec<u8>>),
+    File { file: Arc<File>, len: u64 },
+}
+
+/// Bytes read ahead when decoding a chunk header of unknown length.
+const CHUNK_HEADER_PREFETCH: usize = 4096;
+
+impl ByteSource {
+    fn len(&self) -> u64 {
+        match self {
+            ByteSource::Memory(d) => d.len() as u64,
+            ByteSource::File { len, .. } => *len,
+        }
+    }
+
+    /// Returns bytes `[start, end)`; borrows for in-memory sources, reads for file sources.
+    fn read_range(&self, start: u64, end: u64) -> Result<Cow<'_, [u8]>> {
+        if end < start || end > self.len() {
+            return Err(TsFileError::Corrupted(format!(
+                "invalid TsFile byte range [{start}, {end}) for file len {}",
+                self.len()
+            )));
+        }
+        match self {
+            ByteSource::Memory(d) => Ok(Cow::Borrowed(&d[start as usize..end as usize])),
+            ByteSource::File { file, .. } => {
+                let mut buf = vec![0u8; (end - start) as usize];
+                read_exact_at(file, &mut buf, start)?;
+                Ok(Cow::Owned(buf))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ))
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
+
 /// Sequential / random-access TsFile reader (`TsFileSequenceReader.java`).
 #[derive(Debug, Clone)]
 pub struct TsFileSequenceReader {
-    data: Vec<u8>,
+    data: ByteSource,
     version: u8,
     file_metadata_pos: usize,
     file_metadata_size: usize,
@@ -339,45 +419,63 @@ pub struct TsFileSequenceReader {
 }
 
 impl TsFileSequenceReader {
+    /// Opens a TsFile for random access. Only the head/tail magic and the file metadata
+    /// are read up front; chunks and index nodes are read on demand.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let data = std::fs::read(path)?;
-        Self::from_bytes(data)
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Self::from_source(ByteSource::File {
+            file: Arc::new(file),
+            len,
+        })
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        Self::from_source(ByteSource::Memory(Arc::new(data)))
+    }
+
+    fn from_source(data: ByteSource) -> Result<Self> {
         let magic = TsFileConstant::MAGIC_BYTES;
-        let min_len = magic.len() + 1 + 4 + magic.len();
-        if data.len() < min_len {
+        let mlen = magic.len() as u64;
+        let total = data.len();
+        let min_len = mlen + 1 + 4 + mlen;
+        if total < min_len {
             return Err(TsFileError::Corrupted(format!(
-                "TsFile too small: {} bytes",
-                data.len()
+                "TsFile too small: {total} bytes"
             )));
         }
-        if &data[..magic.len()] != magic {
+        let head = data.read_range(0, mlen + 1)?;
+        if &head[..magic.len()] != magic {
             return Err(TsFileError::Corrupted("invalid TsFile head magic".into()));
         }
-        let version = data[magic.len()];
+        let version = head[magic.len()];
         if !(TsFileConstant::VERSION_NUMBER_V3..=TsFileConstant::VERSION_NUMBER).contains(&version)
         {
             return Err(TsFileError::Corrupted(format!(
                 "unsupported TsFile version: {version}"
             )));
         }
-        let tail_start = data.len() - magic.len();
-        if &data[tail_start..] != magic {
+        let tail_start = total - mlen;
+        let tail = data.read_range(tail_start - 4, total)?;
+        if &tail[4..] != magic {
             return Err(TsFileError::Corrupted("invalid TsFile tail magic".into()));
         }
-        let mut size_slice = &data[tail_start - 4..tail_start];
+        let mut size_slice = &tail[..4];
         let meta_size = read_i32_slice(&mut size_slice)?;
-        if meta_size < 0 || (meta_size as usize) > tail_start - 4 {
+        if meta_size < 0 || (meta_size as u64) > tail_start - 4 {
             return Err(TsFileError::Corrupted(format!(
                 "invalid TsFileMetadata size: {meta_size}"
             )));
         }
         let file_metadata_size = meta_size as usize;
-        let file_metadata_pos = tail_start - 4 - file_metadata_size;
-        let mut meta_slice = &data[file_metadata_pos..file_metadata_pos + file_metadata_size];
+        let file_metadata_pos = (tail_start - 4) as usize - file_metadata_size;
+        let meta_buf = data.read_range(
+            file_metadata_pos as u64,
+            (file_metadata_pos + file_metadata_size) as u64,
+        )?;
+        let mut meta_slice: &[u8] = &meta_buf;
         let file_metadata = TsFileMetadata::deserialize_slice(&mut meta_slice, version, true)?;
+        drop(meta_buf);
 
         Ok(Self {
             data,
@@ -413,14 +511,14 @@ impl TsFileSequenceReader {
         &self.file_metadata.table_schema_map
     }
 
-    fn slice_range(&self, start: i64, end: i64) -> Result<&[u8]> {
-        if start < 0 || end < start || (end as usize) > self.data.len() {
+    fn slice_range(&self, start: i64, end: i64) -> Result<Cow<'_, [u8]>> {
+        if start < 0 || end < start {
             return Err(TsFileError::Corrupted(format!(
                 "invalid TsFile byte range [{start}, {end}) for file len {}",
                 self.data.len()
             )));
         }
-        Ok(&self.data[start as usize..end as usize])
+        self.data.read_range(start as u64, end as u64)
     }
 
     fn read_metadata_index_node(
@@ -429,7 +527,8 @@ impl TsFileSequenceReader {
         end: i64,
         is_device_level: bool,
     ) -> Result<MetadataIndexNode> {
-        let mut slice = self.slice_range(start, end)?;
+        let buf = self.slice_range(start, end)?;
+        let mut slice: &[u8] = &buf;
         MetadataIndexNode::deserialize_slice(&mut slice, is_device_level, self.version)
     }
 
@@ -522,7 +621,8 @@ impl TsFileSequenceReader {
                     self.collect_timeseries_metadata_from_node(&sub, need_chunk_metadata, out)?;
                 }
                 MetadataIndexNodeType::LeafMeasurement => {
-                    let mut sub = self.slice_range(child_start, child_end)?;
+                    let buf = self.slice_range(child_start, child_end)?;
+                    let mut sub: &[u8] = &buf;
                     while !sub.is_empty() {
                         out.push(TimeseriesMetadata::deserialize_slice(
                             &mut sub,
@@ -636,23 +736,52 @@ impl TsFileSequenceReader {
     /// Mirrors `TsFileSequenceReader.readMemChunk(ChunkMetadata)`.
     pub fn read_mem_chunk(&self, chunk_meta: &ChunkMetadata) -> Result<Chunk> {
         let offset = chunk_meta.offset_of_chunk_header;
-        if offset < 0 || (offset as usize) >= self.data.len() {
+        let total = self.data.len();
+        if offset < 0 || (offset as u64) >= total {
             return Err(TsFileError::Corrupted(format!(
                 "invalid chunk offset: {offset}"
             )));
         }
-        let mut slice = &self.data[offset as usize..];
-        let header = ChunkHeader::deserialize_with_marker(&mut slice)?;
+        let offset = offset as u64;
+        let remaining = total - offset;
+
+        // Decode the variable-length chunk header from a bounded prefetch window,
+        // widening to the rest of the file only if the header does not fit.
+        let prefetch_end = offset + remaining.min(CHUNK_HEADER_PREFETCH as u64);
+        let mut window = self.data.read_range(offset, prefetch_end)?;
+        let (header, header_len) = loop {
+            let mut slice: &[u8] = &window;
+            let before = slice.len();
+            match ChunkHeader::deserialize_with_marker(&mut slice) {
+                Ok(h) => break (h, before - slice.len()),
+                Err(e) => {
+                    if window.len() as u64 >= remaining {
+                        return Err(e);
+                    }
+                    window = self.data.read_range(offset, total)?;
+                }
+            }
+        };
+
         let data_size = header.data_size as usize;
-        if slice.len() < data_size {
+        let data_start = offset + header_len as u64;
+        let available = total - data_start;
+        if (data_size as u64) > available {
             return Err(TsFileError::UnexpectedEof {
                 needed: data_size,
-                remaining: slice.len(),
+                remaining: available as usize,
             });
         }
+        let data = if header_len + data_size <= window.len() {
+            window[header_len..header_len + data_size].to_vec()
+        } else {
+            self.data
+                .read_range(data_start, data_start + data_size as u64)?
+                .into_owned()
+        };
         Ok(Chunk {
             header,
-            data: slice[..data_size].to_vec(),
+            data,
             statistics: chunk_meta.statistics.clone(),
             delete_intervals: chunk_meta.delete_intervals.clone(),
         })

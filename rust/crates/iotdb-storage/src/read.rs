@@ -325,8 +325,43 @@ impl SeriesScan {
             return Ok(Vec::new());
         }
         let mut merger = PriorityMergeReader::new();
+        // Smallest distinct timestamps gathered so far (bounded to `limit` entries); used to
+        // skip TsFiles whose earliest point for this device cannot reach the first `limit` rows.
+        let mut earliest = EarliestTimestamps::new(limit);
 
-        // 1. Sequence and unsequence TsFiles.
+        // 1. Active/flushing MemTables (in memory, strictly higher priority than flushed files).
+        //    Scanned first so their timestamps can prune TsFiles below.
+        for (mt_idx, mt) in source.memtables.iter().enumerate() {
+            let mut pts = Vec::new();
+            if let Some(snap) = mt.query_non_aligned(device, measurement, &[]) {
+                for (t, v) in snap.points {
+                    if keep_point(t, &v, time_filter, source.ttl_lower_bound) {
+                        pts.push((t, v));
+                        if limit.is_some_and(|lim| pts.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(asnap) = mt.query_aligned(device, Some(&[measurement]), &[]) {
+                for row in asnap.rows {
+                    if let Some(Some(v)) = row.values.into_iter().next() {
+                        if keep_point(row.time, &v, time_filter, source.ttl_lower_bound) {
+                            pts.push((row.time, v));
+                            if limit.is_some_and(|lim| pts.len() >= lim) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !pts.is_empty() {
+                earliest.extend(pts.iter().map(|(t, _)| *t));
+                merger.add_stream(MergeReaderPriority::new(i64::MAX, mt_idx as i64), pts);
+            }
+        }
+
+        // 2. Sequence and unsequence TsFiles that may hold this device in range.
+        let mut candidates: Vec<(usize, &TsFileResource, i64)> = Vec::new();
         for (idx, res) in source
             .seq_resources
             .iter()
@@ -345,6 +380,21 @@ impl SeriesScan {
                 if !filter_may_match_time_range(f, dev_start, dev_end) {
                     continue;
                 }
+            }
+            candidates.push((idx, *res, dev_start));
+        }
+        if limit.is_some() {
+            // Visit files in ascending start time so later files can be skipped once the
+            // first `limit` timestamps are known to precede them.
+            candidates.sort_by_key(|&(_, _, dev_start)| dev_start);
+        }
+
+        for (idx, res, dev_start) in candidates {
+            // Every point in this file has timestamp >= dev_start. If `limit` distinct
+            // timestamps strictly earlier than dev_start are already known, the file can
+            // neither add nor override any of the first `limit` rows.
+            if earliest.kth_before(dev_start) {
+                continue;
             }
             if !res.tsfile_path.exists() {
                 continue;
@@ -383,36 +433,8 @@ impl SeriesScan {
                 }
             }
             if !pts.is_empty() {
+                earliest.extend(pts.iter().map(|(t, _)| *t));
                 merger.add_stream(file_priority(res, idx as i64), pts);
-            }
-        }
-
-        // 2. Active/flushing MemTables (strictly higher priority than all flushed files).
-        for (mt_idx, mt) in source.memtables.iter().enumerate() {
-            let mut pts = Vec::new();
-            if let Some(snap) = mt.query_non_aligned(device, measurement, &[]) {
-                for (t, v) in snap.points {
-                    if keep_point(t, &v, time_filter, source.ttl_lower_bound) {
-                        pts.push((t, v));
-                        if limit.is_some_and(|lim| pts.len() >= lim) {
-                            break;
-                        }
-                    }
-                }
-            } else if let Some(asnap) = mt.query_aligned(device, Some(&[measurement]), &[]) {
-                for row in asnap.rows {
-                    if let Some(Some(v)) = row.values.into_iter().next() {
-                        if keep_point(row.time, &v, time_filter, source.ttl_lower_bound) {
-                            pts.push((row.time, v));
-                            if limit.is_some_and(|lim| pts.len() >= lim) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if !pts.is_empty() {
-                merger.add_stream(MergeReaderPriority::new(i64::MAX, mt_idx as i64), pts);
             }
         }
 
@@ -447,6 +469,41 @@ impl SeriesScan {
             merger.add_stream(MergeReaderPriority::new(1, col_idx as i64), rows);
         }
         Ok(merger.collect_all())
+    }
+}
+
+/// Tracks the `limit` smallest distinct timestamps seen so far during a `LIMIT` scan.
+struct EarliestTimestamps {
+    limit: Option<usize>,
+    set: std::collections::BTreeSet<i64>,
+}
+
+impl EarliestTimestamps {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            set: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn extend(&mut self, ts: impl Iterator<Item = i64>) {
+        let Some(lim) = self.limit else {
+            return;
+        };
+        for t in ts {
+            self.set.insert(t);
+            if self.set.len() > lim {
+                self.set.pop_last();
+            }
+        }
+    }
+
+    /// True when `limit` distinct timestamps strictly less than `t` are already known.
+    fn kth_before(&self, t: i64) -> bool {
+        match self.limit {
+            Some(lim) if self.set.len() >= lim => self.set.last().is_some_and(|&kth| kth < t),
+            _ => false,
+        }
     }
 }
 
