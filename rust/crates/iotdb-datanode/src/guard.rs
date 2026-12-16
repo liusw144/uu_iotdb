@@ -123,6 +123,23 @@ impl MemoryManager {
         self.rejected_total.load(Ordering::Relaxed)
     }
 
+    /// Updates `peak_bytes` if an external memory consumer (such as buffered MemTables) pushes
+    /// combined memory above the highest watermark seen so far.
+    pub fn observe_external_watermark(&self, live_bytes: u64) {
+        let mut peak = self.peak_bytes.load(Ordering::Relaxed);
+        while live_bytes > peak {
+            match self.peak_bytes.compare_exchange_weak(
+                peak,
+                live_bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+    }
+
     /// Attempts to reserve `bytes` from the global memory pool.
     /// Returns an RAII [`MemoryReservation`] that automatically releases on `Drop`,
     /// or `TSStatusCode::MppMemoryNotEnough (709)` if the budget would be exceeded.

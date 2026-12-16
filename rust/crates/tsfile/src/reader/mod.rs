@@ -565,7 +565,7 @@ impl TsFileSequenceReader {
         Ok(())
     }
 
-    pub(crate) fn is_measurement_root_aligned_pub(&self, start: i64, end: i64) -> Result<bool> {
+    pub fn is_measurement_root_aligned_pub(&self, start: i64, end: i64) -> Result<bool> {
         self.is_measurement_root_aligned(start, end)
     }
 
@@ -641,21 +641,203 @@ impl TsFileSequenceReader {
         Ok(())
     }
 
-    /// Locates the device's measurement root offset `[start, end)` in the metadata index tree.
+    /// Locates the device's measurement root offset `[start, end)` in the metadata index tree
+    /// via $O(\log D)$ B-tree binary search (`MetadataIndexNode::get_device_child_entry`).
     pub fn find_device_measurement_node_range(
         &self,
         device_id: &DeviceID,
     ) -> Result<Option<(i64, i64)>> {
-        let mut raw = Vec::new();
-        for root_node in self.file_metadata.table_metadata_index_node_map.values() {
-            self.collect_devices_from_node(root_node, &mut raw)?;
+        let owned_sa;
+        let target_sa = match device_id {
+            DeviceID::StringArray(sa) => sa,
+            DeviceID::Plain(p) => {
+                owned_sa = p.to_string_array_device_id()?;
+                &owned_sa
+            }
+        };
+
+        // Fast path: check the primary table root matching `device_id.table_name()` (or `""`).
+        let primary_key = device_id.table_name();
+        if let Some(root) = self
+            .file_metadata
+            .get_table_metadata_index_node(primary_key)
+        {
+            if let Some(range) = self.search_device_in_tree(root, target_sa, device_id)? {
+                return Ok(Some(range));
+            }
         }
-        for (dev, start, end) in raw {
-            if &dev == device_id {
-                return Ok(Some((start, end)));
+
+        // Secondary check across any remaining table roots (each is still O(log D)).
+        for (tname, root) in &self.file_metadata.table_metadata_index_node_map {
+            if tname == primary_key || tname.is_empty() && primary_key.is_empty() {
+                continue;
+            }
+            if let Some(range) = self.search_device_in_tree(root, target_sa, device_id)? {
+                return Ok(Some(range));
             }
         }
         Ok(None)
+    }
+
+    fn search_device_in_tree(
+        &self,
+        root: &MetadataIndexNode,
+        target_sa: &crate::device_id::StringArrayDeviceID,
+        raw_device: &DeviceID,
+    ) -> Result<Option<(i64, i64)>> {
+        // Legacy v3 TsFiles store PlainDeviceID keys sorted by Java UTF-16 string order,
+        // which can differ slightly from StringArrayDeviceID segment order on multi-dot paths;
+        // for v3 files fall back to exact node scan.
+        if self.version == TsFileConstant::VERSION_NUMBER_V3 {
+            let mut raw = Vec::new();
+            self.collect_devices_from_node(root, &mut raw)?;
+            for (dev, start, end) in raw {
+                if &dev == raw_device {
+                    return Ok(Some((start, end)));
+                }
+            }
+            return Ok(None);
+        }
+
+        let mut current: std::borrow::Cow<'_, MetadataIndexNode> = std::borrow::Cow::Borrowed(root);
+        loop {
+            match current.node_type {
+                MetadataIndexNodeType::InternalDevice => {
+                    let Some((entry, child_end)) = current.get_device_child_entry(target_sa, false)
+                    else {
+                        return Ok(None);
+                    };
+                    if let MetadataIndexEntry::Device(d) = entry {
+                        if let DeviceID::StringArray(first_sa) = &d.device_id {
+                            if target_sa < first_sa {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    let next = self.read_metadata_index_node(entry.offset(), child_end, true)?;
+                    current = std::borrow::Cow::Owned(next);
+                }
+                MetadataIndexNodeType::LeafDevice => {
+                    let Some((entry, child_end)) = current.get_device_child_entry(target_sa, true)
+                    else {
+                        return Ok(None);
+                    };
+                    return Ok(Some((entry.offset(), child_end)));
+                }
+                _ => {
+                    return Err(TsFileError::Corrupted(format!(
+                        "unexpected node type in device index tree: {:?}",
+                        current.node_type
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Reads the `TimeseriesMetadata` (including `ChunkMetadata` list when `need_chunk_metadata`
+    /// is true) of a single `measurement` under a device's measurement index root `[start, end)`
+    /// via $O(\log M)$ B-tree binary search.
+    pub fn read_single_measurement_from_root(
+        &self,
+        start: i64,
+        end: i64,
+        measurement: &str,
+        need_chunk_metadata: bool,
+    ) -> Result<Option<TimeseriesMetadata>> {
+        let mut current = self.read_metadata_index_node(start, end, false)?;
+        loop {
+            match current.node_type {
+                MetadataIndexNodeType::InternalMeasurement => {
+                    let Some((entry, child_end)) =
+                        current.get_measurement_child_entry(measurement, false)
+                    else {
+                        return Ok(None);
+                    };
+                    if let MetadataIndexEntry::Measurement(m) = entry {
+                        if crate::device_id::compare_java_str(measurement, &m.name)
+                            == std::cmp::Ordering::Less
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    current = self.read_metadata_index_node(entry.offset(), child_end, false)?;
+                }
+                MetadataIndexNodeType::LeafMeasurement => {
+                    let Some((entry, child_end)) =
+                        current.get_measurement_child_entry(measurement, false)
+                    else {
+                        return Ok(None);
+                    };
+                    if let MetadataIndexEntry::Measurement(m) = entry {
+                        if crate::device_id::compare_java_str(measurement, &m.name)
+                            == std::cmp::Ordering::Less
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    let buf = self.slice_range(entry.offset(), child_end)?;
+                    let mut sub: &[u8] = &buf;
+                    let mut merged: Option<TimeseriesMetadata> = None;
+                    while !sub.is_empty() {
+                        let tsm =
+                            TimeseriesMetadata::deserialize_slice(&mut sub, need_chunk_metadata)?;
+                        match crate::device_id::compare_java_str(&tsm.measurement_id, measurement) {
+                            std::cmp::Ordering::Less => continue,
+                            std::cmp::Ordering::Equal => match &mut merged {
+                                None => merged = Some(tsm),
+                                Some(existing) => {
+                                    existing.chunk_metadata_list.extend(tsm.chunk_metadata_list);
+                                }
+                            },
+                            std::cmp::Ordering::Greater => break,
+                        }
+                    }
+                    return Ok(merged);
+                }
+                _ => {
+                    return Err(TsFileError::Corrupted(format!(
+                        "unexpected node type in measurement index tree: {:?}",
+                        current.node_type
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Reads `(time_chunk_metadata, Option<value_chunk_metadata>)` pairs for a single aligned
+    /// `measurement` under `[start, end)` in $O(\log M)$ index lookups without reading unrelated
+    /// value columns.
+    pub fn read_aligned_single_measurement_from_root(
+        &self,
+        start: i64,
+        end: i64,
+        measurement: &str,
+    ) -> Result<Option<(TSDataType, Vec<AlignedChunkMetadata>)>> {
+        let Some(time_tsm) = self.read_single_measurement_from_root(start, end, "", true)? else {
+            return Ok(None);
+        };
+        let Some(val_tsm) =
+            self.read_single_measurement_from_root(start, end, measurement, true)?
+        else {
+            return Ok(None);
+        };
+        let data_type = val_tsm
+            .chunk_metadata_list
+            .first()
+            .map(|c| c.data_type)
+            .unwrap_or(val_tsm.data_type);
+        let mut out = Vec::with_capacity(time_tsm.chunk_metadata_list.len());
+        for (i, time_cm) in time_tsm.chunk_metadata_list.into_iter().enumerate() {
+            let v = val_tsm.chunk_metadata_list.get(i).and_then(|cm| {
+                if cm.statistics.count() == 0 {
+                    None
+                } else {
+                    Some(cm.clone())
+                }
+            });
+            out.push(AlignedChunkMetadata::new(time_cm, vec![v]));
+        }
+        Ok(Some((data_type, out)))
     }
 
     /// Reads all `TimeseriesMetadata` belonging to `device_id`.

@@ -158,8 +158,8 @@ fn execute_last_query(
         let found = if let Some(hit) = cached {
             Some(hit)
         } else {
-            let pts = scan_series(s, plan.time_filter.as_ref(), source)?;
-            if let Some((t, v)) = pts.into_iter().max_by_key(|(t, _)| *t) {
+            let pts = scan_series_desc_limit(s, plan.time_filter.as_ref(), Some(1), source)?;
+            if let Some((t, v)) = pts.into_iter().next() {
                 if let Some(c) = last_cache {
                     c.update(s.info.full_path.clone(), t, v.clone(), s.info.data_type);
                 }
@@ -789,10 +789,30 @@ fn scan_series(
         return Ok(Vec::new());
     };
     let dev_id = DeviceID::from_path_str(&s.device_path)?;
-    let res = region
-        .lock()
-        .query_series(&dev_id, &s.measurement, time_filter);
-    res
+    let snap = {
+        region
+            .lock()
+            .snapshot_series(&dev_id, &s.measurement, time_filter)
+    };
+    snap.scan_asc(time_filter, None)
+}
+
+fn scan_series_desc_limit(
+    s: &ExpandedSeries,
+    time_filter: Option<&tsfile::Filter>,
+    limit: Option<usize>,
+    source: &dyn TreeDataSource,
+) -> Result<Vec<(i64, TsValue)>> {
+    let Some(region) = source.get_region(&s.info.database)? else {
+        return Ok(Vec::new());
+    };
+    let dev_id = DeviceID::from_path_str(&s.device_path)?;
+    let snap = {
+        region
+            .lock()
+            .snapshot_series(&dev_id, &s.measurement, time_filter)
+    };
+    snap.scan_desc(time_filter, limit)
 }
 
 fn parse_duration_or_ms(raw: &str) -> Result<i64> {

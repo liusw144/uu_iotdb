@@ -248,6 +248,9 @@ impl RestServer {
         auth_header: Option<&str>,
         body: &[u8],
     ) -> (u16, &'static str, Value) {
+        self.server
+            .rest_requests_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if method == "GET" && path == "/ping" {
             return (
                 200,
@@ -263,6 +266,12 @@ impl RestServer {
         let (username, password) = match parse_basic_auth(auth_header) {
             Some(pair) => pair,
             None => {
+                self.server.audit.record(
+                    "anonymous",
+                    "REST_AUTH",
+                    path,
+                    TSStatusCode::WrongLoginPassword,
+                );
                 return (
                     401,
                     "Unauthorized",
@@ -274,6 +283,9 @@ impl RestServer {
             }
         };
         if let Err(e) = self.server.auth.authenticate(&username, &password) {
+            self.server
+                .audit
+                .record(&username, "REST_AUTH", path, e.status_code());
             return (
                 401,
                 "Unauthorized",
@@ -284,19 +296,32 @@ impl RestServer {
             );
         }
 
+        let t0 = std::time::Instant::now();
         match (method, path) {
             ("POST", "/rest/v1/nonQuery") | ("POST", "/rest/v2/nonQuery") => {
-                self.handle_tree_non_query(body)
+                let r = self.handle_tree_non_query(body);
+                self.server.write_latency.observe(t0.elapsed());
+                r
             }
-            ("POST", "/rest/v1/query") | ("POST", "/rest/v2/query") => self.handle_tree_query(body),
+            ("POST", "/rest/v1/query") | ("POST", "/rest/v2/query") => {
+                let r = self.handle_tree_query(body);
+                self.server.query_latency.observe(t0.elapsed());
+                r
+            }
             ("POST", "/rest/v1/insertTablet") | ("POST", "/rest/v2/insertTablet") => {
-                self.handle_tree_insert_tablet(body)
+                let r = self.handle_tree_insert_tablet(body);
+                self.server.write_latency.observe(t0.elapsed());
+                r
             }
             ("POST", "/rest/table/v1/nonQuery") => {
-                self.handle_table_sql(&username, &password, body, false)
+                let r = self.handle_table_sql(&username, &password, body, false);
+                self.server.write_latency.observe(t0.elapsed());
+                r
             }
             ("POST", "/rest/table/v1/query") => {
-                self.handle_table_sql(&username, &password, body, true)
+                let r = self.handle_table_sql(&username, &password, body, true);
+                self.server.query_latency.observe(t0.elapsed());
+                r
             }
             _ => (
                 404,

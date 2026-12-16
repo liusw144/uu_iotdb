@@ -607,18 +607,161 @@ impl TsFileResource {
     }
 }
 
+/// Bounded thread-safe LRU cache of open [`tsfile::reader::TsFileSequenceReader`] handles.
+///
+/// Eliminates repeated `File::open` syscalls and footer `TsFileMetadata` deserialization across
+/// queries while ensuring invalidated/compacted/expired TsFiles immediately release their OS file
+/// descriptors.
+#[derive(Debug)]
+pub struct TsFileReaderCache {
+    capacity: usize,
+    inner: parking_lot::Mutex<ReaderCacheInner>,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct ReaderCacheInner {
+    tick: u64,
+    entries: std::collections::HashMap<
+        PathBuf,
+        (u64, std::sync::Arc<tsfile::reader::TsFileSequenceReader>),
+    >,
+}
+
+impl Default for TsFileReaderCache {
+    fn default() -> Self {
+        Self::new(128)
+    }
+}
+
+impl TsFileReaderCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            inner: parking_lot::Mutex::new(ReaderCacheInner::default()),
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn get_or_open(
+        &self,
+        path: &Path,
+    ) -> Result<std::sync::Arc<tsfile::reader::TsFileSequenceReader>> {
+        {
+            let mut guard = self.inner.lock();
+            guard.tick = guard.tick.wrapping_add(1);
+            let now = guard.tick;
+            if let Some((last_used, reader)) = guard.entries.get_mut(path) {
+                *last_used = now;
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(std::sync::Arc::clone(reader));
+            }
+        }
+
+        self.misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let opened = std::sync::Arc::new(tsfile::reader::TsFileSequenceReader::open(path)?);
+        let mut guard = self.inner.lock();
+        guard.tick = guard.tick.wrapping_add(1);
+        let now = guard.tick;
+        if let Some((last_used, existing)) = guard.entries.get_mut(path) {
+            *last_used = now;
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        if guard.entries.len() >= self.capacity {
+            if let Some(lru_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&lru_key);
+            }
+        }
+        guard
+            .entries
+            .insert(path.to_path_buf(), (now, std::sync::Arc::clone(&opened)));
+        Ok(opened)
+    }
+
+    pub fn invalidate(&self, path: &Path) {
+        self.inner.lock().entries.remove(path);
+    }
+
+    pub fn invalidate_many(&self, paths: &[PathBuf]) {
+        let mut guard = self.inner.lock();
+        for p in paths {
+            guard.entries.remove(p);
+        }
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// RAII pin guard releasing pinned TsFile paths automatically when dropped (enabling off-lock
+/// MVCC snapshot reads without re-acquiring the `DataRegion` mutex).
+#[derive(Debug)]
+pub struct PinnedFilesGuard {
+    table: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<PathBuf, usize>>>,
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for PinnedFilesGuard {
+    fn drop(&mut self) {
+        if self.paths.is_empty() {
+            return;
+        }
+        let mut pinned = self.table.lock();
+        for p in &self.paths {
+            if let Some(cnt) = pinned.get_mut(p) {
+                if *cnt <= 1 {
+                    pinned.remove(p);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Manages sequence and unsequence [`TsFileResource`]s partitioned by time partition (`TsFileManager.java`).
 #[derive(Debug, Default)]
 pub struct TsFileManager {
     sequence_files: BTreeMap<i64, Vec<TsFileResource>>,
     unsequence_files: BTreeMap<i64, Vec<TsFileResource>>,
-    /// Reference-counted pinned TsFiles (e.g. active Pipe historical extraction) excluded from Compaction.
-    pinned_files: std::collections::HashMap<PathBuf, usize>,
+    /// Reference-counted pinned TsFiles (active MVCC snapshot queries, off-lock compaction, or Pipe extraction).
+    pinned_files: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<PathBuf, usize>>>,
+    /// Bounded LRU cache of open `TsFileSequenceReader` handles for managed TsFiles.
+    reader_cache: std::sync::Arc<TsFileReaderCache>,
 }
 
 impl TsFileManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn reader_cache(&self) -> &std::sync::Arc<TsFileReaderCache> {
+        &self.reader_cache
     }
 
     pub fn add(&mut self, time_partition: i64, resource: TsFileResource) {
@@ -684,8 +827,10 @@ impl TsFileManager {
             + self.unsequence_files.values().map(Vec::len).sum::<usize>()
     }
 
-    /// Removes managed `TsFileResource` entries whose `tsfile_path` is in `paths`.
+    /// Removes managed `TsFileResource` entries whose `tsfile_path` is in `paths` and evicts
+    /// any cached open file handles from [`TsFileReaderCache`].
     pub fn remove_by_paths(&mut self, paths: &[PathBuf]) {
+        self.reader_cache.invalidate_many(paths);
         for list in self.sequence_files.values_mut() {
             list.retain(|r| !paths.iter().any(|p| p == &r.tsfile_path));
         }
@@ -698,23 +843,39 @@ impl TsFileManager {
 
     /// Upstream `#19508`: Pins a TsFile path (e.g. during Pipe historical TsFile extraction)
     /// so background Compaction will not delete or compact it while it is being read.
-    pub fn pin_file(&mut self, path: PathBuf) {
-        *self.pinned_files.entry(path).or_insert(0) += 1;
+    pub fn pin_file(&self, path: PathBuf) {
+        *self.pinned_files.lock().entry(path).or_insert(0) += 1;
+    }
+
+    /// Pins multiple TsFile paths and returns an RAII [`PinnedFilesGuard`] that automatically
+    /// unpins them on drop without requiring the `DataRegion` mutex.
+    pub fn pin_files_with_guard(&self, paths: Vec<PathBuf>) -> PinnedFilesGuard {
+        if !paths.is_empty() {
+            let mut guard = self.pinned_files.lock();
+            for p in &paths {
+                *guard.entry(p.clone()).or_insert(0) += 1;
+            }
+        }
+        PinnedFilesGuard {
+            table: std::sync::Arc::clone(&self.pinned_files),
+            paths,
+        }
     }
 
     /// Releases one pin reference on `path`.
-    pub fn unpin_file(&mut self, path: &Path) {
-        if let Some(cnt) = self.pinned_files.get_mut(path) {
+    pub fn unpin_file(&self, path: &Path) {
+        let mut pinned = self.pinned_files.lock();
+        if let Some(cnt) = pinned.get_mut(path) {
             if *cnt <= 1 {
-                self.pinned_files.remove(path);
+                pinned.remove(path);
             } else {
                 *cnt -= 1;
             }
         }
     }
 
-    /// Returns `true` if `path` currently has an active pin (must be skipped by Compaction).
+    /// Returns `true` if `path` currently has an active pin (must be skipped by Compaction / TTL).
     pub fn is_pinned(&self, path: &Path) -> bool {
-        self.pinned_files.get(path).copied().unwrap_or(0) > 0
+        self.pinned_files.lock().get(path).copied().unwrap_or(0) > 0
     }
 }

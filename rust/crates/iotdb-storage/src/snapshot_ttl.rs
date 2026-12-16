@@ -68,7 +68,7 @@ impl TTLManager {
     }
 }
 
-/// Removes completely expired TsFiles (`max_end_time < ttl_lower_bound`) from disk for a `DataRegion`.
+/// Removes completely expired unpinned TsFiles (`max_end_time < ttl_lower_bound`) from disk for a `DataRegion`.
 pub fn purge_expired_tsfiles(region: &mut DataRegion, ttl_lower_bound: i64) -> Result<usize> {
     let mut expired_paths: Vec<PathBuf> = Vec::new();
     for res in region
@@ -77,18 +77,21 @@ pub fn purge_expired_tsfiles(region: &mut DataRegion, ttl_lower_bound: i64) -> R
         .into_iter()
         .chain(region.tsfile_manager().all_unsequence_files())
     {
-        if res.max_end_time() < ttl_lower_bound {
+        if res.max_end_time() < ttl_lower_bound
+            && !region.tsfile_manager().is_pinned(&res.tsfile_path)
+        {
             expired_paths.push(res.tsfile_path.clone());
         }
+    }
+    if !expired_paths.is_empty() {
+        // Evict cached reader file handles BEFORE unlinking files on disk (critical on Windows).
+        region.tsfile_manager_mut().remove_by_paths(&expired_paths);
     }
     for path in &expired_paths {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(format!("{}.resource", path.to_string_lossy()));
         let _ = fs::remove_file(format!("{}.mods2", path.to_string_lossy()));
         let _ = fs::remove_file(format!("{}.mods", path.to_string_lossy()));
-    }
-    if !expired_paths.is_empty() {
-        region.tsfile_manager_mut().remove_by_paths(&expired_paths);
     }
     Ok(expired_paths.len())
 }

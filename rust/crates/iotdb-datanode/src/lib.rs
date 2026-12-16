@@ -38,7 +38,7 @@ pub use guard::{
 pub use load_export::{
     export_tree_to_csv, import_tree_from_csv, load_tsfile_into_tree, LoadTsFileReport,
 };
-pub use metrics::MetricsRegistry;
+pub use metrics::{LatencyHistogram, MetricsRegistry, LATENCY_BUCKET_BOUNDS_SECS};
 pub use mqtt::{JsonPayloadFormatter, MqttBrokerServer, MqttMessage, PayloadFormatter};
 pub use query_manager::{ActiveQueryInfo, QueryManager};
 pub use rest::RestServer;

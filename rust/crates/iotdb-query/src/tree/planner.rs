@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
 use iotdb_schema::{SchemaRegion, TimeseriesSchemaInfo};
 use iotdb_sql::{parse_tree_sql, TreeSelectStatement, TreeStatement};
-use iotdb_storage::DataRegion;
+use iotdb_storage::{DataRegion, SeriesAggOp};
 use parking_lot::Mutex;
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
@@ -78,6 +78,18 @@ impl AggFunc {
             Self::Count => TSDataType::Int64,
             Self::Sum | Self::Avg => TSDataType::Double,
             Self::MinValue | Self::MaxValue | Self::FirstValue | Self::LastValue => input,
+        }
+    }
+
+    pub fn to_storage_op(&self) -> SeriesAggOp {
+        match self {
+            Self::Count => SeriesAggOp::Count,
+            Self::Sum => SeriesAggOp::Sum,
+            Self::Avg => SeriesAggOp::Avg,
+            Self::MinValue => SeriesAggOp::MinValue,
+            Self::MaxValue => SeriesAggOp::MaxValue,
+            Self::FirstValue => SeriesAggOp::FirstValue,
+            Self::LastValue => SeriesAggOp::LastValue,
         }
     }
 }
@@ -254,28 +266,53 @@ pub fn execute_tree_plan(
     }
 }
 
-fn scan_series(
-    s: &ExpandedSeries,
-    time_filter: Option<&Filter>,
-    source: &dyn TreeDataSource,
-) -> Result<Vec<(i64, TsValue)>> {
-    scan_series_with_limit(s, time_filter, None, source)
-}
-
-fn scan_series_with_limit(
+fn scan_series_directional(
     s: &ExpandedSeries,
     time_filter: Option<&Filter>,
     limit: Option<usize>,
+    descending: bool,
     source: &dyn TreeDataSource,
 ) -> Result<Vec<(i64, TsValue)>> {
     let Some(region) = source.get_region(&s.info.database)? else {
         return Ok(Vec::new());
     };
     let dev_id = DeviceID::from_path_str(&s.device_path)?;
-    let res = region
-        .lock()
-        .query_series_with_limit(&dev_id, &s.measurement, time_filter, limit);
-    res
+    // Capture MVCC snapshot under lock in microseconds, then drop the region mutex immediately
+    // so all TsFile disk I/O and decompression execute completely off-lock.
+    let snap = {
+        region
+            .lock()
+            .snapshot_series(&dev_id, &s.measurement, time_filter)
+    };
+    if descending {
+        snap.scan_desc(time_filter, limit)
+    } else {
+        snap.scan_asc(time_filter, limit)
+    }
+}
+
+fn aggregate_series_pushdown(
+    s: &ExpandedSeries,
+    agg: &AggFunc,
+    time_filter: Option<&Filter>,
+    source: &dyn TreeDataSource,
+) -> Result<Option<TsValue>> {
+    let Some(region) = source.get_region(&s.info.database)? else {
+        return Ok(if *agg == AggFunc::Count {
+            Some(TsValue::Int64(0))
+        } else {
+            None
+        });
+    };
+    let dev_id = DeviceID::from_path_str(&s.device_path)?;
+    let snap = {
+        region
+            .lock()
+            .snapshot_series(&dev_id, &s.measurement, time_filter)
+    };
+    Ok(snap
+        .aggregate(s.info.data_type, agg.to_storage_op(), time_filter)?
+        .value)
 }
 
 fn execute_align_by_time_raw(
@@ -287,9 +324,9 @@ fn execute_align_by_time_raw(
         col_defs.push((s.output_name.clone(), s.info.data_type));
     }
 
-    // Push `offset + limit` down to storage-level SeriesScan when ordering is ascending
-    // and there are no residual value predicates.
-    let pushdown_limit = if !plan.order_time_desc && plan.value_predicates.is_empty() {
+    // Push `offset + limit` down to storage-level SeriesScan for both ASC and ORDER BY TIME DESC
+    // whenever there are no residual cross-column value predicates.
+    let pushdown_limit = if plan.value_predicates.is_empty() {
         plan.limit.map(|lim| plan.offset.saturating_add(lim))
     } else {
         None
@@ -299,7 +336,13 @@ fn execute_align_by_time_raw(
     let mut timeline: BTreeMap<i64, Vec<Option<TsValue>>> = BTreeMap::new();
     let num_series = plan.series.len();
     for (col_idx, s) in plan.series.iter().enumerate() {
-        let pts = scan_series_with_limit(s, plan.time_filter.as_ref(), pushdown_limit, source)?;
+        let pts = scan_series_directional(
+            s,
+            plan.time_filter.as_ref(),
+            pushdown_limit,
+            plan.order_time_desc,
+            source,
+        )?;
         for (ts, val) in pts {
             let row = timeline.entry(ts).or_insert_with(|| vec![None; num_series]);
             row[col_idx] = Some(val);
@@ -307,18 +350,26 @@ fn execute_align_by_time_raw(
     }
 
     let mut rows: Vec<Vec<Option<TsValue>>> = Vec::with_capacity(timeline.len());
-    for (ts, vals) in timeline {
-        if !eval_value_predicates(&plan.value_predicates, &plan.series, &vals, None) {
-            continue;
-        }
-        let mut full_row = Vec::with_capacity(num_series + 1);
-        full_row.push(Some(TsValue::Timestamp(ts)));
-        full_row.extend(vals);
-        rows.push(full_row);
-    }
-
     if plan.order_time_desc {
-        rows.reverse();
+        for (ts, vals) in timeline.into_iter().rev() {
+            if !eval_value_predicates(&plan.value_predicates, &plan.series, &vals, None) {
+                continue;
+            }
+            let mut full_row = Vec::with_capacity(num_series + 1);
+            full_row.push(Some(TsValue::Timestamp(ts)));
+            full_row.extend(vals);
+            rows.push(full_row);
+        }
+    } else {
+        for (ts, vals) in timeline {
+            if !eval_value_predicates(&plan.value_predicates, &plan.series, &vals, None) {
+                continue;
+            }
+            let mut full_row = Vec::with_capacity(num_series + 1);
+            full_row.push(Some(TsValue::Timestamp(ts)));
+            full_row.extend(vals);
+            rows.push(full_row);
+        }
     }
 
     apply_limit_offset(&mut rows, plan.offset, plan.limit);
@@ -335,8 +386,17 @@ fn execute_align_by_time_agg(
     for s in &plan.series {
         let agg = s.agg.as_ref().unwrap_or(&AggFunc::Count);
         col_defs.push((s.output_name.clone(), agg.result_type(s.info.data_type)));
-        let pts = scan_series(s, plan.time_filter.as_ref(), source)?;
-        agg_row.push(compute_agg(agg, &pts));
+        if plan.value_predicates.is_empty() {
+            agg_row.push(aggregate_series_pushdown(
+                s,
+                agg,
+                plan.time_filter.as_ref(),
+                source,
+            )?);
+        } else {
+            let pts = scan_series_directional(s, plan.time_filter.as_ref(), None, false, source)?;
+            agg_row.push(compute_agg(agg, &pts));
+        }
     }
 
     let rows = if col_defs.is_empty() {
@@ -375,7 +435,7 @@ fn execute_align_by_device_raw(
         device_keys.reverse();
     }
 
-    let target_total = if !plan.order_time_desc && plan.value_predicates.is_empty() {
+    let target_total = if plan.value_predicates.is_empty() {
         plan.limit.map(|lim| plan.offset.saturating_add(lim))
     } else {
         None
@@ -392,7 +452,13 @@ fn execute_align_by_device_raw(
         let mut dev_timeline: BTreeMap<i64, Vec<Option<TsValue>>> = BTreeMap::new();
         for s in dev_series {
             let col_idx = meas_index[&s.output_name];
-            let pts = scan_series_with_limit(s, plan.time_filter.as_ref(), dev_limit, source)?;
+            let pts = scan_series_directional(
+                s,
+                plan.time_filter.as_ref(),
+                dev_limit,
+                plan.order_time_desc,
+                source,
+            )?;
             for (ts, val) in pts {
                 let row = dev_timeline
                     .entry(ts)
@@ -401,18 +467,28 @@ fn execute_align_by_device_raw(
             }
         }
         let mut dev_rows = Vec::with_capacity(dev_timeline.len());
-        for (ts, vals) in dev_timeline {
-            if !eval_value_predicates_by_name(&plan.value_predicates, &meas_index, &vals) {
-                continue;
-            }
-            let mut full_row = Vec::with_capacity(num_meas + 2);
-            full_row.push(Some(TsValue::Timestamp(ts)));
-            full_row.push(Some(TsValue::Text(Binary::from_str_utf8(&dev))));
-            full_row.extend(vals);
-            dev_rows.push(full_row);
-        }
         if plan.order_time_desc {
-            dev_rows.reverse();
+            for (ts, vals) in dev_timeline.into_iter().rev() {
+                if !eval_value_predicates_by_name(&plan.value_predicates, &meas_index, &vals) {
+                    continue;
+                }
+                let mut full_row = Vec::with_capacity(num_meas + 2);
+                full_row.push(Some(TsValue::Timestamp(ts)));
+                full_row.push(Some(TsValue::Text(Binary::from_str_utf8(&dev))));
+                full_row.extend(vals);
+                dev_rows.push(full_row);
+            }
+        } else {
+            for (ts, vals) in dev_timeline {
+                if !eval_value_predicates_by_name(&plan.value_predicates, &meas_index, &vals) {
+                    continue;
+                }
+                let mut full_row = Vec::with_capacity(num_meas + 2);
+                full_row.push(Some(TsValue::Timestamp(ts)));
+                full_row.push(Some(TsValue::Text(Binary::from_str_utf8(&dev))));
+                full_row.extend(vals);
+                dev_rows.push(full_row);
+            }
         }
         rows.extend(dev_rows);
     }
@@ -445,14 +521,29 @@ fn execute_align_by_device_agg(
     let mut col_defs = vec![("Device".to_string(), TSDataType::Text)];
     col_defs.extend(col_order.iter().cloned());
 
+    let mut device_keys: Vec<String> = by_device.keys().cloned().collect();
+    if plan.order_device_desc {
+        device_keys.reverse();
+    }
+    let target_devices = plan.limit.map(|lim| plan.offset.saturating_add(lim));
+
     let mut rows = Vec::new();
-    for (dev, dev_series) in by_device {
+    for dev in device_keys {
+        if target_devices.is_some_and(|tot| rows.len() >= tot) {
+            break;
+        }
+        let dev_series = &by_device[&dev];
         let mut vals = vec![None; col_order.len()];
         for s in dev_series {
             let idx = col_index[&s.output_name];
             let agg = s.agg.as_ref().unwrap_or(&AggFunc::Count);
-            let pts = scan_series(s, plan.time_filter.as_ref(), source)?;
-            vals[idx] = compute_agg(agg, &pts);
+            if plan.value_predicates.is_empty() {
+                vals[idx] = aggregate_series_pushdown(s, agg, plan.time_filter.as_ref(), source)?;
+            } else {
+                let pts =
+                    scan_series_directional(s, plan.time_filter.as_ref(), None, false, source)?;
+                vals[idx] = compute_agg(agg, &pts);
+            }
         }
         let mut row = Vec::with_capacity(col_order.len() + 1);
         row.push(Some(TsValue::Text(Binary::from_str_utf8(&dev))));

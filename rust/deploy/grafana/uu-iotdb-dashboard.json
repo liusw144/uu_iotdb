@@ -68,10 +68,14 @@
     },
     {
       "id": 7,
-      "title": "RPC Request Rate (req/s)",
+      "title": "Protocol Request Rate (RPC / REST / MQTT)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
-      "targets": [{ "expr": "rate(iotdb_rust_rpc_requests_total[1m])", "legendFormat": "RPC req/s ({{instance}})" }],
+      "targets": [
+        { "expr": "rate(iotdb_rust_rpc_requests_total[1m])", "legendFormat": "Thrift RPC req/s ({{instance}})" },
+        { "expr": "rate(iotdb_rust_rest_requests_total[1m])", "legendFormat": "OpenAPI REST req/s ({{instance}})" },
+        { "expr": "rate(iotdb_rust_mqtt_messages_total[1m])", "legendFormat": "MQTT msg/s ({{instance}})" }
+      ],
       "fieldConfig": { "defaults": { "unit": "reqps" } }
     },
     {
@@ -109,6 +113,30 @@
         { "expr": "increase(iotdb_rust_memory_rejected_total[5m])", "legendFormat": "OOM Rejections / 5m" },
         { "expr": "increase(iotdb_rust_audit_auth_failures_total[5m])", "legendFormat": "Auth Failures / 5m" }
       ]
+    },
+    {
+      "id": 11,
+      "title": "Write Latency Percentiles (P50 / P95 / P99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(iotdb_rust_write_duration_seconds_bucket[1m])) by (le, instance))", "legendFormat": "Write P50 ({{instance}})" },
+        { "expr": "histogram_quantile(0.95, sum(rate(iotdb_rust_write_duration_seconds_bucket[1m])) by (le, instance))", "legendFormat": "Write P95 ({{instance}})" },
+        { "expr": "histogram_quantile(0.99, sum(rate(iotdb_rust_write_duration_seconds_bucket[1m])) by (le, instance))", "legendFormat": "Write P99 ({{instance}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 12,
+      "title": "Query Latency Percentiles (P50 / P95 / P99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(iotdb_rust_query_duration_seconds_bucket[1m])) by (le, instance))", "legendFormat": "Query P50 ({{instance}})" },
+        { "expr": "histogram_quantile(0.95, sum(rate(iotdb_rust_query_duration_seconds_bucket[1m])) by (le, instance))", "legendFormat": "Query P95 ({{instance}})" },
+        { "expr": "histogram_quantile(0.99, sum(rate(iotdb_rust_query_duration_seconds_bucket[1m])) by (le, instance))", "legendFormat": "Query P99 ({{instance}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
     }
   ],
   "refresh": "10s",

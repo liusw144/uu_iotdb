@@ -249,43 +249,54 @@ impl TableProvider for IoTDBTableProvider {
         // Only apply early-stop LIMIT pushdown when there are no residual unpushed filters.
         let early_limit = if filters.is_empty() { limit } else { None };
 
-        // 4. Scan DataRegion per surviving device and assemble rows with OOM row guard.
+        // 4. Scan DataRegion per surviving device using off-lock MVCC series snapshots and
+        //    assemble rows with OOM row guard.
         let mut out_rows: Vec<(i64, &QueryDeviceSpec, HashMap<String, TsValue>)> = Vec::new();
-        {
-            let region = self.region.lock();
-            'dev_loop: for dev in pruned_devices {
-                let remaining_limit = early_limit.map(|lim| lim.saturating_sub(out_rows.len()));
-                if remaining_limit == Some(0) {
-                    break 'dev_loop;
-                }
-                let mut by_ts: BTreeMap<i64, HashMap<String, TsValue>> = BTreeMap::new();
-                for fcol in &fields_to_scan {
-                    let pts = region
-                        .query_series_with_limit(
-                            &dev.device_id,
-                            &fcol.name,
-                            time_filter.as_ref(),
-                            remaining_limit,
+        'dev_loop: for dev in pruned_devices {
+            let remaining_limit = early_limit.map(|lim| lim.saturating_sub(out_rows.len()));
+            if remaining_limit == Some(0) {
+                break 'dev_loop;
+            }
+            // Capture pinned MVCC snapshots under lock in microseconds, then drop the mutex
+            // before executing any TsFile disk I/O.
+            let snapshots: Vec<(&str, iotdb_storage::RegionSeriesSnapshot)> = {
+                let region = self.region.lock();
+                fields_to_scan
+                    .iter()
+                    .map(|fcol| {
+                        (
+                            fcol.name.as_str(),
+                            region.snapshot_series(
+                                &dev.device_id,
+                                &fcol.name,
+                                time_filter.as_ref(),
+                            ),
                         )
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    for (ts, val) in pts {
-                        by_ts.entry(ts).or_default().insert(fcol.name.clone(), val);
+                    })
+                    .collect()
+            };
+            let mut by_ts: BTreeMap<i64, HashMap<String, TsValue>> = BTreeMap::new();
+            for (fname, snap) in snapshots {
+                let pts = snap
+                    .scan_asc(time_filter.as_ref(), remaining_limit)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                for (ts, val) in pts {
+                    by_ts.entry(ts).or_default().insert(fname.to_string(), val);
+                }
+            }
+            for (ts, field_map) in by_ts {
+                out_rows.push((ts, dev, field_map));
+                if let Some(cap) = self.max_scan_rows {
+                    if out_rows.len() > cap {
+                        return Err(DataFusionError::ResourcesExhausted(format!(
+                            "table '{}' scan exceeded max_scan_rows limit ({cap})",
+                            self.table_name
+                        )));
                     }
                 }
-                for (ts, field_map) in by_ts {
-                    out_rows.push((ts, dev, field_map));
-                    if let Some(cap) = self.max_scan_rows {
-                        if out_rows.len() > cap {
-                            return Err(DataFusionError::ResourcesExhausted(format!(
-                                "table '{}' scan exceeded max_scan_rows limit ({cap})",
-                                self.table_name
-                            )));
-                        }
-                    }
-                    if let Some(lim) = early_limit {
-                        if out_rows.len() >= lim {
-                            break 'dev_loop;
-                        }
+                if let Some(lim) = early_limit {
+                    if out_rows.len() >= lim {
+                        break 'dev_loop;
                     }
                 }
             }

@@ -22,7 +22,7 @@ pub use compaction_scheduler::{
 };
 pub use data_region::{
     dump_database_storage, CompletedCompaction, CompletedFlush, DataRegion, DataRegionConfig,
-    PendingCompaction, PendingFlushTask,
+    PendingCompaction, PendingFlushTask, RegionSeriesSnapshot,
 };
 pub use flush::{
     parse_ratio_filename, CompressionRatio, FlushStats, MemTableFlushTask, TsFileProcessor,
@@ -37,15 +37,16 @@ pub use modification::{
     ModificationFile, TagPredicate,
 };
 pub use read::{
-    AlignedPriorityMergeReader, MergeReaderPriority, PriorityMergeReader, QueryDataSource,
-    SeriesScan,
+    AlignedPriorityMergeReader, DescPriorityMergeReader, MergeReaderPriority, PriorityMergeReader,
+    QueryDataSource, SeriesAggOp, SeriesAggResult, SeriesScan, StreamingAlignedDeviceMerger,
+    StreamingSeriesMerger,
 };
 pub use snapshot_ttl::{
     purge_expired_tsfiles, SnapshotLoader, SnapshotSummary, SnapshotTaker, TTLManager,
     INFINITE_TTL, SNAPSHOT_LOG_FILENAME,
 };
 pub use tsfile_resource::{
-    ArrayDeviceTimeIndex, FileTimeIndex, ProgressIndex, TsFileManager, TsFileName, TsFileResource,
-    TsFileResourceStatus,
+    ArrayDeviceTimeIndex, FileTimeIndex, PinnedFilesGuard, ProgressIndex, TsFileManager,
+    TsFileName, TsFileReaderCache, TsFileResource, TsFileResourceStatus,
 };
 pub use tvlist::{AlignedRow, AlignedTVList, TVList};

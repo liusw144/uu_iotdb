@@ -1602,6 +1602,90 @@ impl Statistics {
         }
     }
 
+    /// Returns the first value recorded in this statistics block as a [`crate::reader::TsValue`],
+    /// or `None` if empty or unsupported (`Blob`/`Object`/`Time`).
+    pub fn first_ts_value(&self) -> Option<crate::reader::TsValue> {
+        use crate::reader::TsValue;
+        if self.is_empty() || self.count() <= 0 {
+            return None;
+        }
+        match self {
+            Self::Boolean(s) => Some(TsValue::Boolean(s.first_value())),
+            Self::Int32(s) => Some(TsValue::Int32(s.first_value)),
+            Self::Date(s) => Some(TsValue::Date(s.first_value)),
+            Self::Int64(s) => Some(TsValue::Int64(s.first_value)),
+            Self::Timestamp(s) => Some(TsValue::Timestamp(s.first_value)),
+            Self::Float(s) => Some(TsValue::Float(s.first_value)),
+            Self::Double(s) => Some(TsValue::Double(s.first_value)),
+            Self::Text(s) => Some(TsValue::Text(s.first_value().clone())),
+            Self::String(s) => Some(TsValue::String(s.first_value().clone())),
+            Self::Blob(_) | Self::Object(_) | Self::Time(_) => None,
+        }
+    }
+
+    /// Returns the last value recorded in this statistics block as a [`crate::reader::TsValue`],
+    /// or `None` if empty or unsupported (`Blob`/`Object`/`Time`).
+    pub fn last_ts_value(&self) -> Option<crate::reader::TsValue> {
+        use crate::reader::TsValue;
+        if self.is_empty() || self.count() <= 0 {
+            return None;
+        }
+        match self {
+            Self::Boolean(s) => Some(TsValue::Boolean(s.last_value())),
+            Self::Int32(s) => Some(TsValue::Int32(s.last_value)),
+            Self::Date(s) => Some(TsValue::Date(s.last_value)),
+            Self::Int64(s) => Some(TsValue::Int64(s.last_value)),
+            Self::Timestamp(s) => Some(TsValue::Timestamp(s.last_value)),
+            Self::Float(s) => Some(TsValue::Float(s.last_value)),
+            Self::Double(s) => Some(TsValue::Double(s.last_value)),
+            Self::Text(s) => Some(TsValue::Text(s.last_value().clone())),
+            Self::String(s) => Some(TsValue::String(s.last_value().clone())),
+            Self::Blob(_) | Self::Object(_) | Self::Time(_) => None,
+        }
+    }
+
+    /// Returns the minimum value recorded in this statistics block as a [`crate::reader::TsValue`],
+    /// or `None` if empty or the type does not store min/max (`Text`/`Blob`/`Object`/`Time`).
+    pub fn min_ts_value(&self) -> Option<crate::reader::TsValue> {
+        use crate::reader::TsValue;
+        if self.is_empty() || self.count() <= 0 {
+            return None;
+        }
+        match self {
+            Self::Boolean(s) => Some(TsValue::Boolean(
+                s.sum_long_value() == s.header.count as i64,
+            )),
+            Self::Int32(s) => Some(TsValue::Int32(s.min_value)),
+            Self::Date(s) => Some(TsValue::Date(s.min_value)),
+            Self::Int64(s) => Some(TsValue::Int64(s.min_value)),
+            Self::Timestamp(s) => Some(TsValue::Timestamp(s.min_value)),
+            Self::Float(s) => Some(TsValue::Float(s.min_value)),
+            Self::Double(s) => Some(TsValue::Double(s.min_value)),
+            Self::String(s) => Some(TsValue::String(s.min_value().clone())),
+            Self::Text(_) | Self::Blob(_) | Self::Object(_) | Self::Time(_) => None,
+        }
+    }
+
+    /// Returns the maximum value recorded in this statistics block as a [`crate::reader::TsValue`],
+    /// or `None` if empty or the type does not store min/max (`Text`/`Blob`/`Object`/`Time`).
+    pub fn max_ts_value(&self) -> Option<crate::reader::TsValue> {
+        use crate::reader::TsValue;
+        if self.is_empty() || self.count() <= 0 {
+            return None;
+        }
+        match self {
+            Self::Boolean(s) => Some(TsValue::Boolean(s.sum_long_value() > 0)),
+            Self::Int32(s) => Some(TsValue::Int32(s.max_value)),
+            Self::Date(s) => Some(TsValue::Date(s.max_value)),
+            Self::Int64(s) => Some(TsValue::Int64(s.max_value)),
+            Self::Timestamp(s) => Some(TsValue::Timestamp(s.max_value)),
+            Self::Float(s) => Some(TsValue::Float(s.max_value)),
+            Self::Double(s) => Some(TsValue::Double(s.max_value)),
+            Self::String(s) => Some(TsValue::String(s.max_value().clone())),
+            Self::Text(_) | Self::Blob(_) | Self::Object(_) | Self::Time(_) => None,
+        }
+    }
+
     pub fn update_time(&mut self, time: i64) {
         match self {
             Self::Time(s) => s.update(time),

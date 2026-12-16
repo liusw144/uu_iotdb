@@ -37,6 +37,7 @@ use crate::auth::{Authorizer, SystemPrivilege};
 use crate::catalog::Catalog;
 use crate::executor::execute_statement;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
+use crate::metrics::LatencyHistogram;
 use crate::query_manager::QueryManager;
 use crate::session::{SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
@@ -73,6 +74,10 @@ pub struct ClientRpcServer {
     pub disk_monitor: Arc<DiskWatermarkMonitor>,
     pub query_manager: Arc<QueryManager>,
     pub rpc_requests_total: Arc<AtomicU64>,
+    pub rest_requests_total: Arc<AtomicU64>,
+    pub mqtt_messages_total: Arc<AtomicU64>,
+    pub write_latency: Arc<LatencyHistogram>,
+    pub query_latency: Arc<LatencyHistogram>,
     pub active_connections: Arc<AtomicU64>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
     idle_timeout: Duration,
@@ -149,6 +154,10 @@ impl ClientRpcServer {
             disk_monitor: Arc::new(disk_monitor),
             query_manager: Arc::new(QueryManager::default()),
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
+            rest_requests_total: Arc::new(AtomicU64::new(0)),
+            mqtt_messages_total: Arc::new(AtomicU64::new(0)),
+            write_latency: Arc::new(LatencyHistogram::new()),
+            query_latency: Arc::new(LatencyHistogram::new()),
             active_connections: Arc::new(AtomicU64::new(0)),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
             idle_timeout,
@@ -891,6 +900,11 @@ impl ClientRpcServer {
         };
 
         let elapsed = started.elapsed();
+        if resp.query_result.is_some() || resp.columns.is_some() {
+            self.query_latency.observe(elapsed);
+        } else {
+            self.write_latency.observe(elapsed);
+        }
         self.query_manager
             .observe_latency(&username, &req.statement, elapsed);
         if let Err(e) = self
@@ -1038,6 +1052,7 @@ impl ClientRpcServer {
     }
 
     fn handle_insert_tablet(&self, req: TsInsertTabletReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
         let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
@@ -1056,6 +1071,7 @@ impl ClientRpcServer {
         } else {
             handle_insert_tablet_rpc(&req, &session, &self.catalog, &self.storage)
         };
+        self.write_latency.observe(t0.elapsed());
         match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
@@ -1063,54 +1079,63 @@ impl ClientRpcServer {
     }
 
     fn handle_insert_tablets(&self, req: TsInsertTabletsReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
         if self.sessions.get_session(req.session_id).is_none() {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
         }
-        match execute_tree_insert_tablets(
+        let res = execute_tree_insert_tablets(
             &req,
             &self.tree_schema,
             &self.storage,
             &self.tree_write_config,
-        ) {
+        );
+        self.write_latency.observe(t0.elapsed());
+        match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }
     }
 
     fn handle_insert_record(&self, req: TsInsertRecordReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
         if self.sessions.get_session(req.session_id).is_none() {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
         }
-        match execute_tree_insert_record(
+        let res = execute_tree_insert_record(
             &req,
             &self.tree_schema,
             &self.storage,
             &self.tree_write_config,
-        ) {
+        );
+        self.write_latency.observe(t0.elapsed());
+        match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }
     }
 
     fn handle_insert_records(&self, req: TsInsertRecordsReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
         if self.sessions.get_session(req.session_id).is_none() {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
         }
-        match execute_tree_insert_records(
+        let res = execute_tree_insert_records(
             &req,
             &self.tree_schema,
             &self.storage,
             &self.tree_write_config,
-        ) {
+        );
+        self.write_latency.observe(t0.elapsed());
+        match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }

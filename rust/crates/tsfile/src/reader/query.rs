@@ -103,12 +103,14 @@ impl TsFileSequenceReader {
         let max_rows = pagination.limit;
 
         if !is_aligned {
-            let cm_map = self.read_chunk_metadata_in_device(device_id)?;
-            let cms = cm_map.get(measurement).ok_or_else(|| {
-                TsFileError::InvalidArgument(format!(
-                    "measurement '{measurement}' not found in device '{device_id}'"
-                ))
-            })?;
+            let tsm = self
+                .read_single_measurement_from_root(start, end, measurement, true)?
+                .ok_or_else(|| {
+                    TsFileError::InvalidArgument(format!(
+                        "measurement '{measurement}' not found in device '{device_id}'"
+                    ))
+                })?;
+            let cms = &tsm.chunk_metadata_list;
             let data_type = cms
                 .first()
                 .map(|c| c.data_type)
@@ -160,25 +162,13 @@ impl TsFileSequenceReader {
                 stats,
             })
         } else {
-            let aligned_cms = self.get_aligned_chunk_metadata(device_id, false)?;
-            // Find the target measurement index and data type across aligned chunks.
-            let mut target_type: Option<TSDataType> = None;
-            for acm in &aligned_cms {
-                for vcm in acm.value_chunk_metadata_list.iter().flatten() {
-                    if vcm.measurement_uid == measurement {
-                        target_type = Some(vcm.data_type);
-                        break;
-                    }
-                }
-                if target_type.is_some() {
-                    break;
-                }
-            }
-            let data_type = target_type.ok_or_else(|| {
-                TsFileError::InvalidArgument(format!(
-                    "aligned measurement '{measurement}' not found in device '{device_id}'"
-                ))
-            })?;
+            let (data_type, aligned_cms) = self
+                .read_aligned_single_measurement_from_root(start, end, measurement)?
+                .ok_or_else(|| {
+                    TsFileError::InvalidArgument(format!(
+                        "aligned measurement '{measurement}' not found in device '{device_id}'"
+                    ))
+                })?;
 
             'aligned_chunks: for acm in &aligned_cms {
                 let target_vcm = acm
@@ -252,6 +242,242 @@ impl TsFileSequenceReader {
                 stats,
             })
         }
+    }
+
+    /// Queries a single `(device, measurement)` series in **strictly descending** timestamp order
+    /// (`ORDER BY TIME DESC`), scanning chunks and pages from newest to oldest and stopping early
+    /// as soon as `pagination.offset + pagination.limit` matching points have been produced.
+    pub fn query_series_desc(
+        &self,
+        device_id: &DeviceID,
+        measurement: &str,
+        filter: Option<&Filter>,
+        pagination: Pagination,
+    ) -> Result<SeriesQueryResult> {
+        let Some((start, end)) = self.find_device_measurement_node_range(device_id)? else {
+            return Err(TsFileError::InvalidArgument(format!(
+                "device not found: {device_id}"
+            )));
+        };
+        let is_aligned = self.is_measurement_root_aligned_pub(start, end)?;
+
+        let mut stats = QueryStats::default();
+        let mut points: Vec<(i64, Option<TsValue>)> = Vec::new();
+        let mut skipped_offset = 0usize;
+        let max_rows = pagination.limit;
+
+        if !is_aligned {
+            let tsm = self
+                .read_single_measurement_from_root(start, end, measurement, true)?
+                .ok_or_else(|| {
+                    TsFileError::InvalidArgument(format!(
+                        "measurement '{measurement}' not found in device '{device_id}'"
+                    ))
+                })?;
+            let cms = &tsm.chunk_metadata_list;
+            let data_type = cms
+                .first()
+                .map(|c| c.data_type)
+                .ok_or_else(|| TsFileError::InvalidArgument("empty chunk metadata list".into()))?;
+
+            'chunks: for cm in cms.iter().rev() {
+                if let Some(f) = filter {
+                    if !f.satisfy_statistics(&cm.statistics) {
+                        stats.chunks_skipped += 1;
+                        continue;
+                    }
+                }
+                stats.chunks_scanned += 1;
+                let chunk = self.read_mem_chunk(cm)?;
+                let pages = decode_nonaligned_pages_with_filter(&chunk, filter, &mut stats)?;
+                for page in pages.into_iter().rev() {
+                    let all_pass = filter.is_none_or(|f| {
+                        page.page_header
+                            .statistics
+                            .as_ref()
+                            .is_some_and(|s| f.all_satisfy_statistics(s))
+                    });
+                    let batch = page.get_all_satisfied_page_data()?;
+                    for (t, v) in batch.times.into_iter().zip(batch.values).rev() {
+                        if !all_pass {
+                            if let Some(f) = filter {
+                                if !f.satisfy_point(t, v.as_ref()) {
+                                    continue;
+                                }
+                            }
+                        }
+                        if skipped_offset < pagination.offset {
+                            skipped_offset += 1;
+                            continue;
+                        }
+                        points.push((t, v));
+                        if max_rows.is_some_and(|lim| points.len() >= lim) {
+                            break 'chunks;
+                        }
+                    }
+                }
+            }
+
+            Ok(SeriesQueryResult {
+                device: device_id.to_string(),
+                measurement: measurement.to_string(),
+                data_type,
+                points,
+                stats,
+            })
+        } else {
+            let (data_type, aligned_cms) = self
+                .read_aligned_single_measurement_from_root(start, end, measurement)?
+                .ok_or_else(|| {
+                    TsFileError::InvalidArgument(format!(
+                        "aligned measurement '{measurement}' not found in device '{device_id}'"
+                    ))
+                })?;
+
+            'aligned_chunks: for acm in aligned_cms.iter().rev() {
+                let target_vcm = acm
+                    .value_chunk_metadata_list
+                    .iter()
+                    .flatten()
+                    .find(|v| v.measurement_uid == measurement);
+
+                if let Some(f) = filter {
+                    let ts = &acm.time_chunk_metadata.statistics;
+                    if !f.satisfy_start_end_time(ts.start_time(), ts.end_time()) {
+                        stats.chunks_skipped += 1;
+                        continue;
+                    }
+                    if !f.may_match_null() {
+                        match target_vcm {
+                            None => {
+                                stats.chunks_skipped += 1;
+                                continue;
+                            }
+                            Some(vcm) if !f.satisfy_statistics(&vcm.statistics) => {
+                                stats.chunks_skipped += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                stats.chunks_scanned += 1;
+                let time_chunk = self.read_mem_chunk(&acm.time_chunk_metadata)?;
+                let value_chunk = match target_vcm {
+                    Some(vcm) => Some(self.read_mem_chunk(vcm)?),
+                    None => None,
+                };
+
+                let pages = decode_aligned_single_col_pages_with_filter(
+                    &time_chunk,
+                    value_chunk.as_ref(),
+                    filter,
+                    &mut stats,
+                )?;
+
+                for page in pages.into_iter().rev() {
+                    let batch = page.get_all_satisfied_page_data()?;
+                    for (row_idx, &t) in batch.times.iter().enumerate().rev() {
+                        let v = &batch.columns[0][row_idx];
+                        if let Some(f) = filter {
+                            if !f.satisfy_point(t, v.as_ref()) {
+                                continue;
+                            }
+                        }
+                        if skipped_offset < pagination.offset {
+                            skipped_offset += 1;
+                            continue;
+                        }
+                        points.push((t, v.clone()));
+                        if max_rows.is_some_and(|lim| points.len() >= lim) {
+                            break 'aligned_chunks;
+                        }
+                    }
+                }
+            }
+
+            Ok(SeriesQueryResult {
+                device: device_id.to_string(),
+                measurement: measurement.to_string(),
+                data_type,
+                points,
+                stats,
+            })
+        }
+    }
+
+    /// Decodes a single non-aligned chunk into `(timestamp, Option<TsValue>)` pairs with optional
+    /// page/point `filter` pruning (used by streaming compaction and partial-boundary aggregation).
+    pub fn decode_nonaligned_chunk_points(
+        &self,
+        cm: &crate::metadata::ChunkMetadata,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<(i64, Option<TsValue>)>> {
+        let mut stats = QueryStats::default();
+        let chunk = self.read_mem_chunk(cm)?;
+        let pages = decode_nonaligned_pages_with_filter(&chunk, filter, &mut stats)?;
+        let mut points = Vec::new();
+        for page in pages {
+            let all_pass = filter.is_none_or(|f| {
+                page.page_header
+                    .statistics
+                    .as_ref()
+                    .is_some_and(|s| f.all_satisfy_statistics(s))
+            });
+            let batch = page.get_all_satisfied_page_data()?;
+            for (t, v) in batch.times.into_iter().zip(batch.values) {
+                if !all_pass {
+                    if let Some(f) = filter {
+                        if !f.satisfy_point(t, v.as_ref()) {
+                            continue;
+                        }
+                    }
+                }
+                points.push((t, v));
+            }
+        }
+        Ok(points)
+    }
+
+    /// Decodes a single aligned chunk for one `measurement` into `(timestamp, Option<TsValue>)` pairs.
+    pub fn decode_aligned_single_col_chunk_points(
+        &self,
+        acm: &crate::metadata::AlignedChunkMetadata,
+        measurement: &str,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<(i64, Option<TsValue>)>> {
+        let mut stats = QueryStats::default();
+        let target_vcm = acm
+            .value_chunk_metadata_list
+            .iter()
+            .flatten()
+            .find(|v| v.measurement_uid == measurement);
+        let time_chunk = self.read_mem_chunk(&acm.time_chunk_metadata)?;
+        let value_chunk = match target_vcm {
+            Some(vcm) => Some(self.read_mem_chunk(vcm)?),
+            None => None,
+        };
+        let pages = decode_aligned_single_col_pages_with_filter(
+            &time_chunk,
+            value_chunk.as_ref(),
+            filter,
+            &mut stats,
+        )?;
+        let mut points = Vec::new();
+        for page in pages {
+            let batch = page.get_all_satisfied_page_data()?;
+            for (row_idx, &t) in batch.times.iter().enumerate() {
+                let v = &batch.columns[0][row_idx];
+                if let Some(f) = filter {
+                    if !f.satisfy_point(t, v.as_ref()) {
+                        continue;
+                    }
+                }
+                points.push((t, v.clone()));
+            }
+        }
+        Ok(points)
     }
 }
 

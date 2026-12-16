@@ -6,17 +6,18 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use tsfile::device_id::DeviceID;
 use tsfile::enums::{CompressionType, TSEncoding};
 use tsfile::metadata::{MeasurementSchema, TableSchema};
-use tsfile::reader::{TsFileSequenceReader, TsValue};
+use tsfile::reader::TsValue;
 use tsfile::writer::{AlignedChunkWriter, ChunkWriter, TsFileIOWriter};
 
 use crate::modification::ModificationFile;
-use crate::read::{QueryDataSource, SeriesScan};
-use crate::tsfile_resource::{TsFileResource, TsFileResourceStatus};
+use crate::read::{StreamingAlignedDeviceMerger, StreamingSeriesMerger};
+use crate::tsfile_resource::{TsFileReaderCache, TsFileResource, TsFileResourceStatus};
 
 /// Common interface for TsFile compaction performers (`ICompactionPerformer.java`).
 pub trait CompactionPerformer {
@@ -122,6 +123,10 @@ fn compact_files(
     let mut table_schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
     let mut any_mods = false;
 
+    let cache = Arc::new(TsFileReaderCache::new(
+        (seq_files.len() + unseq_files.len()).max(4),
+    ));
+
     for res in seq_files.iter().chain(unseq_files.iter()) {
         if !res.tsfile_path.exists() {
             continue;
@@ -132,7 +137,7 @@ fn compact_files(
         {
             any_mods = true;
         }
-        let reader = TsFileSequenceReader::open(&res.tsfile_path)?;
+        let reader = cache.get_or_open(&res.tsfile_path)?;
         for (tname, tschema) in &reader.file_metadata().table_schema_map {
             table_schemas
                 .entry(tname.clone())
@@ -169,18 +174,12 @@ fn compact_files(
         }
     }
 
-    // 2. Write merged data to target TsFile + TsFileResource.
+    // 2. Stream merged data chunk-by-chunk to target TsFile + TsFileResource (bounded O(F * chunk) RAM).
     let mut writer = TsFileIOWriter::new(target_path)?;
     for tschema in table_schemas.into_values() {
         writer.add_table_schema(tschema);
     }
     let mut target_res = TsFileResource::new(target_path, target_is_seq);
-
-    let source = QueryDataSource::new(
-        seq_files.iter().collect(),
-        unseq_files.iter().collect(),
-        vec![],
-    );
 
     let _ = allow_fast_non_overlap && !any_mods && unseq_files.is_empty();
 
@@ -191,8 +190,15 @@ fn compact_files(
         if !info.is_aligned {
             let mut started = false;
             for (meas, schema) in &info.measurements {
-                let pts = SeriesScan::scan_series(&source, &device_id, meas, None)?;
-                if pts.is_empty() {
+                let mut stream = StreamingSeriesMerger::open(
+                    seq_files,
+                    unseq_files,
+                    &device_id,
+                    meas,
+                    Some(&cache),
+                )?
+                .peekable();
+                if stream.peek().is_none() {
                     continue;
                 }
                 if !started {
@@ -201,9 +207,10 @@ fn compact_files(
                 }
                 let mut cw = ChunkWriter::new(schema.clone())?;
                 let mut in_chunk = 0usize;
-                for (t, v) in &pts {
-                    cw.write(*t, v)?;
-                    target_res.update_time(&device_id, *t);
+                for item in stream {
+                    let (t, v) = item?;
+                    cw.write(t, &v)?;
+                    target_res.update_time(&device_id, t);
                     in_chunk += 1;
                     if in_chunk >= COMPACTION_MAX_POINTS_PER_CHUNK {
                         if let Some(serialized) = cw.finish_chunk()? {
@@ -227,16 +234,23 @@ fn compact_files(
                 .map(|s| s.measurement_name.as_str())
                 .collect();
             let col_cnt = meas_names.len();
-            let rows = SeriesScan::scan_device_rows(&source, &device_id, &meas_names, None)?;
-            if rows.is_empty() {
+            let mut row_stream = StreamingAlignedDeviceMerger::open(
+                seq_files,
+                unseq_files,
+                &device_id,
+                &meas_names,
+                Some(&cache),
+            )?
+            .peekable();
+            if row_stream.peek().is_none() {
                 continue;
             }
             writer.start_chunk_group(device_id.clone())?;
             let mut acw = AlignedChunkWriter::new(schemas.clone())?;
-            let mut row_refs: Vec<Option<&TsValue>> = Vec::with_capacity(col_cnt);
             let mut in_chunk = 0usize;
-            for row in &rows {
-                row_refs.clear();
+            for row_res in row_stream {
+                let row = row_res?;
+                let mut row_refs: Vec<Option<&TsValue>> = Vec::with_capacity(col_cnt);
                 for v_opt in &row.values {
                     row_refs.push(v_opt.as_ref());
                 }

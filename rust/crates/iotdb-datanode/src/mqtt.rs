@@ -228,6 +228,7 @@ impl MqttBrokerServer {
                     if !authenticated {
                         break;
                     }
+                    let t0 = std::time::Instant::now();
                     let qos = (flags >> 1) & 0x03;
                     let (topic, packet_id, payload) = parse_publish(&body, qos)?;
                     if let Ok(msgs) = self.formatter.format(&topic, payload) {
@@ -243,8 +244,12 @@ impl MqttBrokerServer {
                                 &self.server.storage,
                                 &self.server.tree_write_config,
                             );
+                            self.server
+                                .mqtt_messages_total
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
+                    self.server.write_latency.observe(t0.elapsed());
                     if qos == 1 {
                         if let Some(pid) = packet_id {
                             // PUBACK: 0x40, 0x02, pid_hi, pid_lo

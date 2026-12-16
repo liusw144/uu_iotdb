@@ -89,6 +89,103 @@ pub struct PendingFlushTask {
     pub tsfile_path: PathBuf,
 }
 
+/// Off-lock MVCC read snapshot of a single `(device, measurement)` series captured in microseconds
+/// while holding the [`DataRegion`] mutex.
+///
+/// All referenced TsFiles remain pinned via an internal RAII [`crate::tsfile_resource::PinnedFilesGuard`]
+/// until the snapshot is dropped, allowing all TsFile random-access disk I/O, decompression, and
+/// priority merging/aggregation to execute **completely outside** the `DataRegion` mutex while
+/// foreground writes, flushes, and compactions proceed concurrently.
+pub struct RegionSeriesSnapshot {
+    device: DeviceID,
+    measurement: String,
+    seq_resources: Vec<TsFileResource>,
+    unseq_resources: Vec<TsFileResource>,
+    mem_streams: Vec<(usize, Vec<(i64, TsValue)>)>,
+    ttl_lower_bound: Option<i64>,
+    reader_cache: Arc<crate::tsfile_resource::TsFileReaderCache>,
+    _pin_guard: crate::tsfile_resource::PinnedFilesGuard,
+}
+
+impl RegionSeriesSnapshot {
+    /// Executes an ascending scan over this snapshot off-lock, with optional early-stop `limit`.
+    pub fn scan_asc(
+        self,
+        time_filter: Option<&Filter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(i64, TsValue)>> {
+        let seq_refs: Vec<&TsFileResource> = self.seq_resources.iter().collect();
+        let unseq_refs: Vec<&TsFileResource> = self.unseq_resources.iter().collect();
+        SeriesScan::scan_series_from_parts(
+            &seq_refs,
+            &unseq_refs,
+            self.mem_streams,
+            &self.device,
+            &self.measurement,
+            time_filter,
+            self.ttl_lower_bound,
+            limit,
+            Some(&self.reader_cache),
+        )
+    }
+
+    /// Executes a descending (`ORDER BY TIME DESC`) scan over this snapshot off-lock,
+    /// reversing in-memory MemTable streams and scanning TsFiles from newest to oldest.
+    pub fn scan_desc(
+        self,
+        time_filter: Option<&Filter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(i64, TsValue)>> {
+        let seq_refs: Vec<&TsFileResource> = self.seq_resources.iter().collect();
+        let unseq_refs: Vec<&TsFileResource> = self.unseq_resources.iter().collect();
+        let rev_mem: Vec<(usize, Vec<(i64, TsValue)>)> = self
+            .mem_streams
+            .into_iter()
+            .map(|(idx, mut pts)| {
+                pts.reverse();
+                if let Some(lim) = limit {
+                    pts.truncate(lim);
+                }
+                (idx, pts)
+            })
+            .collect();
+        SeriesScan::scan_series_rev_from_parts(
+            &seq_refs,
+            &unseq_refs,
+            rev_mem,
+            &self.device,
+            &self.measurement,
+            time_filter,
+            self.ttl_lower_bound,
+            limit,
+            Some(&self.reader_cache),
+        )
+    }
+
+    /// Executes a storage-level aggregation with `ChunkMetadata::Statistics` pushdown off-lock.
+    pub fn aggregate(
+        self,
+        data_type: tsfile::enums::TSDataType,
+        op: crate::read::SeriesAggOp,
+        time_filter: Option<&Filter>,
+    ) -> Result<crate::read::SeriesAggResult> {
+        let seq_refs: Vec<&TsFileResource> = self.seq_resources.iter().collect();
+        let unseq_refs: Vec<&TsFileResource> = self.unseq_resources.iter().collect();
+        SeriesScan::aggregate_series_from_parts(
+            &seq_refs,
+            &unseq_refs,
+            self.mem_streams,
+            &self.device,
+            &self.measurement,
+            data_type,
+            op,
+            time_filter,
+            self.ttl_lower_bound,
+            Some(&self.reader_cache),
+        )
+    }
+}
+
 /// Detached compaction task holding pinned source TsFiles so heavy TsFile reading, merging,
 /// compression, and disk I/O execute completely outside the [`DataRegion`] write lock.
 pub struct PendingCompaction {
@@ -559,6 +656,77 @@ impl DataRegion {
         Ok(true)
     }
 
+    /// Captures a lightweight MVCC read snapshot for `(device, measurement)` (extracting matching
+    /// MemTable points in memory and pinning candidate TsFiles) so the caller can immediately drop
+    /// the `DataRegion` lock before executing disk I/O.
+    pub fn snapshot_series(
+        &self,
+        device: &DeviceID,
+        measurement: &str,
+        time_filter: Option<&Filter>,
+    ) -> RegionSeriesSnapshot {
+        let memtables: Vec<&PrimitiveMemTable> = self
+            .active_seq_memtables
+            .values()
+            .chain(self.active_unseq_memtables.values())
+            .chain(self.immutable_memtables.iter().map(|m| m.as_ref()))
+            .collect();
+        let mem_streams = crate::read::extract_memtable_streams_asc(
+            &memtables,
+            device,
+            measurement,
+            time_filter,
+            self.ttl_lower_bound,
+            None,
+        );
+
+        let keep_res = |res: &&TsFileResource| -> bool {
+            let Some((ds, de)) = res.time_index.device_time_range(device) else {
+                return false;
+            };
+            if self.ttl_lower_bound.is_some_and(|ttl| de < ttl) {
+                return false;
+            }
+            if time_filter.is_some_and(|f| !f.satisfy_start_end_time(ds, de)) {
+                return false;
+            }
+            true
+        };
+
+        let seq_resources: Vec<TsFileResource> = self
+            .tsfile_manager
+            .all_sequence_files()
+            .into_iter()
+            .filter(keep_res)
+            .cloned()
+            .collect();
+        let unseq_resources: Vec<TsFileResource> = self
+            .tsfile_manager
+            .all_unsequence_files()
+            .into_iter()
+            .filter(keep_res)
+            .cloned()
+            .collect();
+
+        let pin_paths: Vec<PathBuf> = seq_resources
+            .iter()
+            .chain(unseq_resources.iter())
+            .map(|r| r.tsfile_path.clone())
+            .collect();
+        let pin_guard = self.tsfile_manager.pin_files_with_guard(pin_paths);
+
+        RegionSeriesSnapshot {
+            device: device.clone(),
+            measurement: measurement.to_string(),
+            seq_resources,
+            unseq_resources,
+            mem_streams,
+            ttl_lower_bound: self.ttl_lower_bound,
+            reader_cache: Arc::clone(self.tsfile_manager.reader_cache()),
+            _pin_guard: pin_guard,
+        }
+    }
+
     /// Queries a single `(device, measurement)` series across all TsFiles and MemTables in this region.
     pub fn query_series(
         &self,
@@ -588,8 +756,60 @@ impl DataRegion {
             self.tsfile_manager.all_unsequence_files(),
             memtables,
         )
-        .with_ttl_lower_bound(self.ttl_lower_bound);
+        .with_ttl_lower_bound(self.ttl_lower_bound)
+        .with_reader_cache(Arc::clone(self.tsfile_manager.reader_cache()));
         SeriesScan::scan_series_with_limit(&source, device, measurement, time_filter, limit)
+    }
+
+    /// Queries a single `(device, measurement)` series in **descending** timestamp order
+    /// (`ORDER BY TIME DESC`) with optional early-stop `limit` pushdown.
+    pub fn query_series_rev_with_limit(
+        &self,
+        device: &DeviceID,
+        measurement: &str,
+        time_filter: Option<&Filter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(i64, TsValue)>> {
+        let memtables: Vec<&PrimitiveMemTable> = self
+            .active_seq_memtables
+            .values()
+            .chain(self.active_unseq_memtables.values())
+            .chain(self.immutable_memtables.iter().map(|m| m.as_ref()))
+            .collect();
+        let source = QueryDataSource::new(
+            self.tsfile_manager.all_sequence_files(),
+            self.tsfile_manager.all_unsequence_files(),
+            memtables,
+        )
+        .with_ttl_lower_bound(self.ttl_lower_bound)
+        .with_reader_cache(Arc::clone(self.tsfile_manager.reader_cache()));
+        SeriesScan::scan_series_rev_with_limit(&source, device, measurement, time_filter, limit)
+    }
+
+    /// Aggregates a single `(device, measurement)` series using `ChunkMetadata::Statistics`
+    /// zero-decompression pushdown on clean chunks.
+    pub fn aggregate_series(
+        &self,
+        device: &DeviceID,
+        measurement: &str,
+        data_type: tsfile::enums::TSDataType,
+        op: crate::read::SeriesAggOp,
+        time_filter: Option<&Filter>,
+    ) -> Result<crate::read::SeriesAggResult> {
+        let memtables: Vec<&PrimitiveMemTable> = self
+            .active_seq_memtables
+            .values()
+            .chain(self.active_unseq_memtables.values())
+            .chain(self.immutable_memtables.iter().map(|m| m.as_ref()))
+            .collect();
+        let source = QueryDataSource::new(
+            self.tsfile_manager.all_sequence_files(),
+            self.tsfile_manager.all_unsequence_files(),
+            memtables,
+        )
+        .with_ttl_lower_bound(self.ttl_lower_bound)
+        .with_reader_cache(Arc::clone(self.tsfile_manager.reader_cache()));
+        SeriesScan::aggregate_series(&source, device, measurement, data_type, op, time_filter)
     }
 
     /// Discovers all `(DeviceID, BTreeSet<measurement_name>)` present in this region
