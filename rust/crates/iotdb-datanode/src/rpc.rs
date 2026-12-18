@@ -138,17 +138,17 @@ impl ClientRpcServer {
         let catalog = Catalog::open(&catalog_path)?;
         let storage = StorageEngine::new(root);
         let tree_schema = SchemaRegion::open(root.join("system").join("schema").join("tree"))?;
-        let auth = Authorizer::open(root.join("system").join("users"))?;
+        let auth = Arc::new(Authorizer::open(root.join("system").join("users"))?);
         let audit = AuditLogger::open(root.join("system").join("audit.log"))?;
         let disk_monitor = DiskWatermarkMonitor::new(root, disk_min_free_bytes);
         Ok(Self {
-            sessions: Arc::new(SessionManager::new()),
+            sessions: Arc::new(SessionManager::with_authorizer(Arc::clone(&auth))),
             catalog: Arc::new(catalog),
             storage: Arc::new(storage),
             tree_schema: Arc::new(tree_schema),
             tree_write_config: TreeWriteConfig::default(),
             tree_last_cache: Arc::new(TreeLastCache::new()),
-            auth: Arc::new(auth),
+            auth,
             memory: Arc::new(MemoryManager::new(max_memory_bytes)),
             audit: Arc::new(audit),
             disk_monitor: Arc::new(disk_monitor),
@@ -703,6 +703,11 @@ impl ClientRpcServer {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }
+    }
+
+    /// Public entry point for Thrift `openSession` (RBAC authentication + audit logging).
+    pub fn open_session_req(&self, req: TsOpenSessionReq) -> TsOpenSessionResp {
+        self.handle_open_session(req)
     }
 
     /// Public entry point for executing a Thrift `TsExecuteStatementReq` (with pagination,

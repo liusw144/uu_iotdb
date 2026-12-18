@@ -1052,6 +1052,15 @@ fn region_space_dir(datanode_dir: &Path, is_seq: bool, database: &str, region_id
         .join(region_id)
 }
 
+fn quarantine_corrupted_tsfile(tsfile_path: &Path, res_path: &Path) {
+    let bad_ts = PathBuf::from(format!("{}.corrupted", tsfile_path.to_string_lossy()));
+    let _ = fs::rename(tsfile_path, &bad_ts);
+    if res_path.exists() {
+        let bad_res = PathBuf::from(format!("{}.corrupted", res_path.to_string_lossy()));
+        let _ = fs::rename(res_path, &bad_res);
+    }
+}
+
 fn recover_or_load_resource(
     tsfile_path: &Path,
     is_seq: bool,
@@ -1059,9 +1068,13 @@ fn recover_or_load_resource(
 ) -> Result<Option<TsFileResource>> {
     let res_path = PathBuf::from(format!("{}.resource", tsfile_path.to_string_lossy()));
     if res_path.exists() {
-        return Ok(Some(TsFileResource::deserialize_from_file(
-            &res_path, is_seq,
-        )?));
+        // Verify both `.resource` and the underlying `.tsfile` header/footer are readable.
+        // If `.resource` is corrupted while `.tsfile` is intact, fall through and rebuild `.resource`.
+        if let Ok(res) = TsFileResource::deserialize_from_file(&res_path, is_seq) {
+            if TsFileSequenceReader::open(tsfile_path).is_ok() {
+                return Ok(Some(res));
+            }
+        }
     }
 
     // Java IoTDB's TsFileProcessor pre-creates a 0-byte .tsfile before the first MemTable flush;
@@ -1071,18 +1084,44 @@ fn recover_or_load_resource(
         return Ok(None);
     }
 
-    // Missing .resource (or unsealed crash TsFile): recover via RestorableTsFileIOWriter if writable,
-    // or inspect via self_check in read-only mode.
+    // Missing/corrupted .resource (or unsealed crash TsFile): recover via RestorableTsFileIOWriter
+    // if writable, or inspect directly in read-only mode. If the TsFile is irreparably corrupted,
+    // quarantine it so the DataNode can still boot and serve all remaining healthy files.
     if !read_only {
-        let mut restorable = RestorableTsFileIOWriter::open(tsfile_path)?;
-        if restorable.can_write() {
-            restorable.end_file()?;
+        match RestorableTsFileIOWriter::open(tsfile_path) {
+            Ok(mut restorable) => {
+                if restorable.can_write() && restorable.end_file().is_err() {
+                    quarantine_corrupted_tsfile(tsfile_path, &res_path);
+                    return Ok(None);
+                }
+            }
+            Err(_) => {
+                quarantine_corrupted_tsfile(tsfile_path, &res_path);
+                return Ok(None);
+            }
         }
     }
 
-    let reader = TsFileSequenceReader::open(tsfile_path)?;
+    let reader = match TsFileSequenceReader::open(tsfile_path) {
+        Ok(r) => r,
+        Err(_) => {
+            if !read_only {
+                quarantine_corrupted_tsfile(tsfile_path, &res_path);
+            }
+            return Ok(None);
+        }
+    };
     let mut resource = TsFileResource::new(tsfile_path, is_seq);
-    for (dev, _) in reader.all_devices_with_is_aligned()? {
+    let devices = match reader.all_devices_with_is_aligned() {
+        Ok(d) => d,
+        Err(_) => {
+            if !read_only {
+                quarantine_corrupted_tsfile(tsfile_path, &res_path);
+            }
+            return Ok(None);
+        }
+    };
+    for (dev, _) in devices {
         if let Ok(cm_map) = reader.read_chunk_metadata_in_device(&dev) {
             for cms in cm_map.values() {
                 for cm in cms {

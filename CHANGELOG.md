@@ -4,6 +4,11 @@ All notable changes to **UU-IoTDB** are documented in this file.
 
 ## [Unreleased]
 
+### Security, Crash-Consistency & Fault Tolerance
+- **Unified RBAC Authentication Across Thrift & Table REST (`iotdb-datanode`)**: Wired `SessionManager` directly to the persistent `Authorizer` (`SessionManager::with_authorizer`) and removed the redundant hardcoded `root/root` check from `/rest/table/v1/*`, ensuring custom users (`CREATE USER`) and rotated `root` passwords (`ALTER USER`) work consistently across Thrift RPC, `SessionManager::open_session`, and REST.
+- **Startup Corruption Recovery & Quarantine (`iotdb-storage`, `iotdb-wal`)**: `DataRegion::open` now automatically rebuilds corrupted `.tsfile.resource` files when the underlying `.tsfile` is intact, and quarantines irreparably corrupted `.tsfile` / `.wal` files (`*.corrupted`) so the DataNode boots cleanly and continues serving all remaining healthy files.
+- **Mixed-Workload Soak Harness (`rust/scripts/soak_monitor.py`)**: Added `--mixed-workload` / `--devices` mode driving multi-device `/rest/v2/insertTablet` batch writes alongside rotating `ASC LIMIT`, `ORDER BY TIME DESC LIMIT`, and `COUNT/AVG/MIN/MAX` aggregation queries.
+
 ## [0.5.2] - 2026-12-18
 
 ### Query Engine, Storage I/O & Observability

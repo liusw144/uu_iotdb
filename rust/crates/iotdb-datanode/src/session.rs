@@ -4,9 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use parking_lot::RwLock;
+
+use crate::auth::Authorizer;
 
 /// SQL dialect negotiated in `openSession` (`configuration["sql_dialect"]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +51,7 @@ pub struct SessionManager {
     next_session_id: AtomicI64,
     next_statement_id: AtomicI64,
     sessions: RwLock<HashMap<i64, ClientSession>>,
+    auth: Option<Arc<Authorizer>>,
 }
 
 impl Default for SessionManager {
@@ -62,10 +66,24 @@ impl SessionManager {
             next_session_id: AtomicI64::new(1),
             next_statement_id: AtomicI64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            auth: None,
         }
     }
 
-    /// Authenticates `username`/`password` (default `root`/`root` fallback) and creates a new session.
+    /// Creates a `SessionManager` backed by a live RBAC [`Authorizer`] so all `open_session`
+    /// calls enforce real users, rotated passwords, and persistent auth state.
+    pub fn with_authorizer(auth: Arc<Authorizer>) -> Self {
+        Self {
+            next_session_id: AtomicI64::new(1),
+            next_statement_id: AtomicI64::new(1),
+            sessions: RwLock::new(HashMap::new()),
+            auth: Some(auth),
+        }
+    }
+
+    /// Authenticates `username`/`password` via the wired [`Authorizer`] (falling back to
+    /// `root`/`root` only when constructed standalone via `SessionManager::new()`) and creates a
+    /// new session.
     pub fn open_session(
         &self,
         username: &str,
@@ -74,7 +92,10 @@ impl SessionManager {
         sql_dialect: SqlDialect,
         database: Option<String>,
     ) -> Result<i64> {
-        if username != "root" || password.unwrap_or("") != "root" {
+        let pwd = password.unwrap_or("");
+        if let Some(ref auth) = self.auth {
+            auth.authenticate(username, pwd)?;
+        } else if username != "root" || pwd != "root" {
             return Err(IoTDBError::status(
                 TSStatusCode::WrongLoginPassword,
                 "Authentication failed: invalid username or password",

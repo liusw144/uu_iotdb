@@ -82,6 +82,12 @@ def main() -> int:
     ap.add_argument("--user", default="root")
     ap.add_argument("--password", default="root")
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--devices", type=int, default=32, help="Device count in --mixed-workload mode")
+    ap.add_argument(
+        "--mixed-workload",
+        action="store_true",
+        help="Drive batch Tablet inserts across multiple devices + ASC LIMIT / DESC LIMIT / AGG queries",
+    )
     ap.add_argument("--duration-secs", type=int, default=3600)
     ap.add_argument("--sample-interval-secs", type=int, default=30)
     ap.add_argument("--csv", default="soak_report.csv")
@@ -133,14 +139,35 @@ def main() -> int:
     def worker(wid: int) -> None:
         conn_box = [http.client.HTTPConnection(args.host, args.rest_port, timeout=15)]
         seq = 0
-        dev = f"root.soak_long.d{wid}"
+        devs_per_worker = max(1, args.devices // max(1, args.threads))
         while not stop_ev.is_set():
             seq += 1
-            # Mix 80% sequential + 20% out-of-order writes
-            ts = (seq - 5) * 1000 if (seq > 10 and seq % 5 == 0) else seq * 1000
-            sql = f"INSERT INTO {dev}(timestamp, temp, hum) VALUES ({ts}, {20.0 + (seq % 50) * 0.2:.2f}, {55.0 + (seq % 20) * 0.1:.2f})"
+            if args.mixed_workload:
+                dev_idx = wid * devs_per_worker + (seq % devs_per_worker)
+                dev = f"root.soak_long.d{dev_idx}"
+                base_ts = (seq - 3) * 20_000 if (seq > 5 and seq % 5 == 0) else seq * 20_000
+                batch_n = 20
+                timestamps = [base_ts + i * 1000 for i in range(batch_n)]
+                temp_col = [round(20.0 + ((seq + i) % 50) * 0.2, 2) for i in range(batch_n)]
+                hum_col = [round(55.0 + ((seq + i) % 20) * 0.1, 2) for i in range(batch_n)]
+                payload = {
+                    "device": dev,
+                    "timestamps": timestamps,
+                    "measurements": ["temp", "hum"],
+                    "data_types": ["DOUBLE", "DOUBLE"],
+                    "values": [temp_col, hum_col],
+                    "is_aligned": False,
+                }
+                path = "/rest/v2/insertTablet"
+            else:
+                dev = f"root.soak_long.d{wid}"
+                # Mix 80% sequential + 20% out-of-order writes
+                ts = (seq - 5) * 1000 if (seq > 10 and seq % 5 == 0) else seq * 1000
+                sql = f"INSERT INTO {dev}(timestamp, temp, hum) VALUES ({ts}, {20.0 + (seq % 50) * 0.2:.2f}, {55.0 + (seq % 20) * 0.1:.2f})"
+                payload = {"sql": sql}
+                path = "/rest/v2/nonQuery"
             try:
-                status, body, dt = post_keepalive(conn_box, "/rest/v2/nonQuery", {"sql": sql})
+                status, body, dt = post_keepalive(conn_box, path, payload)
                 with lock:
                     if status == 200 and '"code":200' in body:
                         counters["writes_ok"] += 1
@@ -152,7 +179,16 @@ def main() -> int:
                     counters["errors"] += 1
 
             if seq % 10 == 0:
-                qsql = f"SELECT temp FROM {dev} LIMIT 20"
+                if args.mixed_workload:
+                    mode = (seq // 10) % 3
+                    if mode == 0:
+                        qsql = f"SELECT temp FROM {dev} LIMIT 20"
+                    elif mode == 1:
+                        qsql = f"SELECT temp FROM {dev} ORDER BY TIME DESC LIMIT 20"
+                    else:
+                        qsql = f"SELECT count(temp), avg(temp), min_value(temp), max_value(temp) FROM {dev}"
+                else:
+                    qsql = f"SELECT temp FROM {dev} LIMIT 20"
                 try:
                     status, _, qdt = post_keepalive(conn_box, "/rest/v2/query", {"sql": qsql})
                     with lock:

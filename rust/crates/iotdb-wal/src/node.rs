@@ -631,7 +631,16 @@ pub fn recover_wal_dir(wal_dir: &Path) -> Result<WALRecoveryResult> {
 
     let mut entries = Vec::new();
     for (_, path) in &wal_files {
-        let content = read_wal_file(path)?;
+        let content = match read_wal_file(path) {
+            Ok(c) => c,
+            Err(_) => {
+                // Quarantine irreparably corrupted WAL file so the node can still boot and
+                // recover all remaining valid WAL segments and TsFiles.
+                let bad = PathBuf::from(format!("{}.corrupted", path.to_string_lossy()));
+                let _ = fs::rename(path, &bad);
+                continue;
+            }
+        };
         for entry in content.entries {
             if let WALEntry::Info {
                 memtable_id, node, ..

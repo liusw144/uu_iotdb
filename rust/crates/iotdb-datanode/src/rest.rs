@@ -526,25 +526,13 @@ impl RestServer {
                 );
             }
         };
-        let session_id = match self.server.sessions.open_session(
+        let session_id = self.server.sessions.create_authenticated_session(
             username,
-            Some(password),
             "UTC",
             SqlDialect::Table,
             req.database.clone(),
-        ) {
-            Ok(id) => id,
-            Err(e) => {
-                return (
-                    200,
-                    "OK",
-                    json!(ExecutionStatusResp {
-                        code: e.status_code().code(),
-                        message: e.to_string(),
-                    }),
-                );
-            }
-        };
+        );
+        let _ = password;
         let stmt_id = self
             .server
             .sessions
