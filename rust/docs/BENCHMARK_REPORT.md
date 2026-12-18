@@ -97,7 +97,31 @@ Executed on a constrained production-like cloud VM (`CentOS 7`, `glibc 2.17`, `7
 
 ---
 
-## 6. Real-World Compatibility Finding & Fix
+## 6. 72-Hour Continuous Cloud Soak Test (`v0.5.0` vs `v0.5.1`) & `v0.5.2` Deep Optimizations
+
+Executed on a constrained cloud VM (**CentOS 7.9, Linux 3.10, Docker `--memory=256m --memory-swap=256m --cpus=1.0`**) running `soak_monitor.py` (4 concurrent threads driving 80% sequential + 20% out-of-order REST writes plus `SELECT temp FROM root.soak_long.d{0..3} LIMIT 20` queries every 10 writes, 5-minute Prometheus + `/proc` RSS/FD sampling):
+
+| Metric | `v0.5.0` Baseline (Pre-Fix) | **`v0.5.1` Full 72h Run (Post-Fix)** |
+| --- | --- | --- |
+| **Duration / Outcome** | **16.17 h** → `ExitCode 137 (OOMKilled)` | **72.00 h (`259,200.1s`, 864 samples)** → **PASS (`OOMKilled=false`)** |
+| **Total Writes / Queries** | `1,510,218` / `149,362` (`1.66M` total) | **`22,159,668` / `2,215,964` (`24,375,632` total)** |
+| **Errors** | `1,658` (HTTP Keep-Alive rotation miscount) | **`0` (100.000% success rate)** |
+| **Process RSS (`rss_mib`)** | Grew `13.4 → 218.5 → 256 MiB` (OOM) | **Avg `11.54 MiB`** (`min 6.11`, `final 8.43 MiB`, transient compaction peak `53.85 MiB` → sawtooth recovery) |
+| **Open File Descriptors (`open_fds`)** | `20` | **`22–23`** constant across 24.37M requests (**0 FD leaks**) |
+| **Write P99 Latency** | Drifted `45 → 435 ms` | **Avg `47.40 ms`** (`min 45.91`, `max 53.92`, `final 46.92 ms`) |
+| **Query P99 Latency** | Drifted `43 → 540 ms` | **Avg `53.81 ms`** (`min 43.20`, `max 76.06`, `final 58.01 ms`; mild multi-partition slope `45.5 → 63.6 ms` across 12–16 TsFiles) |
+| **Background Compactions & Disk** | `1,264` compactions, `22 MB` | **`4,535` compactions**, `12` TsFiles, **`16 MB`** total data directory |
+| **Slow / Timed-Out / Read-Only** | `0 / 0 / 0` | **`0 / 0 / 0`** |
+| **Linux cgroup Auto-Cap** | N/A (`2 GiB` default > `256 MiB` container) | Auto-detected `256 MiB` cgroup v1 limit → capped `MemoryManager` to **75% (`192 MiB`)** |
+
+### Follow-Up `v0.5.2` Optimizations (Eliminating Multi-Partition Query Drift & Adding Production Pushdowns)
+- **Positional TsFile I/O + Cross-Partition `LIMIT` Pruning** (`history_growth_query_cost_tests`, release): Across **800,000 points in 8 time partitions**, `LIMIT 20` dropped from `6.98 ms` (whole-file `std::fs::read`) to **`0.87 ms` (~8× faster)** without opening out-of-window partitions.
+- **`ORDER BY TIME DESC LIMIT 20` & Zero-Decompression `ChunkMetadata::Statistics` Aggregations** (`six_deep_optimizations_tests`, unoptimized debug): Across **600,000 points (4 partitions, 12 chunks)**, `ORDER BY TIME DESC LIMIT 20 OFFSET 5` ran in **`1.70 ms`** (1 tail chunk scanned), and all 7 aggregations (`COUNT / SUM / AVG / MIN / MAX / FIRST / LAST`) completed in **`1.91 ms` total** (`0.27 ms` each, **`chunks_decoded == 0`**).
+- **Off-Lock MVCC `RegionSeriesSnapshot`, $O(\log D + \log M)$ B-Tree Descent + `TsFileReaderCache`, Streaming Compaction, and Native Prometheus Latency Histograms** (`iotdb_rust_write_duration_seconds`, `iotdb_rust_query_duration_seconds`).
+
+---
+
+## 7. Real-World Compatibility Finding & Fix
 
 During initial WSL2 `Ubuntu-24.04` (`glibc 2.39`) testing of the `v0.4.0` release tarball, we discovered:
 
@@ -106,11 +130,11 @@ During initial WSL2 `Ubuntu-24.04` (`glibc 2.39`) testing of the `v0.4.0` releas
 ```
 
 - **Root Cause**: GitHub Actions `ubuntu-latest` moved to Ubuntu 26.04 (`glibc 2.43`), making dynamically linked binaries built on `ubuntu-latest` incompatible with Ubuntu 24.04 / 22.04 / Debian 12 / RHEL 9.
-- **Fix Applied**: Pinned all Linux release build matrix jobs in `.github/workflows/release.yml` to **`ubuntu-22.04` (`glibc 2.35`)**, ensuring binary compatibility across Ubuntu 22.04+, 24.04+, 26.04+, Debian 12+, and RHEL/Rocky 9+.
+- **Fix Applied**: Pinned all Linux release build matrix jobs in `.github/workflows/release.yml` to **`ubuntu-22.04` (`glibc 2.35`)** and added **`x86_64-unknown-linux-musl` (`linux-x86_64-musl`, `statically linked`)** verified natively on CentOS 7 (`glibc 2.17`).
 
 ---
 
-## 6. Reproducing Locally
+## 8. Reproducing Locally
 
 ```powershell
 # Windows 10/11 (PowerShell):
