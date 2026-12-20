@@ -26,7 +26,8 @@ pub use auth::{
 };
 pub use catalog::{Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEntry, TableMeta};
 pub use cluster::{
-    route_data_write, ClusterCacheBroadcaster, ClusterPartitionCache, DataNodeInternalRpcClient,
+    execute_tree_insert_tablet_local, route_data_write, spawn_datanode_cluster_loop,
+    ClusterCacheBroadcaster, ClusterPartitionCache, ClusterRuntime, DataNodeInternalRpcClient,
     DataNodeInternalRpcServer, DistributedQueryResult, DistributedTcpExchange, InternalRpcCommand,
     InternalRpcResponse,
 };

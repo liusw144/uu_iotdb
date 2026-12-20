@@ -28,6 +28,7 @@ use iotdb_thrift::pilota::thrift::{
     TMessageType, TOutputProtocol, TStructIdentifier, TType,
 };
 use iotdb_thrift::pilota::AHashMap;
+use parking_lot::RwLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -35,6 +36,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{Authorizer, SystemPrivilege};
 use crate::catalog::Catalog;
+use crate::cluster::ClusterRuntime;
 use crate::executor::execute_statement;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
 use crate::metrics::LatencyHistogram;
@@ -79,6 +81,7 @@ pub struct ClientRpcServer {
     pub write_latency: Arc<LatencyHistogram>,
     pub query_latency: Arc<LatencyHistogram>,
     pub active_connections: Arc<AtomicU64>,
+    pub cluster: RwLock<Option<Arc<ClusterRuntime>>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
     idle_timeout: Duration,
 }
@@ -159,6 +162,7 @@ impl ClientRpcServer {
             write_latency: Arc::new(LatencyHistogram::new()),
             query_latency: Arc::new(LatencyHistogram::new()),
             active_connections: Arc::new(AtomicU64::new(0)),
+            cluster: RwLock::new(None),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
             idle_timeout,
         })
@@ -858,6 +862,38 @@ impl ClientRpcServer {
         }
         if let Some(rest) = upper.strip_prefix("KILL QUERY ") {
             return self.handle_kill_query(&username, rest.trim(), &req.statement);
+        }
+        if let Some(rt) = self.cluster.read().as_ref().cloned() {
+            if let Some(ov) = rt.cached_overview() {
+                if let Some(cluster_resp) = ClusterRuntime::format_cluster_show(&upper, &ov) {
+                    return TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: cluster_resp.code,
+                            message: Some(cluster_resp.message.into()),
+                            ..Default::default()
+                        },
+                        query_id: Some(1),
+                        columns: Some(cluster_resp.columns.into_iter().map(Into::into).collect()),
+                        data_type_list: Some(
+                            cluster_resp
+                                .data_types
+                                .into_iter()
+                                .map(Into::into)
+                                .collect(),
+                        ),
+                        ignore_time_stamp: Some(cluster_resp.ignore_time_stamp),
+                        query_result: Some(
+                            cluster_resp
+                                .tsblock_frames
+                                .into_iter()
+                                .map(Bytes::from)
+                                .collect(),
+                        ),
+                        more_data: Some(false),
+                        ..Default::default()
+                    };
+                }
+            }
         }
 
         let mut resp = if let Some(ref sess) = session {

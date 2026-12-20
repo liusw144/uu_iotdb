@@ -1,0 +1,671 @@
+//! Multi-process ConfigNode control RPC server, client, and Raft election/heartbeat runtime.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::ToSocketAddrs;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use iotdb_common::{IoTDBError, Result, TSStatusCode};
+use iotdb_consensus::{RaftNode, RaftRole};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{debug, info, warn};
+
+use crate::node_manager::NodeManager;
+use crate::partition::{PartitionManager, RegionReplicaSet};
+use crate::state_machine::{
+    encode_command, ClusterCommand, ConfigNodeInfo, ConfigNodeLocation, ConfigNodeStateMachine,
+    DataNodeInfo, DataNodeLocation, NodeStatus,
+};
+
+const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Snapshot of the live cluster topology served by ConfigNode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterOverview {
+    pub leader_id: Option<i32>,
+    pub term: u64,
+    pub config_nodes: Vec<ConfigNodeInfo>,
+    pub data_nodes: Vec<DataNodeInfo>,
+    pub regions: Vec<RegionReplicaSet>,
+}
+
+/// Framed JSON requests for ConfigNode's control-plane TCP port (`--control-port`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ConfigControlRequest {
+    GetStatus,
+    RegisterConfigNode {
+        location: ConfigNodeLocation,
+    },
+    RegisterDataNode {
+        location: DataNodeLocation,
+        cpu_cores: u32,
+        max_memory_bytes: u64,
+    },
+    Heartbeat {
+        node_id: i32,
+    },
+    GetOrCreateDataPartition {
+        database: String,
+        device_id: String,
+        timestamp: i64,
+        replication_factor: usize,
+    },
+    GetClusterOverview,
+}
+
+/// Responses returned by [`ConfigControlServer`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ConfigControlResponse {
+    Status {
+        node_id: i32,
+        role: String,
+        leader_id: Option<i32>,
+        term: u64,
+        commit_index: u64,
+        leader_control_addr: Option<String>,
+    },
+    Ok,
+    RegisteredDataNode {
+        node_id: i32,
+        overview: ClusterOverview,
+    },
+    Partition {
+        region: RegionReplicaSet,
+    },
+    Overview(ClusterOverview),
+    NotLeader {
+        leader_id: Option<i32>,
+        leader_control_addr: Option<String>,
+    },
+    Error {
+        code: i32,
+        message: String,
+    },
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Server-side runtime wiring [`RaftNode`], [`ConfigNodeStateMachine`], [`NodeManager`], and
+/// [`PartitionManager`] to a live TCP control port (`--control-port`).
+pub struct ConfigControlServer {
+    pub node_id: i32,
+    pub raft: Arc<RaftNode>,
+    pub sm: Arc<ConfigNodeStateMachine>,
+    pub node_manager: Arc<NodeManager>,
+    pub partition_manager: Arc<PartitionManager>,
+    pub control_peers: Arc<BTreeMap<i32, String>>,
+    /// Lock serializing write proposals so concurrent DataNode allocations don't race IDs.
+    write_lock: tokio::sync::Mutex<()>,
+}
+
+impl ConfigControlServer {
+    pub fn new(
+        node_id: i32,
+        raft: Arc<RaftNode>,
+        sm: Arc<ConfigNodeStateMachine>,
+        node_manager: Arc<NodeManager>,
+        partition_manager: Arc<PartitionManager>,
+        control_peers: BTreeMap<i32, String>,
+    ) -> Self {
+        Self {
+            node_id,
+            raft,
+            sm,
+            node_manager,
+            partition_manager,
+            control_peers: Arc::new(control_peers),
+            write_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn leader_control_addr(&self) -> Option<String> {
+        let lid = if self.raft.role() == RaftRole::Leader {
+            Some(self.node_id)
+        } else {
+            self.raft.leader_id()
+        };
+        lid.and_then(|id| self.control_peers.get(&id).cloned())
+    }
+
+    pub fn build_overview(&self) -> ClusterOverview {
+        let leader_id = if self.raft.role() == RaftRole::Leader {
+            Some(self.node_id)
+        } else {
+            self.raft.leader_id()
+        };
+        ClusterOverview {
+            leader_id,
+            term: self.raft.current_term(),
+            config_nodes: self.sm.list_config_nodes(),
+            data_nodes: self.sm.list_data_nodes(),
+            regions: self.partition_manager.list_all_regions(),
+        }
+    }
+
+    fn not_leader_resp(&self) -> ConfigControlResponse {
+        ConfigControlResponse::NotLeader {
+            leader_id: self.raft.leader_id(),
+            leader_control_addr: self.leader_control_addr(),
+        }
+    }
+
+    async fn handle_request(&self, req: ConfigControlRequest) -> ConfigControlResponse {
+        match req {
+            ConfigControlRequest::GetStatus => {
+                let role = format!("{:?}", self.raft.role());
+                let leader_id = if self.raft.role() == RaftRole::Leader {
+                    Some(self.node_id)
+                } else {
+                    self.raft.leader_id()
+                };
+                ConfigControlResponse::Status {
+                    node_id: self.node_id,
+                    role,
+                    leader_id,
+                    term: self.raft.current_term(),
+                    commit_index: self.raft.commit_index(),
+                    leader_control_addr: self.leader_control_addr(),
+                }
+            }
+            ConfigControlRequest::GetClusterOverview => {
+                if self.raft.role() != RaftRole::Leader {
+                    // Allow read-only fallback if no leader is visible yet, otherwise redirect to leader
+                    // so callers see the freshest committed state.
+                    if self.leader_control_addr().is_some() {
+                        return self.not_leader_resp();
+                    }
+                }
+                ConfigControlResponse::Overview(self.build_overview())
+            }
+            ConfigControlRequest::RegisterConfigNode { location } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let nm = Arc::clone(&self.node_manager);
+                let res = tokio::task::spawn_blocking(move || {
+                    nm.register_config_node(location, now_epoch_ms())
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => ConfigControlResponse::Ok,
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::RegisterDataNode {
+                mut location,
+                cpu_cores,
+                max_memory_bytes,
+            } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                if location.node_id <= 0 {
+                    // Reuse existing ID for the same endpoint, else allocate starting at 101 so
+                    // DataNode IDs never collide with ConfigNode IDs (1..N) in NodeManager.
+                    let existing = self.sm.list_data_nodes();
+                    if let Some(found) = existing.iter().find(|d| {
+                        d.location.internal_ip == location.internal_ip
+                            && d.location.internal_port == location.internal_port
+                    }) {
+                        location.node_id = found.location.node_id;
+                    } else {
+                        let max_dn = existing
+                            .iter()
+                            .map(|d| d.location.node_id)
+                            .max()
+                            .unwrap_or(100);
+                        location.node_id = max_dn.max(100) + 1;
+                    }
+                }
+                let assigned_id = location.node_id;
+                let nm = Arc::clone(&self.node_manager);
+                let res = tokio::task::spawn_blocking(move || {
+                    nm.register_data_node(location, cpu_cores, max_memory_bytes, now_epoch_ms())
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => ConfigControlResponse::RegisteredDataNode {
+                        node_id: assigned_id,
+                        overview: self.build_overview(),
+                    },
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::Heartbeat { node_id } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let nm = Arc::clone(&self.node_manager);
+                let known = self
+                    .sm
+                    .list_data_nodes()
+                    .into_iter()
+                    .any(|d| d.location.node_id == node_id);
+                if !known {
+                    return ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: format!("unknown DataNode {node_id}; re-register required"),
+                    };
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    nm.record_heartbeat(node_id, now_epoch_ms())
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => ConfigControlResponse::Overview(self.build_overview()),
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::GetOrCreateDataPartition {
+                database,
+                device_id,
+                timestamp,
+                replication_factor,
+            } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let pm = Arc::clone(&self.partition_manager);
+                let running_count = self.sm.running_data_nodes().len().max(1);
+                let eff_rf = replication_factor.max(1).min(running_count);
+                let res = tokio::task::spawn_blocking(move || {
+                    pm.get_or_create_data_partition(&database, &device_id, timestamp, eff_rf)
+                })
+                .await;
+                match res {
+                    Ok(Ok(region)) => ConfigControlResponse::Partition { region },
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+        }
+    }
+
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = listener.accept() => {
+                    let (mut stream, _) = res?;
+                    let _ = stream.set_nodelay(true);
+                    let this = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 4];
+                        if tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.read_exact(&mut len_buf))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_none()
+                        {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        if len == 0 || len > MAX_CONTROL_FRAME_BYTES {
+                            return;
+                        }
+                        let mut buf = vec![0u8; len];
+                        if tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.read_exact(&mut buf))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_none()
+                        {
+                            return;
+                        }
+                        let resp = match serde_json::from_slice::<ConfigControlRequest>(&buf) {
+                            Ok(req) => this.handle_request(req).await,
+                            Err(e) => ConfigControlResponse::Error {
+                                code: TSStatusCode::IllegalParameter.code(),
+                                message: format!("decode ConfigControlRequest: {e}"),
+                            },
+                        };
+                        if let Ok(out) = serde_json::to_vec(&resp) {
+                            let _ = stream.write_all(&(out.len() as u32).to_be_bytes()).await;
+                            let _ = stream.write_all(&out).await;
+                            let _ = stream.flush().await;
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Async TCP client for talking to any ConfigNode control port, following Leader redirects.
+pub struct ConfigControlClient;
+
+impl ConfigControlClient {
+    pub async fn send_once(
+        endpoint: &str,
+        req: &ConfigControlRequest,
+    ) -> Result<ConfigControlResponse> {
+        let mut addrs = endpoint.to_socket_addrs().map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("resolve ConfigNode {endpoint}: {e}"),
+            )
+        })?;
+        let sock = addrs.next().ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("no address resolved for ConfigNode {endpoint}"),
+            )
+        })?;
+
+        let mut stream =
+            tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(sock))
+                .await
+                .map_err(|_| {
+                    IoTDBError::status(
+                        TSStatusCode::InternalRequestTimeOut,
+                        format!("connect timeout to ConfigNode {endpoint}"),
+                    )
+                })?
+                .map_err(|e| {
+                    IoTDBError::status(
+                        TSStatusCode::InternalRequestTimeOut,
+                        format!("connect ConfigNode {endpoint}: {e}"),
+                    )
+                })?;
+        let _ = stream.set_nodelay(true);
+        let payload = serde_json::to_vec(req).map_err(|e| {
+            IoTDBError::status(TSStatusCode::InternalServerError, format!("encode: {e}"))
+        })?;
+        tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+            stream
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .await?;
+            stream.write_all(&payload).await?;
+            stream.flush().await?;
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await?;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > MAX_CONTROL_FRAME_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid ConfigControlResponse frame size {len}"),
+                ));
+            }
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf).await?;
+            Ok(buf)
+        })
+        .await
+        .map_err(|_| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("RPC timeout talking to ConfigNode {endpoint}"),
+            )
+        })?
+        .map_err(IoTDBError::from)
+        .and_then(|buf| {
+            serde_json::from_slice(&buf).map_err(|e| {
+                IoTDBError::status(TSStatusCode::InternalServerError, format!("decode: {e}"))
+            })
+        })
+    }
+
+    /// Calls the ConfigNode cluster across `seeds`, following any `NotLeader` redirect.
+    pub async fn call_any(
+        seeds: &[String],
+        req: &ConfigControlRequest,
+    ) -> Result<ConfigControlResponse> {
+        let mut last_err: Option<IoTDBError> = None;
+        for seed in seeds {
+            match Self::send_once(seed, req).await {
+                Ok(ConfigControlResponse::NotLeader {
+                    leader_control_addr: Some(leader_addr),
+                    ..
+                }) => match Self::send_once(&leader_addr, req).await {
+                    Ok(resp) if !matches!(resp, ConfigControlResponse::NotLeader { .. }) => {
+                        return Ok(resp);
+                    }
+                    Ok(_) => {
+                        last_err = Some(IoTDBError::status(
+                            TSStatusCode::RedirectionRecommend,
+                            "ConfigNode leader redirect did not land on leader",
+                        ));
+                    }
+                    Err(e) => last_err = Some(e),
+                },
+                Ok(ConfigControlResponse::NotLeader {
+                    leader_control_addr: None,
+                    ..
+                }) => {
+                    last_err = Some(IoTDBError::status(
+                        TSStatusCode::RedirectionRecommend,
+                        "ConfigNode has no elected leader yet",
+                    ));
+                }
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                "no reachable ConfigNode seed endpoints",
+            )
+        }))
+    }
+}
+
+async fn sync_cn_status(srv: &ConfigControlServer, cn_id: i32, target: NodeStatus) {
+    let cur = srv
+        .sm
+        .list_config_nodes()
+        .into_iter()
+        .find(|c| c.location.node_id == cn_id)
+        .map(|c| c.status);
+    if cur == Some(target) {
+        return;
+    }
+    if target == NodeStatus::Unknown && cur != Some(NodeStatus::Running) {
+        return;
+    }
+    if let Ok(cmd) = encode_command(&ClusterCommand::UpdateNodeStatus {
+        node_id: cn_id,
+        status: target,
+    }) {
+        let raft = Arc::clone(&srv.raft);
+        let _ = tokio::task::spawn_blocking(move || raft.propose(cmd)).await;
+    }
+}
+
+/// Spawns the background Raft leader-heartbeat, follower-election, ConfigNode peer health,
+/// and DataNode liveness watchdog loops for multi-node ConfigNode deployments.
+pub fn spawn_confignode_background_tasks(
+    srv: Arc<ConfigControlServer>,
+    configured_cns: Vec<ConfigNodeLocation>,
+    heartbeat_interval: Duration,
+    base_election_timeout: Duration,
+    quorum_step_down_timeout: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let node_id = srv.node_id;
+    // Stagger election timeout per node_id to avoid split-vote ties.
+    let stagger_ms = ((node_id.unsigned_abs() as u64) % 7) * 350;
+    let election_timeout = base_election_timeout + Duration::from_millis(stagger_ms);
+
+    // Spawn independent liveness watchdog task so connect timeouts on dead peers
+    // never delay Raft heartbeats or elections.
+    let liveness_srv = Arc::clone(&srv);
+    let liveness_cns = configured_cns.clone();
+    let mut liveness_rx = shutdown.clone();
+    tokio::spawn(async move {
+        let cn_last_ok = Arc::new(RwLock::new(
+            liveness_cns
+                .iter()
+                .map(|c| (c.node_id, Instant::now()))
+                .collect::<HashMap<i32, Instant>>(),
+        ));
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = liveness_rx.changed() => {
+                    if *liveness_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if liveness_srv.raft.role() != RaftRole::Leader {
+                        continue;
+                    }
+                    let nm = Arc::clone(&liveness_srv.node_manager);
+                    if let Ok(Ok(timed_out)) = tokio::task::spawn_blocking(move || nm.check_liveness(now_epoch_ms())).await {
+                        for id in timed_out {
+                            warn!(dead_datanode_id = id, "DataNode missed heartbeats; marked Unknown");
+                        }
+                    }
+                    for cn in &liveness_cns {
+                        if cn.node_id == node_id {
+                            cn_last_ok.write().insert(cn.node_id, Instant::now());
+                            sync_cn_status(&liveness_srv, cn.node_id, NodeStatus::Running).await;
+                            continue;
+                        }
+                        if let Some(ctrl_addr) = liveness_srv.control_peers.get(&cn.node_id) {
+                            let ok = ConfigControlClient::send_once(ctrl_addr, &ConfigControlRequest::GetStatus)
+                                .await
+                                .is_ok();
+                            if ok {
+                                cn_last_ok.write().insert(cn.node_id, Instant::now());
+                                sync_cn_status(&liveness_srv, cn.node_id, NodeStatus::Running).await;
+                            } else {
+                                let elapsed = cn_last_ok.read().get(&cn.node_id).map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                                if elapsed > Duration::from_secs(3) {
+                                    sync_cn_status(&liveness_srv, cn.node_id, NodeStatus::Unknown).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut hb_rx = shutdown;
+    tokio::spawn(async move {
+        let mut hb_ticker = tokio::time::interval(heartbeat_interval);
+        let mut last_seeded_term: u64 = 0;
+
+        loop {
+            tokio::select! {
+                _ = hb_rx.changed() => {
+                    if *hb_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = hb_ticker.tick() => {
+                    let role = srv.raft.role();
+                    if role == RaftRole::Leader {
+                        if srv.raft.step_down_if_no_quorum(quorum_step_down_timeout) {
+                            warn!(node_id, "ConfigNode Leader lost majority quorum; stepped down to Follower");
+                            continue;
+                        }
+                        let term = srv.raft.current_term();
+                        if term != last_seeded_term {
+                            last_seeded_term = term;
+                            let _guard = srv.write_lock.lock().await;
+                            let sm_cns: Vec<i32> = srv.sm.list_config_nodes().into_iter().map(|c| c.location.node_id).collect();
+                            for cn in &configured_cns {
+                                if !sm_cns.contains(&cn.node_id) {
+                                    let nm = Arc::clone(&srv.node_manager);
+                                    let loc = cn.clone();
+                                    let _ = tokio::task::spawn_blocking(move || nm.register_config_node(loc, now_epoch_ms())).await;
+                                }
+                            }
+                        }
+                        let raft = Arc::clone(&srv.raft);
+                        let _ = tokio::task::spawn_blocking(move || raft.replicate_all()).await;
+                    } else if srv.raft.members().len() > 1
+                        && srv.raft.leader_heartbeat_elapsed() > election_timeout
+                    {
+                        let raft = Arc::clone(&srv.raft);
+                        let won = tokio::task::spawn_blocking(move || raft.campaign().unwrap_or(false))
+                            .await
+                            .unwrap_or(false);
+                        if won {
+                            info!(node_id, term = srv.raft.current_term(), "ConfigNode elected Raft Leader");
+                            let raft2 = Arc::clone(&srv.raft);
+                            let _ = tokio::task::spawn_blocking(move || raft2.replicate_all()).await;
+                        } else {
+                            debug!(node_id, term = srv.raft.current_term(), "ConfigNode election round did not win majority");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}

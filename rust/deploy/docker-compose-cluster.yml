@@ -1,4 +1,4 @@
-# 3C3D Production Cluster Deployment (3 ConfigNodes + 3 DataNodes + Prometheus)
+# 3C3D Production Cluster Deployment (3 ConfigNodes + 3 DataNodes)
 # Start with: docker compose -f docker-compose-cluster.yml up -d
 
 services:
@@ -6,66 +6,69 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: uu-iotdb:0.2.1
+    image: uu-iotdb:latest
     container_name: uu-iotdb-cn1
     restart: unless-stopped
     entrypoint: ["/usr/local/bin/iotdb-confignode"]
     command:
       - "--node-id=1"
       - "--host=0.0.0.0"
+      - "--advertise-host=confignode-1"
       - "--consensus-port=10720"
+      - "--control-port=10710"
       - "--data-dir=/var/lib/uu-iotdb/cn1"
       - "--peers=1=confignode-1:10720,2=confignode-2:10720,3=confignode-3:10720"
     volumes:
       - cn1_data:/var/lib/uu-iotdb/cn1
 
   confignode-2:
-    image: uu-iotdb:0.2.1
+    image: uu-iotdb:latest
     container_name: uu-iotdb-cn2
     restart: unless-stopped
     entrypoint: ["/usr/local/bin/iotdb-confignode"]
     command:
       - "--node-id=2"
       - "--host=0.0.0.0"
+      - "--advertise-host=confignode-2"
       - "--consensus-port=10720"
+      - "--control-port=10710"
       - "--data-dir=/var/lib/uu-iotdb/cn2"
       - "--peers=1=confignode-1:10720,2=confignode-2:10720,3=confignode-3:10720"
     volumes:
       - cn2_data:/var/lib/uu-iotdb/cn2
-    depends_on:
-      - confignode-1
 
   confignode-3:
-    image: uu-iotdb:0.2.1
+    image: uu-iotdb:latest
     container_name: uu-iotdb-cn3
     restart: unless-stopped
     entrypoint: ["/usr/local/bin/iotdb-confignode"]
     command:
       - "--node-id=3"
       - "--host=0.0.0.0"
+      - "--advertise-host=confignode-3"
       - "--consensus-port=10720"
+      - "--control-port=10710"
       - "--data-dir=/var/lib/uu-iotdb/cn3"
       - "--peers=1=confignode-1:10720,2=confignode-2:10720,3=confignode-3:10720"
     volumes:
       - cn3_data:/var/lib/uu-iotdb/cn3
-    depends_on:
-      - confignode-1
 
   datanode-1:
-    image: uu-iotdb:0.2.1
+    image: uu-iotdb:latest
     container_name: uu-iotdb-dn1
     restart: unless-stopped
     command:
+      - "--node-id=101"
       - "--host=0.0.0.0"
+      - "--advertise-host=datanode-1"
       - "--port=6667"
       - "--rest-port=18080"
       - "--mqtt-port=1883"
       - "--metrics-port=9091"
       - "--internal-port=10730"
-      - "--seed-config-node=confignode-1:10720"
+      - "--seed-config-node=confignode-1:10710,confignode-2:10710,confignode-3:10710"
+      - "--data-replication-factor=2"
       - "--data-dir=/var/lib/uu-iotdb/dn1"
-      - "--memory-budget-mb=2048"
-      - "--memtable-flush-mb=256"
       - "--disk-min-free-mb=512"
       - "--compaction-interval-secs=60"
     ports:
@@ -84,19 +87,20 @@ services:
       retries: 3
 
   datanode-2:
-    image: uu-iotdb:0.2.1
+    image: uu-iotdb:latest
     container_name: uu-iotdb-dn2
     restart: unless-stopped
     command:
+      - "--node-id=102"
       - "--host=0.0.0.0"
+      - "--advertise-host=datanode-2"
       - "--port=6667"
       - "--rest-port=18080"
       - "--metrics-port=9091"
       - "--internal-port=10730"
-      - "--seed-config-node=confignode-1:10720"
+      - "--seed-config-node=confignode-1:10710,confignode-2:10710,confignode-3:10710"
+      - "--data-replication-factor=2"
       - "--data-dir=/var/lib/uu-iotdb/dn2"
-      - "--memory-budget-mb=2048"
-      - "--memtable-flush-mb=256"
       - "--disk-min-free-mb=512"
       - "--compaction-interval-secs=60"
     ports:
@@ -114,19 +118,20 @@ services:
       retries: 3
 
   datanode-3:
-    image: uu-iotdb:0.2.1
+    image: uu-iotdb:latest
     container_name: uu-iotdb-dn3
     restart: unless-stopped
     command:
+      - "--node-id=103"
       - "--host=0.0.0.0"
+      - "--advertise-host=datanode-3"
       - "--port=6667"
       - "--rest-port=18080"
       - "--metrics-port=9091"
       - "--internal-port=10730"
-      - "--seed-config-node=confignode-1:10720"
+      - "--seed-config-node=confignode-1:10710,confignode-2:10710,confignode-3:10710"
+      - "--data-replication-factor=2"
       - "--data-dir=/var/lib/uu-iotdb/dn3"
-      - "--memory-budget-mb=2048"
-      - "--memtable-flush-mb=256"
       - "--disk-min-free-mb=512"
       - "--compaction-interval-secs=60"
     ports:

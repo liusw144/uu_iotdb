@@ -4,6 +4,7 @@
 pub mod node_manager;
 pub mod partition;
 pub mod procedure;
+pub mod rpc;
 pub mod state_machine;
 
 pub use node_manager::NodeManager;
@@ -14,6 +15,10 @@ pub use partition::{
 pub use procedure::{
     CreateDbStep, CreateTableStep, DataNodeSyncHook, DropDbStep, DropTableStep,
     NoopDataNodeSyncHook, ProcedureExecutor, ProcedureKind, ProcedureRecord, ProcedureState,
+};
+pub use rpc::{
+    spawn_confignode_background_tasks, ClusterOverview, ConfigControlClient, ConfigControlRequest,
+    ConfigControlResponse, ConfigControlServer,
 };
 pub use state_machine::{
     encode_command, ClusterCommand, ClusterState, ConfigNodeInfo, ConfigNodeLocation,

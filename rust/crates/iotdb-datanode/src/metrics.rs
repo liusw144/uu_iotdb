@@ -106,6 +106,7 @@ pub struct MetricsRegistry {
     audit: Option<Arc<AuditLogger>>,
     disk_monitor: Option<Arc<DiskWatermarkMonitor>>,
     query_manager: Option<Arc<QueryManager>>,
+    server: Option<Arc<ClientRpcServer>>,
 }
 
 impl MetricsRegistry {
@@ -124,6 +125,7 @@ impl MetricsRegistry {
             audit: None,
             disk_monitor: None,
             query_manager: None,
+            server: None,
         }
     }
 
@@ -145,6 +147,7 @@ impl MetricsRegistry {
             audit: Some(Arc::clone(&server.audit)),
             disk_monitor: Some(Arc::clone(&server.disk_monitor)),
             query_manager: Some(Arc::clone(&server.query_manager)),
+            server: Some(server),
         }
     }
 
@@ -305,6 +308,35 @@ impl MetricsRegistry {
             "End-to-end query execution latency in seconds across Thrift RPC and REST.",
             &mut out,
         );
+        if let Some(ref srv) = self.server {
+            if let Some(rt) = srv.cluster.read().as_ref() {
+                if let Some(ov) = rt.cached_overview() {
+                    let cn_running = ov
+                        .config_nodes
+                        .iter()
+                        .filter(|c| c.status == iotdb_confignode::NodeStatus::Running)
+                        .count();
+                    let dn_running = ov
+                        .data_nodes
+                        .iter()
+                        .filter(|d| d.status == iotdb_confignode::NodeStatus::Running)
+                        .count();
+                    let reg_total = ov.regions.len();
+                    let _ = write!(
+                        out,
+                        "# HELP iotdb_rust_cluster_confignodes_running Running ConfigNodes known to this node.\n\
+                         # TYPE iotdb_rust_cluster_confignodes_running gauge\n\
+                         iotdb_rust_cluster_confignodes_running {cn_running}\n\
+                         # HELP iotdb_rust_cluster_datanodes_running Running DataNodes known to this node.\n\
+                         # TYPE iotdb_rust_cluster_datanodes_running gauge\n\
+                         iotdb_rust_cluster_datanodes_running {dn_running}\n\
+                         # HELP iotdb_rust_cluster_regions_total Cluster Regions registered on ConfigNode.\n\
+                         # TYPE iotdb_rust_cluster_regions_total gauge\n\
+                         iotdb_rust_cluster_regions_total {reg_total}\n"
+                    );
+                }
+            }
+        }
         out
     }
 

@@ -1,18 +1,20 @@
 // Ported from: iotdb-core/confignode/src/main/java/org/apache/iotdb/confignode/service/ConfigNode.java
-//! Apache IoTDB 2.0.12 Rust ConfigNode server binary (real TCP Raft).
+//! Apache IoTDB 2.0.12 Rust ConfigNode server binary (real TCP Raft + cluster control RPC).
 
-use std::collections::BTreeSet;
-use std::net::ToSocketAddrs;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use iotdb_confignode::ConfigNodeStateMachine;
+use iotdb_confignode::{
+    spawn_confignode_background_tasks, ConfigControlServer, ConfigNodeLocation,
+    ConfigNodeStateMachine, NodeManager, PartitionManager, DEFAULT_SERIES_PARTITION_SLOT_NUM,
+};
 use iotdb_consensus::{ConsensusGroupId, RaftNode, StateMachine, TcpRaftServer, TcpRaftTransport};
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::info;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -25,13 +27,39 @@ struct Args {
     node_id: i32,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
+    /// Reachable address advertised to peers and DataNodes (defaults to `--host`, or `127.0.0.1` when `--host=0.0.0.0`)
+    #[arg(long)]
+    advertise_host: Option<String>,
     #[arg(long, default_value_t = 10720)]
     consensus_port: u16,
+    /// Control-plane TCP RPC port for DataNode registration, heartbeats, and partition queries
+    #[arg(long, default_value_t = 10710)]
+    control_port: u16,
     #[arg(long, default_value = "confignode_data")]
     data_dir: PathBuf,
     /// Optional cluster peers in `id=host:port,id=host:port` format for 3-node TCP Raft
     #[arg(long)]
     peers: Option<String>,
+    /// Optional control-plane endpoints in `id=host:port,...` format (defaults to peer hosts on `--control-port`)
+    #[arg(long)]
+    control_peers: Option<String>,
+    /// DataNode heartbeat liveness timeout in milliseconds
+    #[arg(long, default_value_t = 5000)]
+    heartbeat_timeout_ms: i64,
+}
+
+fn parse_peer_map(raw: Option<&str>) -> BTreeMap<i32, String> {
+    let mut map = BTreeMap::new();
+    if let Some(s) = raw {
+        for item in s.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((id_str, addr_str)) = item.split_once('=') {
+                if let Ok(peer_id) = id_str.trim().parse::<i32>() {
+                    map.insert(peer_id, addr_str.trim().to_string());
+                }
+            }
+        }
+    }
+    map
 }
 
 #[tokio::main]
@@ -45,33 +73,60 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let mut members: BTreeSet<i32> = [args.node_id].into_iter().collect();
-    let transport = Arc::new(TcpRaftTransport::new(Duration::from_secs(3)));
-
-    if let Some(ref peers_arg) = args.peers {
-        for item in peers_arg
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some((id_str, addr_str)) = item.split_once('=') {
-                if let Ok(peer_id) = id_str.trim().parse::<i32>() {
-                    members.insert(peer_id);
-                    if peer_id != args.node_id {
-                        match addr_str
-                            .trim()
-                            .to_socket_addrs()
-                            .ok()
-                            .and_then(|mut it| it.next())
-                        {
-                            Some(sock) => transport.register_peer(peer_id, sock),
-                            None => warn!("Could not resolve Raft peer {peer_id}={addr_str} yet"),
-                        }
-                    }
-                }
-            }
+    let advertise_host = args.advertise_host.clone().unwrap_or_else(|| {
+        if args.host == "0.0.0.0" || args.host == "::" {
+            "127.0.0.1".to_string()
+        } else {
+            args.host.clone()
         }
+    });
+
+    let raft_peers = parse_peer_map(args.peers.as_deref());
+    let mut control_peers = parse_peer_map(args.control_peers.as_deref());
+
+    let mut members: BTreeSet<i32> = [args.node_id].into_iter().collect();
+    let transport = Arc::new(TcpRaftTransport::new(Duration::from_millis(900)));
+
+    for (&peer_id, addr_str) in &raft_peers {
+        members.insert(peer_id);
+        if peer_id != args.node_id {
+            transport.register_peer_endpoint(peer_id, addr_str.clone());
+        }
+        control_peers.entry(peer_id).or_insert_with(|| {
+            let host_only = addr_str
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(addr_str.as_str());
+            format!("{host_only}:{}", args.control_port)
+        });
     }
+    control_peers
+        .entry(args.node_id)
+        .or_insert_with(|| format!("{advertise_host}:{}", args.control_port));
+
+    let configured_cns: Vec<ConfigNodeLocation> = members
+        .iter()
+        .map(|&id| {
+            let ctrl_addr = control_peers
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("{advertise_host}:{}", args.control_port));
+            let (internal_ip, internal_port) = ctrl_addr
+                .rsplit_once(':')
+                .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
+                .unwrap_or_else(|| (advertise_host.clone(), args.control_port));
+            let cons_port = raft_peers
+                .get(&id)
+                .and_then(|a| a.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()))
+                .unwrap_or(args.consensus_port);
+            ConfigNodeLocation {
+                node_id: id,
+                internal_ip,
+                internal_port,
+                consensus_port: cons_port,
+            }
+        })
+        .collect();
 
     let sm = Arc::new(ConfigNodeStateMachine::default());
     let raft = Arc::new(RaftNode::open(
@@ -83,11 +138,35 @@ async fn main() -> Result<()> {
         Arc::clone(&transport) as _,
     )?);
 
-    let addr = format!("{}:{}", args.host, args.consensus_port);
-    let listener = TcpListener::bind(&addr).await?;
+    let nm = Arc::new(NodeManager::new(
+        Arc::clone(&raft),
+        Arc::clone(&sm),
+        args.heartbeat_timeout_ms.max(1000),
+    ));
+    let pm = Arc::new(PartitionManager::new(
+        Arc::clone(&raft),
+        Arc::clone(&sm),
+        DEFAULT_SERIES_PARTITION_SLOT_NUM,
+        604_800_000,
+    ));
+
+    let control_srv = Arc::new(ConfigControlServer::new(
+        args.node_id,
+        Arc::clone(&raft),
+        Arc::clone(&sm),
+        Arc::clone(&nm),
+        Arc::clone(&pm),
+        control_peers,
+    ));
+
+    let raft_addr = format!("{}:{}", args.host, args.consensus_port);
+    let raft_listener = TcpListener::bind(&raft_addr).await?;
+    let ctrl_addr = format!("{}:{}", args.host, args.control_port);
+    let ctrl_listener = TcpListener::bind(&ctrl_addr).await?;
+
     info!(
-        "Rust IoTDB ConfigNode (id={}, members={:?}) listening on {addr}",
-        args.node_id, members
+        "Rust IoTDB ConfigNode (id={}, members={:?}, advertise={}) Raft listening on {raft_addr}, Control RPC on {ctrl_addr}",
+        args.node_id, members, advertise_host
     );
 
     // For single-node clusters, immediately campaign to become Leader.
@@ -96,10 +175,25 @@ async fn main() -> Result<()> {
     }
 
     let (tx, rx) = tokio::sync::watch::channel(false);
+    let ctrl_srv_task = Arc::clone(&control_srv);
+    let ctrl_rx = rx.clone();
+    tokio::spawn(async move {
+        let _ = ctrl_srv_task.serve(ctrl_listener, ctrl_rx).await;
+    });
+
+    spawn_confignode_background_tasks(
+        Arc::clone(&control_srv),
+        configured_cns,
+        Duration::from_millis(250),
+        Duration::from_millis(1000),
+        Duration::from_millis(1800),
+        rx.clone(),
+    );
+
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         let _ = tx.send(true);
     });
-    TcpRaftServer::serve(listener, raft, rx).await?;
+    TcpRaftServer::serve(raft_listener, raft, rx).await?;
     Ok(())
 }

@@ -5,33 +5,21 @@
 
 use std::sync::Arc;
 
-use iotdb_common::{IoTDBError, Result, TSStatusCode};
-use iotdb_query::{execute_tree_advanced_query_sql, TreeDataSource};
-use iotdb_storage::DataRegion;
-use parking_lot::Mutex;
+use iotdb_common::TSStatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
-use tsfile::utils::Binary;
 
+use crate::cluster::execute_tree_insert_tablet_local;
 use crate::executor::execute_statement;
 use crate::rpc::ClientRpcServer;
-use crate::session::SqlDialect;
-use crate::storage_engine::StorageEngine;
-use crate::tree_write::{execute_tree_ddl_or_insert_sql, write_tree_row};
+use crate::session::{ClientSession, SqlDialect};
+use crate::tree_executor::execute_tree_statement;
+use crate::tree_write::execute_tree_ddl_or_insert_sql;
 use crate::tsblock::TsBlock;
-
-struct StorageTreeDataSource<'a>(&'a StorageEngine);
-
-impl TreeDataSource for StorageTreeDataSource<'_> {
-    fn get_region(&self, database: &str) -> Result<Option<Arc<Mutex<DataRegion>>>> {
-        Ok(Some(self.0.get_or_open_tree_region(database)?))
-    }
-}
 
 #[derive(Debug, Deserialize)]
 struct SqlReq {
@@ -217,8 +205,9 @@ impl RestServer {
             // Retain any pipelined / next-request bytes in `raw`.
             raw.drain(..consumed_bytes);
 
-            let (status_code, status_text, resp_json) =
-                self.dispatch(&method, &path, auth_header.as_deref(), &body_vec);
+            let (status_code, status_text, resp_json) = self
+                .dispatch(&method, &path, auth_header.as_deref(), &body_vec)
+                .await;
             let resp_body = serde_json::to_vec(&resp_json)?;
             let conn_hdr = if client_wants_close {
                 "close"
@@ -241,7 +230,7 @@ impl RestServer {
         Ok(())
     }
 
-    fn dispatch(
+    async fn dispatch(
         &self,
         method: &str,
         path: &str,
@@ -299,17 +288,17 @@ impl RestServer {
         let t0 = std::time::Instant::now();
         match (method, path) {
             ("POST", "/rest/v1/nonQuery") | ("POST", "/rest/v2/nonQuery") => {
-                let r = self.handle_tree_non_query(body);
+                let r = self.handle_tree_non_query(body).await;
                 self.server.write_latency.observe(t0.elapsed());
                 r
             }
             ("POST", "/rest/v1/query") | ("POST", "/rest/v2/query") => {
-                let r = self.handle_tree_query(body);
+                let r = self.handle_tree_query(&username, body).await;
                 self.server.query_latency.observe(t0.elapsed());
                 r
             }
             ("POST", "/rest/v1/insertTablet") | ("POST", "/rest/v2/insertTablet") => {
-                let r = self.handle_tree_insert_tablet(body);
+                let r = self.handle_tree_insert_tablet(body).await;
                 self.server.write_latency.observe(t0.elapsed());
                 r
             }
@@ -334,7 +323,7 @@ impl RestServer {
         }
     }
 
-    fn handle_tree_non_query(&self, body: &[u8]) -> (u16, &'static str, Value) {
+    async fn handle_tree_non_query(&self, body: &[u8]) -> (u16, &'static str, Value) {
         let req: SqlReq = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => {
@@ -348,12 +337,17 @@ impl RestServer {
                 );
             }
         };
-        match execute_tree_ddl_or_insert_sql(
-            &req.sql,
-            &self.server.tree_schema,
-            &self.server.storage,
-            &self.server.tree_write_config,
-        ) {
+        let cluster_rt = self.server.cluster.read().clone();
+        let res = match cluster_rt {
+            Some(rt) => rt.execute_tree_non_query(&self.server, &req.sql).await,
+            None => execute_tree_ddl_or_insert_sql(
+                &req.sql,
+                &self.server.tree_schema,
+                &self.server.storage,
+                &self.server.tree_write_config,
+            ),
+        };
+        match res {
             Ok(()) => (
                 200,
                 "OK",
@@ -373,7 +367,7 @@ impl RestServer {
         }
     }
 
-    fn handle_tree_query(&self, body: &[u8]) -> (u16, &'static str, Value) {
+    async fn handle_tree_query(&self, username: &str, body: &[u8]) -> (u16, &'static str, Value) {
         let req: SqlReq = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => {
@@ -387,53 +381,106 @@ impl RestServer {
                 );
             }
         };
-        let ds = StorageTreeDataSource(&self.server.storage);
-        match execute_tree_advanced_query_sql(&req.sql, &self.server.tree_schema, &ds, None) {
-            Ok(rs) => {
-                let timestamps: Vec<i64> = if !rs.columns.is_empty() && rs.columns[0].name == "Time"
-                {
-                    rs.columns[0]
-                        .values
-                        .iter()
-                        .map(|v| match v {
-                            Some(TsValue::Timestamp(t)) | Some(TsValue::Int64(t)) => *t,
-                            _ => 0,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let start_col = usize::from(!rs.columns.is_empty() && rs.columns[0].name == "Time");
-                let expressions: Vec<String> = rs.columns[start_col..]
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect();
-                let values: Vec<Vec<Value>> = rs.columns[start_col..]
-                    .iter()
-                    .map(|c| c.values.iter().map(opt_ts_value_to_json).collect())
-                    .collect();
-                (
-                    200,
-                    "OK",
-                    json!({
-                        "expressions": expressions,
-                        "timestamps": timestamps,
-                        "values": values,
-                    }),
-                )
-            }
-            Err(e) => (
+        let cluster_rt = self.server.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let r = rt
+                .execute_tree_query(&self.server, &req.sql, username)
+                .await;
+            return Self::render_tree_frames_resp(
+                r.code,
+                &r.message,
+                r.columns,
+                r.ignore_time_stamp,
+                r.tsblock_frames,
+            );
+        }
+
+        let sess = ClientSession {
+            session_id: 0,
+            username: username.to_string(),
+            zone_id: "UTC".to_string(),
+            database: None,
+            sql_dialect: SqlDialect::Tree,
+            statement_ids: Default::default(),
+        };
+        let resp = execute_tree_statement(
+            &req.sql,
+            &sess,
+            &self.server.auth,
+            &self.server.tree_schema,
+            &self.server.storage,
+            &self.server.tree_write_config,
+            &self.server.tree_last_cache,
+        );
+        let msg = resp
+            .status
+            .message
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "ERROR".to_string());
+        let cols: Vec<String> = resp
+            .columns
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.to_string())
+            .collect();
+        let frames: Vec<Vec<u8>> = resp
+            .query_result
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| b.to_vec())
+            .collect();
+        Self::render_tree_frames_resp(
+            resp.status.code,
+            &msg,
+            cols,
+            resp.ignore_time_stamp.unwrap_or(false),
+            frames,
+        )
+    }
+
+    fn render_tree_frames_resp(
+        code: i32,
+        message: &str,
+        expressions: Vec<String>,
+        ignore_time_stamp: bool,
+        frames: Vec<Vec<u8>>,
+    ) -> (u16, &'static str, Value) {
+        if code != TSStatusCode::SuccessStatus.code() {
+            return (
                 200,
                 "OK",
                 json!(ExecutionStatusResp {
-                    code: e.status_code().code(),
-                    message: e.to_string(),
+                    code,
+                    message: message.to_string(),
                 }),
-            ),
+            );
         }
+        let mut timestamps: Vec<i64> = Vec::new();
+        let mut values: Vec<Vec<Value>> = vec![Vec::new(); expressions.len()];
+        for raw in frames {
+            if let Ok(blk) = TsBlock::deserialize_from_bytes(&raw) {
+                if !ignore_time_stamp {
+                    timestamps.extend_from_slice(&blk.times);
+                }
+                for (c_idx, col) in blk.columns.iter().enumerate() {
+                    if let Some(dst) = values.get_mut(c_idx) {
+                        dst.extend(col.values.iter().map(opt_ts_value_to_json));
+                    }
+                }
+            }
+        }
+        (
+            200,
+            "OK",
+            json!({
+                "expressions": expressions,
+                "timestamps": timestamps,
+                "values": values,
+            }),
+        )
     }
 
-    fn handle_tree_insert_tablet(&self, body: &[u8]) -> (u16, &'static str, Value) {
+    async fn handle_tree_insert_tablet(&self, body: &[u8]) -> (u16, &'static str, Value) {
         let req: TreeInsertTabletJson = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => {
@@ -447,63 +494,50 @@ impl RestServer {
                 );
             }
         };
-        let types: Vec<Option<TSDataType>> = match req
-            .data_types
-            .iter()
-            .map(|t| parse_dt(t).map(Some))
-            .collect()
-        {
-            Ok(t) => t,
-            Err(e) => {
-                return (
-                    200,
-                    "OK",
-                    json!(ExecutionStatusResp {
-                        code: e.status_code().code(),
-                        message: e.to_string(),
-                    }),
-                );
+        let cluster_rt = self.server.cluster.read().clone();
+        let res = match cluster_rt {
+            Some(rt) => {
+                rt.execute_insert_tablet(
+                    &self.server,
+                    req.device,
+                    req.timestamps,
+                    req.measurements,
+                    req.data_types,
+                    req.values,
+                    req.is_aligned,
+                )
+                .await
             }
-        };
-        for (row_idx, &ts) in req.timestamps.iter().enumerate() {
-            let mut row_vals = Vec::with_capacity(req.measurements.len());
-            for (col_idx, dt_opt) in types.iter().enumerate() {
-                let jv = req
-                    .values
-                    .get(col_idx)
-                    .and_then(|c| c.get(row_idx))
-                    .unwrap_or(&Value::Null);
-                row_vals.push(json_to_ts_value(jv, dt_opt.unwrap()));
-            }
-            if let Err(e) = write_tree_row(
+            None => execute_tree_insert_tablet_local(
                 &req.device,
-                ts,
+                &req.timestamps,
                 &req.measurements,
-                &types,
-                row_vals,
+                &req.data_types,
+                &req.values,
                 req.is_aligned,
                 &self.server.tree_schema,
                 &self.server.storage,
                 &self.server.tree_write_config,
-            ) {
-                return (
-                    200,
-                    "OK",
-                    json!(ExecutionStatusResp {
-                        code: e.status_code().code(),
-                        message: e.to_string(),
-                    }),
-                );
-            }
+            ),
+        };
+        match res {
+            Ok(()) => (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
+                }),
+            ),
+            Err(e) => (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: e.status_code().code(),
+                    message: e.to_string(),
+                }),
+            ),
         }
-        (
-            200,
-            "OK",
-            json!(ExecutionStatusResp {
-                code: TSStatusCode::SuccessStatus.code(),
-                message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
-            }),
-        )
     }
 
     fn handle_table_sql(
@@ -652,40 +686,6 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-fn parse_dt(name: &str) -> Result<TSDataType> {
-    match name.to_ascii_uppercase().as_str() {
-        "BOOLEAN" => Ok(TSDataType::Boolean),
-        "INT32" => Ok(TSDataType::Int32),
-        "INT64" => Ok(TSDataType::Int64),
-        "FLOAT" => Ok(TSDataType::Float),
-        "DOUBLE" => Ok(TSDataType::Double),
-        "TEXT" => Ok(TSDataType::Text),
-        "STRING" => Ok(TSDataType::String),
-        "TIMESTAMP" => Ok(TSDataType::Timestamp),
-        other => Err(IoTDBError::status(
-            TSStatusCode::IllegalParameter,
-            format!("unknown data type '{other}'"),
-        )),
-    }
-}
-
-fn json_to_ts_value(v: &Value, dt: TSDataType) -> Option<TsValue> {
-    if v.is_null() {
-        return None;
-    }
-    match dt {
-        TSDataType::Boolean => v.as_bool().map(TsValue::Boolean),
-        TSDataType::Int32 => v.as_i64().map(|i| TsValue::Int32(i as i32)),
-        TSDataType::Int64 | TSDataType::Timestamp => v.as_i64().map(TsValue::Int64),
-        TSDataType::Float => v.as_f64().map(|f| TsValue::Float(f as f32)),
-        TSDataType::Double => v.as_f64().map(TsValue::Double),
-        _ => v
-            .as_str()
-            .map(|s| TsValue::Text(Binary::from_str_utf8(s)))
-            .or_else(|| Some(TsValue::Text(Binary::from_str_utf8(&v.to_string())))),
-    }
 }
 
 fn opt_ts_value_to_json(v: &Option<TsValue>) -> Value {

@@ -10,8 +10,8 @@ use clap::Parser;
 use iotdb_common::{IoTDBConfig, Properties};
 use iotdb_datanode::{
     build_tls_acceptor, detect_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
-    ClientRpcServer, ClusterPartitionCache, DataNodeInternalRpcServer, MetricsRegistry,
-    MqttBrokerServer, RestServer, TlsServerConfig,
+    spawn_datanode_cluster_loop, ClientRpcServer, ClusterPartitionCache, ClusterRuntime,
+    DataNodeInternalRpcServer, MetricsRegistry, MqttBrokerServer, RestServer, TlsServerConfig,
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -71,9 +71,18 @@ struct Args {
     /// DataNode internal RPC port for cross-node forwarding & cache sync (0 disables; standard: 10730)
     #[arg(long, default_value_t = 0)]
     internal_port: u16,
-    /// Optional seed ConfigNode address (e.g. `confignode-1:10720`) for cluster mode
+    /// Optional seed ConfigNode addresses (e.g. `confignode-1:10710,confignode-2:10710`) for cluster mode
     #[arg(long)]
     seed_config_node: Option<String>,
+    /// Optional explicit DataNode ID in cluster mode (0 = auto-assign and persist in data_dir)
+    #[arg(long, default_value_t = 0)]
+    node_id: i32,
+    /// Reachable hostname/IP advertised to ConfigNode and peer DataNodes in cluster mode
+    #[arg(long)]
+    advertise_host: Option<String>,
+    /// Data replication factor for DataRegions in cluster mode (default 2)
+    #[arg(long, default_value_t = 2)]
+    data_replication_factor: usize,
     /// Path to PEM server certificate chain to enable TLS on Thrift / REST / MQTT
     #[arg(long)]
     tls_cert: Option<PathBuf>,
@@ -217,12 +226,21 @@ async fn main() -> Result<()> {
         });
     }
 
-    if args.internal_port > 0 {
-        let i_addr = format!("{host}:{}", args.internal_port);
+    let partition_cache = Arc::new(ClusterPartitionCache::new());
+    let effective_internal_port = if args.internal_port > 0 {
+        args.internal_port
+    } else if args.seed_config_node.is_some() {
+        10730
+    } else {
+        0
+    };
+
+    if effective_internal_port > 0 {
+        let i_addr = format!("{host}:{}", effective_internal_port);
         let i_listener = TcpListener::bind(&i_addr).await?;
         let internal_srv = Arc::new(DataNodeInternalRpcServer::new(
             Arc::clone(&server),
-            Arc::new(ClusterPartitionCache::new()),
+            Arc::clone(&partition_cache),
         ));
         let i_rx = rx.clone();
         info!("DataNode internal RPC service listening on {i_addr}");
@@ -232,7 +250,37 @@ async fn main() -> Result<()> {
     }
 
     if let Some(ref seed) = args.seed_config_node {
-        info!("Cluster mode enabled with seed ConfigNode {seed}");
+        let seeds: Vec<String> = seed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !seeds.is_empty() {
+            let advertise = args.advertise_host.clone().unwrap_or_else(|| {
+                if host == "0.0.0.0" || host == "::" {
+                    "127.0.0.1".to_string()
+                } else {
+                    host.clone()
+                }
+            });
+            let runtime = Arc::new(ClusterRuntime::new(
+                args.node_id,
+                seeds.clone(),
+                advertise.clone(),
+                port,
+                effective_internal_port,
+                args.data_replication_factor,
+                data_dir.clone(),
+                Arc::clone(&partition_cache),
+            ));
+            *server.cluster.write() = Some(Arc::clone(&runtime));
+            info!(
+                "Cluster mode enabled with seed ConfigNodes {seeds:?} (advertise={advertise}, internal_port={effective_internal_port}, rf={})",
+                args.data_replication_factor
+            );
+            spawn_datanode_cluster_loop(runtime, rx.clone());
+        }
     }
 
     if args.flush_interval_secs > 0 {

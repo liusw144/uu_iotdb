@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use parking_lot::{Mutex, RwLock};
@@ -51,6 +53,8 @@ struct RaftPersistentMeta {
     voted_for: Option<i32>,
     snapshot_index: u64,
     snapshot_term: u64,
+    #[serde(default)]
+    commit_index: u64,
     members: BTreeSet<i32>,
 }
 
@@ -250,6 +254,8 @@ struct RaftInner {
     last_applied: u64,
     next_index: HashMap<i32, u64>,
     match_index: HashMap<i32, u64>,
+    last_leader_contact: Instant,
+    last_quorum_ack: Instant,
 }
 
 /// Multi-node Raft consensus group participant backed by `redb` log storage and [`StateMachine`].
@@ -280,27 +286,61 @@ impl RaftNode {
             state_machine.load_snapshot(&snap_dir)?;
             last_applied = store.meta.snapshot_index;
         }
+        let max_committed = store.meta.commit_index.min(store.last_log_index());
+        let commit_index = last_applied.max(max_committed);
+        let now = Instant::now();
         let inner = RaftInner {
             store,
             role: RaftRole::Follower,
             leader_id: None,
-            commit_index: last_applied,
+            commit_index,
             last_applied,
             next_index: HashMap::new(),
             match_index: HashMap::new(),
+            last_leader_contact: now,
+            last_quorum_ack: now,
         };
-        Ok(Self {
+        let node = Self {
             node_id,
             group_id,
             storage_dir: dir,
             state_machine,
             transport,
             inner: Mutex::new(inner),
-        })
+        };
+        {
+            let mut st = node.inner.lock();
+            node.apply_committed_locked(&mut st)?;
+        }
+        Ok(node)
     }
 
     pub fn role(&self) -> RaftRole {
         self.inner.lock().role
+    }
+
+    pub fn leader_id(&self) -> Option<i32> {
+        self.inner.lock().leader_id
+    }
+
+    pub fn leader_heartbeat_elapsed(&self) -> Duration {
+        self.inner.lock().last_leader_contact.elapsed()
+    }
+
+    /// Step down to `Follower` if this Leader has not received a majority heartbeat/replication
+    /// acknowledgement within `timeout` (prevents stale dual-leader views during network isolation).
+    pub fn step_down_if_no_quorum(&self, timeout: Duration) -> bool {
+        let mut st = self.inner.lock();
+        if st.role == RaftRole::Leader
+            && st.store.meta.members.len() > 1
+            && st.last_quorum_ack.elapsed() > timeout
+        {
+            st.role = RaftRole::Follower;
+            st.leader_id = None;
+            st.last_leader_contact = Instant::now();
+            return true;
+        }
+        false
     }
 
     pub fn current_term(&self) -> u64 {
@@ -331,6 +371,7 @@ impl RaftNode {
             st.store.save_meta()?;
             st.role = RaftRole::Candidate;
             st.leader_id = None;
+            st.last_leader_contact = Instant::now();
             let term = st.store.meta.current_term;
             let last_idx = st.store.last_log_index();
             let last_term = st.store.last_log_term();
@@ -390,6 +431,9 @@ impl RaftNode {
                 }
                 let self_last = st.store.last_log_index();
                 st.match_index.insert(self.node_id, self_last);
+                let now = Instant::now();
+                st.last_leader_contact = now;
+                st.last_quorum_ack = now;
                 return Ok(true);
             }
         }
@@ -471,9 +515,19 @@ impl RaftNode {
             return Ok(());
         }
 
-        for peer in peers {
-            self.replicate_to_peer(peer)?;
-        }
+        let peer_acks: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = peers
+                .iter()
+                .map(|&peer| scope.spawn(move || self.replicate_to_peer(peer)))
+                .collect();
+            let mut count = 0usize;
+            for h in handles {
+                if let Ok(Ok(true)) = h.join() {
+                    count += 1;
+                }
+            }
+            count
+        });
 
         // Advance commit_index to the highest index replicated on a majority of members.
         let mut st = self.inner.lock();
@@ -481,6 +535,9 @@ impl RaftNode {
             return Ok(());
         }
         let quorum = st.store.meta.members.len() / 2 + 1;
+        if 1 + peer_acks >= quorum {
+            st.last_quorum_ack = Instant::now();
+        }
         let mut matched: Vec<u64> = st
             .store
             .meta
@@ -535,6 +592,7 @@ impl RaftNode {
                 let granted = up_to_date && can_vote;
                 if granted {
                     st.store.meta.voted_for = Some(candidate_id);
+                    st.last_leader_contact = Instant::now();
                 }
                 st.store.save_meta()?;
                 Ok(RaftRpcResponse::VoteReply {
@@ -564,6 +622,7 @@ impl RaftNode {
                     st.store.save_meta()?;
                 }
                 st.leader_id = Some(leader_id);
+                st.last_leader_contact = Instant::now();
 
                 // Check prev_log consistency.
                 if prev_log_index > 0 {
@@ -628,6 +687,7 @@ impl RaftNode {
                 }
                 st.role = RaftRole::Follower;
                 st.leader_id = Some(leader_id);
+                st.last_leader_contact = Instant::now();
 
                 if last_included_index > st.last_applied {
                     let snap_dir = self.storage_dir.join("snapshot");
@@ -694,12 +754,12 @@ impl RaftNode {
         }
     }
 
-    fn replicate_to_peer(&self, peer: i32) -> Result<()> {
+    fn replicate_to_peer(&self, peer: i32) -> Result<bool> {
         for _ in 0..8 {
             let rpc = {
                 let st = self.inner.lock();
                 if st.role != RaftRole::Leader {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let next_idx = *st.next_index.get(&peer).unwrap_or(&1);
                 if next_idx <= st.store.meta.snapshot_index {
@@ -735,7 +795,7 @@ impl RaftNode {
             };
 
             let Ok(resp) = self.transport.send(self.node_id, peer, rpc) else {
-                return Ok(());
+                return Ok(false);
             };
             let mut st = self.inner.lock();
             match resp {
@@ -748,13 +808,14 @@ impl RaftNode {
                         st.store.meta.current_term = term;
                         st.store.meta.voted_for = None;
                         st.role = RaftRole::Follower;
+                        st.leader_id = None;
                         st.store.save_meta()?;
-                        return Ok(());
+                        return Ok(false);
                     }
                     if success {
                         st.match_index.insert(peer, match_index);
                         st.next_index.insert(peer, match_index + 1);
-                        return Ok(());
+                        return Ok(true);
                     } else {
                         let cur = *st.next_index.get(&peer).unwrap_or(&1);
                         let new_next = cur.saturating_sub(1).max(match_index);
@@ -766,24 +827,27 @@ impl RaftNode {
                         st.store.meta.current_term = term;
                         st.store.meta.voted_for = None;
                         st.role = RaftRole::Follower;
+                        st.leader_id = None;
                         st.store.save_meta()?;
-                        return Ok(());
+                        return Ok(false);
                     }
                     if success {
                         let snap_idx = st.store.meta.snapshot_index;
                         st.match_index.insert(peer, snap_idx);
                         st.next_index.insert(peer, snap_idx + 1);
+                        return Ok(true);
                     } else {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
-                RaftRpcResponse::VoteReply { .. } => return Ok(()),
+                RaftRpcResponse::VoteReply { .. } => return Ok(false),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn apply_committed_locked(&self, st: &mut RaftInner) -> Result<()> {
+        let mut applied_any = false;
         while st.last_applied < st.commit_index {
             let next = st.last_applied + 1;
             if let Some(entry) = st.store.entries.get(&next).cloned() {
@@ -802,6 +866,11 @@ impl RaftNode {
                 }
             }
             st.last_applied = next;
+            applied_any = true;
+        }
+        if applied_any && st.commit_index > st.store.meta.commit_index {
+            st.store.meta.commit_index = st.commit_index;
+            st.store.save_meta()?;
         }
         Ok(())
     }
@@ -945,7 +1014,8 @@ impl TcpRaftServer {
 /// Real TCP [`RaftTransport`] implementation connecting peer IDs to `SocketAddr` endpoints
 /// with bounded connect/read/write timeouts (safe to call from sync or async contexts).
 pub struct TcpRaftTransport {
-    peers: RwLock<HashMap<i32, std::net::SocketAddr>>,
+    peers: RwLock<HashMap<i32, SocketAddr>>,
+    endpoints: RwLock<HashMap<i32, String>>,
     timeout: std::time::Duration,
 }
 
@@ -959,16 +1029,58 @@ impl TcpRaftTransport {
     pub fn new(timeout: std::time::Duration) -> Self {
         Self {
             peers: RwLock::new(HashMap::new()),
+            endpoints: RwLock::new(HashMap::new()),
             timeout,
         }
     }
 
-    pub fn register_peer(&self, node_id: i32, addr: std::net::SocketAddr) {
+    pub fn register_peer(&self, node_id: i32, addr: SocketAddr) {
         self.peers.write().insert(node_id, addr);
+    }
+
+    /// Register a `host:port` endpoint string that is lazily / dynamically resolved via DNS
+    /// (supports staggered container startup and IP changes after Docker network reconnects).
+    pub fn register_peer_endpoint(&self, node_id: i32, endpoint: impl Into<String>) {
+        let ep = endpoint.into();
+        if let Ok(mut addrs) = ep.to_socket_addrs() {
+            if let Some(sock) = addrs.next() {
+                self.peers.write().insert(node_id, sock);
+            }
+        }
+        self.endpoints.write().insert(node_id, ep);
     }
 
     pub fn unregister_peer(&self, node_id: i32) {
         self.peers.write().remove(&node_id);
+        self.endpoints.write().remove(&node_id);
+    }
+
+    fn connect_peer(&self, to: i32) -> Result<std::net::TcpStream> {
+        let cached = self.peers.read().get(&to).copied();
+        if let Some(addr) = cached {
+            if let Ok(s) = std::net::TcpStream::connect_timeout(&addr, self.timeout) {
+                return Ok(s);
+            }
+        }
+        if let Some(ep) = self.endpoints.read().get(&to).cloned() {
+            if let Ok(mut addrs) = ep.to_socket_addrs() {
+                if let Some(fresh) = addrs.next() {
+                    self.peers.write().insert(to, fresh);
+                    return std::net::TcpStream::connect_timeout(&fresh, self.timeout).map_err(
+                        |e| {
+                            IoTDBError::status(
+                                TSStatusCode::InternalRequestTimeOut,
+                                format!("connect Raft peer {to} ({fresh}): {e}"),
+                            )
+                        },
+                    );
+                }
+            }
+        }
+        Err(IoTDBError::status(
+            TSStatusCode::InternalRequestTimeOut,
+            format!("no reachable TCP endpoint for Raft peer {to}"),
+        ))
     }
 }
 
@@ -976,19 +1088,7 @@ impl RaftTransport for TcpRaftTransport {
     fn send(&self, _from: i32, to: i32, req: RaftRpcRequest) -> Result<RaftRpcResponse> {
         use std::io::{Read, Write};
 
-        let addr = *self.peers.read().get(&to).ok_or_else(|| {
-            IoTDBError::status(
-                TSStatusCode::InternalRequestTimeOut,
-                format!("no TCP endpoint registered for Raft peer {to}"),
-            )
-        })?;
-        let mut stream =
-            std::net::TcpStream::connect_timeout(&addr, self.timeout).map_err(|e| {
-                IoTDBError::status(
-                    TSStatusCode::InternalRequestTimeOut,
-                    format!("connect Raft peer {to} ({addr}): {e}"),
-                )
-            })?;
+        let mut stream = self.connect_peer(to)?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
