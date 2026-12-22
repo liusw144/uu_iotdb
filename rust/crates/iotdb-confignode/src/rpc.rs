@@ -477,40 +477,57 @@ impl ConfigControlClient {
         })
     }
 
-    /// Calls the ConfigNode cluster across `seeds`, following any `NotLeader` redirect.
+    /// Calls the ConfigNode cluster across `seeds`, following any `NotLeader` redirect and
+    /// retrying briefly across transient leader-election windows.
     pub async fn call_any(
         seeds: &[String],
         req: &ConfigControlRequest,
     ) -> Result<ConfigControlResponse> {
         let mut last_err: Option<IoTDBError> = None;
-        for seed in seeds {
-            match Self::send_once(seed, req).await {
-                Ok(ConfigControlResponse::NotLeader {
-                    leader_control_addr: Some(leader_addr),
-                    ..
-                }) => match Self::send_once(&leader_addr, req).await {
-                    Ok(resp) if !matches!(resp, ConfigControlResponse::NotLeader { .. }) => {
-                        return Ok(resp);
-                    }
-                    Ok(_) => {
+        let max_attempts = match req {
+            ConfigControlRequest::GetOrCreateDataPartition { .. }
+            | ConfigControlRequest::RegisterDataNode { .. }
+            | ConfigControlRequest::RegisterConfigNode { .. } => 8,
+            _ => 3,
+        };
+        for attempt in 0..max_attempts {
+            let mut saw_not_leader = false;
+            for seed in seeds {
+                match Self::send_once(seed, req).await {
+                    Ok(ConfigControlResponse::NotLeader {
+                        leader_control_addr: Some(leader_addr),
+                        ..
+                    }) => match Self::send_once(&leader_addr, req).await {
+                        Ok(resp) if !matches!(resp, ConfigControlResponse::NotLeader { .. }) => {
+                            return Ok(resp);
+                        }
+                        Ok(_) => {
+                            saw_not_leader = true;
+                            last_err = Some(IoTDBError::status(
+                                TSStatusCode::RedirectionRecommend,
+                                "ConfigNode leader redirect did not land on leader",
+                            ));
+                        }
+                        Err(e) => last_err = Some(e),
+                    },
+                    Ok(ConfigControlResponse::NotLeader {
+                        leader_control_addr: None,
+                        ..
+                    }) => {
+                        saw_not_leader = true;
                         last_err = Some(IoTDBError::status(
                             TSStatusCode::RedirectionRecommend,
-                            "ConfigNode leader redirect did not land on leader",
+                            "ConfigNode has no elected leader yet",
                         ));
                     }
+                    Ok(resp) => return Ok(resp),
                     Err(e) => last_err = Some(e),
-                },
-                Ok(ConfigControlResponse::NotLeader {
-                    leader_control_addr: None,
-                    ..
-                }) => {
-                    last_err = Some(IoTDBError::status(
-                        TSStatusCode::RedirectionRecommend,
-                        "ConfigNode has no elected leader yet",
-                    ));
                 }
-                Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(e),
+            }
+            if attempt + 1 < max_attempts && saw_not_leader {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } else {
+                break;
             }
         }
         Err(last_err.unwrap_or_else(|| {
@@ -630,6 +647,8 @@ pub fn spawn_confignode_background_tasks(
                 _ = hb_ticker.tick() => {
                     let role = srv.raft.role();
                     if role == RaftRole::Leader {
+                        let raft = Arc::clone(&srv.raft);
+                        let _ = tokio::task::spawn_blocking(move || raft.replicate_all()).await;
                         if srv.raft.step_down_if_no_quorum(quorum_step_down_timeout) {
                             warn!(node_id, "ConfigNode Leader lost majority quorum; stepped down to Follower");
                             continue;
@@ -647,8 +666,6 @@ pub fn spawn_confignode_background_tasks(
                                 }
                             }
                         }
-                        let raft = Arc::clone(&srv.raft);
-                        let _ = tokio::task::spawn_blocking(move || raft.replicate_all()).await;
                     } else if srv.raft.members().len() > 1
                         && srv.raft.leader_heartbeat_elapsed() > election_timeout
                     {

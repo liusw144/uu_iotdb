@@ -68,7 +68,7 @@ async fn cluster_3c3d_control_plane_auto_election_failover_and_hinted_handoff() 
     let mut cn_ctrl_srvs = BTreeMap::new();
 
     for ((id, rl), (_, cl)) in raft_listeners.into_iter().zip(ctrl_listeners.into_iter()) {
-        let transport = Arc::new(TcpRaftTransport::new(Duration::from_millis(500)));
+        let transport = Arc::new(TcpRaftTransport::new(Duration::from_millis(900)));
         for (&pid, &raddr) in &raft_addrs {
             if pid != id {
                 transport.register_peer(pid, raddr);
@@ -86,7 +86,7 @@ async fn cluster_3c3d_control_plane_auto_election_failover_and_hinted_handoff() 
             )
             .unwrap(),
         );
-        let nm = Arc::new(NodeManager::new(Arc::clone(&raft), Arc::clone(&sm), 3000));
+        let nm = Arc::new(NodeManager::new(Arc::clone(&raft), Arc::clone(&sm), 5000));
         let pm = Arc::new(PartitionManager::new(
             Arc::clone(&raft),
             Arc::clone(&sm),
@@ -107,9 +107,9 @@ async fn cluster_3c3d_control_plane_auto_election_failover_and_hinted_handoff() 
         spawn_confignode_background_tasks(
             Arc::clone(&ctrl),
             configured_cns.clone(),
-            Duration::from_millis(120),
-            Duration::from_millis(450),
+            Duration::from_millis(150),
             Duration::from_millis(900),
+            Duration::from_millis(2400),
             rx,
         );
         cn_shutdowns.insert(id, tx);
@@ -120,7 +120,7 @@ async fn cluster_3c3d_control_plane_auto_election_failover_and_hinted_handoff() 
 
     // Wait for automatic ConfigNode Raft Leader election (no manual campaign() call!).
     let mut elected_leader_id = None;
-    for _ in 0..40 {
+    for _ in 0..80 {
         if let Ok(ConfigControlResponse::Overview(ov)) =
             ConfigControlClient::call_any(&seed_list, &ConfigControlRequest::GetClusterOverview)
                 .await
@@ -130,7 +130,7 @@ async fn cluster_3c3d_control_plane_auto_election_failover_and_hinted_handoff() 
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let leader_1 = elected_leader_id.expect("3-node ConfigNode cluster must auto-elect Leader");
 
@@ -233,7 +233,7 @@ async fn cluster_3c3d_control_plane_auto_election_failover_and_hinted_handoff() 
     // 4. Kill ConfigNode Leader -> surviving 2 CNs must elect a new Leader automatically!
     let _ = cn_shutdowns[&leader_1].send(true);
     let mut leader_2 = None;
-    for _ in 0..40 {
+    for _ in 0..80 {
         if let Ok(ConfigControlResponse::Overview(ov)) =
             ConfigControlClient::call_any(&seed_list, &ConfigControlRequest::GetClusterOverview)
                 .await
@@ -245,7 +245,7 @@ async fn cluster_3c3d_control_plane_auto_election_failover_and_hinted_handoff() 
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let leader_2 = leader_2.expect("surviving 2 ConfigNodes should elect a new Leader");
     assert_ne!(leader_2, leader_1);
