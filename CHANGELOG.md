@@ -4,10 +4,17 @@ All notable changes to **UU-IoTDB** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-23
+
+### Multi-Process 3C3D Clustering & Chaos Resilience
+- **Raft Quorum Step-Down & Dynamic DNS Resolution (`iotdb-consensus`)**: Persisted `commit_index` with restart replay in `RaftNode`, added parallel `std::thread::scope` peer replication and `step_down_if_no_quorum` to prevent isolated minority leaders from presenting stale leadership during network partitions, and added `TcpRaftTransport::register_peer_endpoint` for lazy/dynamic container DNS re-resolution after restarts or `docker network disconnect/connect`.
+- **ConfigNode Control-Plane RPC & Auto-Election (`iotdb-confignode`)**: Added `--control-port` (default `10710`), `--advertise-host`, `ConfigControlServer`/`ConfigControlClient` (`RegisterDataNode`, `Heartbeat`, `GetOrCreateDataPartition`, `GetClusterOverview`, `GetStatus` with automatic Leader redirection), and decoupled background Raft heartbeat/staggered-election and node-liveness watchdog tasks.
+- **DataNode Cluster Runtime, Routing & Hinted Handoff (`iotdb-datanode`, `rust/deploy/docker-compose-cluster.yml`)**: Wired `--seed-config-node`, `--node-id`, `--advertise-host`, and `--data-replication-factor` into `ClusterRuntime` for automatic DataNode registration/heartbeats, partition-routed writes (`nonQuery` + `insertTablet`), replica catch-up via bounded `pending_hints`, single-region failover & multi-shard distributed query exchange, live cluster-wide `SHOW CLUSTER` / `SHOW DATANODES` / `SHOW REGIONS`, and Prometheus cluster topology gauges. Verified end-to-end across a 6-container (`3C3D`, ~32.6 MiB combined RSS) Docker Compose cluster under `docker kill` and `docker network disconnect` fault injection.
+
 ### Security, Crash-Consistency & Fault Tolerance
 - **Unified RBAC Authentication Across Thrift & Table REST (`iotdb-datanode`)**: Wired `SessionManager` directly to the persistent `Authorizer` (`SessionManager::with_authorizer`) and removed the redundant hardcoded `root/root` check from `/rest/table/v1/*`, ensuring custom users (`CREATE USER`) and rotated `root` passwords (`ALTER USER`) work consistently across Thrift RPC, `SessionManager::open_session`, and REST.
 - **Startup Corruption Recovery & Quarantine (`iotdb-storage`, `iotdb-wal`)**: `DataRegion::open` now automatically rebuilds corrupted `.tsfile.resource` files when the underlying `.tsfile` is intact, and quarantines irreparably corrupted `.tsfile` / `.wal` files (`*.corrupted`) so the DataNode boots cleanly and continues serving all remaining healthy files.
-- **Mixed-Workload Soak Harness (`rust/scripts/soak_monitor.py`)**: Added `--mixed-workload` / `--devices` mode driving multi-device `/rest/v2/insertTablet` batch writes alongside rotating `ASC LIMIT`, `ORDER BY TIME DESC LIMIT`, and `COUNT/AVG/MIN/MAX` aggregation queries.
+- **Mixed-Workload Soak Harness & 72h Cloud Certification (`rust/scripts/soak_monitor.py`, `rust/docs/BENCHMARK_REPORT.md`)**: Added `--mixed-workload` / `--devices` mode driving multi-device `/rest/v2/insertTablet` batch writes alongside rotating `ASC LIMIT`, `ORDER BY TIME DESC LIMIT`, and `COUNT/AVG/MIN/MAX` queries; passed 72.00-hour cloud soak (~307M points across 32 devices, 8.44M requests, 0 errors, 15.14 MiB avg RSS, 3.14 ms server avg query latency, 135 MB disk).
 
 ## [0.5.2] - 2026-12-18
 
