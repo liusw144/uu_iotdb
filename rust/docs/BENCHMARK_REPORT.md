@@ -97,27 +97,38 @@ Executed on a constrained production-like cloud VM (`CentOS 7`, `glibc 2.17`, `7
 
 ---
 
-## 6. 72-Hour Continuous Cloud Soak Test (`v0.5.0` vs `v0.5.1`) & `v0.5.2` Deep Optimizations
+## 6. 72-Hour Continuous Cloud Soak Tests (`v0.5.0` → `v0.5.2`) & 6-Container 3C3D Chaos Verification
 
-Executed on a constrained cloud VM (**CentOS 7.9, Linux 3.10, Docker `--memory=256m --memory-swap=256m --cpus=1.0`**) running `soak_monitor.py` (4 concurrent threads driving 80% sequential + 20% out-of-order REST writes plus `SELECT temp FROM root.soak_long.d{0..3} LIMIT 20` queries every 10 writes, 5-minute Prometheus + `/proc` RSS/FD sampling):
+Executed on a constrained cloud VM (**CentOS 7.9, Linux 3.10, Docker `--memory=256m --memory-swap=256m --cpus=1.0`**) running `soak_monitor.py` with 5-minute Prometheus + `/proc` RSS/FD sampling:
+- `v0.5.0` / `v0.5.1`: 4 threads driving single-row writes (80% seq + 20% out-of-order) + `ASC LIMIT 20` queries across 4 devices.
+- **`v0.5.2` Mixed Workload**: 4 threads driving **batch `/rest/v2/insertTablet` (20 rows × 2 fields = 40 points/batch across 32 devices)** + rotating `ASC LIMIT 20`, `ORDER BY TIME DESC LIMIT 20`, and `COUNT/AVG/MIN/MAX` statistics-pushdown queries.
 
-| Metric | `v0.5.0` Baseline (Pre-Fix) | **`v0.5.1` Full 72h Run (Post-Fix)** |
-| --- | --- | --- |
-| **Duration / Outcome** | **16.17 h** → `ExitCode 137 (OOMKilled)` | **72.00 h (`259,200.1s`, 864 samples)** → **PASS (`OOMKilled=false`)** |
-| **Total Writes / Queries** | `1,510,218` / `149,362` (`1.66M` total) | **`22,159,668` / `2,215,964` (`24,375,632` total)** |
-| **Errors** | `1,658` (HTTP Keep-Alive rotation miscount) | **`0` (100.000% success rate)** |
-| **Process RSS (`rss_mib`)** | Grew `13.4 → 218.5 → 256 MiB` (OOM) | **Avg `11.54 MiB`** (`min 6.11`, `final 8.43 MiB`, transient compaction peak `53.85 MiB` → sawtooth recovery) |
-| **Open File Descriptors (`open_fds`)** | `20` | **`22–23`** constant across 24.37M requests (**0 FD leaks**) |
-| **Write P99 Latency** | Drifted `45 → 435 ms` | **Avg `47.40 ms`** (`min 45.91`, `max 53.92`, `final 46.92 ms`) |
-| **Query P99 Latency** | Drifted `43 → 540 ms` | **Avg `53.81 ms`** (`min 43.20`, `max 76.06`, `final 58.01 ms`; mild multi-partition slope `45.5 → 63.6 ms` across 12–16 TsFiles) |
-| **Background Compactions & Disk** | `1,264` compactions, `22 MB` | **`4,535` compactions**, `12` TsFiles, **`16 MB`** total data directory |
-| **Slow / Timed-Out / Read-Only** | `0 / 0 / 0` | **`0 / 0 / 0`** |
-| **Linux cgroup Auto-Cap** | N/A (`2 GiB` default > `256 MiB` container) | Auto-detected `256 MiB` cgroup v1 limit → capped `MemoryManager` to **75% (`192 MiB`)** |
+| Metric | `v0.5.0` Baseline (Pre-Fix) | `v0.5.1` Full 72h Run | **`v0.5.2` Full 72h Mixed-Workload Run** |
+| --- | --- | --- | --- |
+| **Duration / Outcome** | **16.17 h** → `ExitCode 137 (OOMKilled)` | **72.00 h (`259,200.1s`, 864 samples)** → **PASS** | **72.00 h (`259,200.1s`, 864 samples)** → **PASS (`OOMKilled=false`)** |
+| **Total Writes / Data Points** | `1,510,218` rows | `22,159,668` rows | **`7,676,141` batches (~`307,045,640` points across 32 devices)** |
+| **Total Queries / Requests** | `149,362` / `1.66M` | `2,215,964` / `24.38M` | **`767,613` mixed queries / `8,443,754` total (`8,443,759` REST)** |
+| **Errors** | `1,658` | **`0` (100.000% success)** | **`0` (100.000% success rate)** |
+| **Process RSS (`rss_mib`)** | Grew `13.4 → 256 MiB` (OOM) | Avg `11.54 MiB` (`final 8.43`, peak `53.85`) | **Avg `15.14 MiB`** (`min 10.72`, **`max 21.74`**, `final 19.82 MiB`) |
+| **Open File Descriptors (`open_fds`)** | `20` | `22–23` constant | **`23 → 145`** (`final 145` for `119` TsFiles; bounded by 128-slot `TsFileReaderCache` LRU, **0 FD leaks**) |
+| **Write Latency** | P99 drifted `45 → 435 ms` | P99 avg `47.40 ms` (`final 46.92 ms`) | Server avg **`33.28 ms`** (batch 40 pts); client P99 avg **`199.34 ms`** (`final 197.80 ms`) |
+| **Query Latency** | P99 drifted `43 → 540 ms` | P99 avg `53.81 ms` (`final 58.01 ms`) | Server avg **`3.14 ms`** across 307M pts; client P99 avg **`166.86 ms`** (`final 163.90 ms`, flat) |
+| **Compactions / TsFiles / Disk** | `1,264` / — / `22 MB` | `4,535` / `12` / `16 MB` | **`2,410` compactions**, `117–119` TsFiles, **`135 MB`** total (~**`0.46 B/point`**) |
+| **Slow / Timed-Out / Rejected / RO** | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` | **`0 / 0 / 0 / 0`** (`memory_peak = 1.02 MiB / 192 MiB cgroup cap`) |
 
 ### Follow-Up `v0.5.2` Optimizations (Eliminating Multi-Partition Query Drift & Adding Production Pushdowns)
 - **Positional TsFile I/O + Cross-Partition `LIMIT` Pruning** (`history_growth_query_cost_tests`, release): Across **800,000 points in 8 time partitions**, `LIMIT 20` dropped from `6.98 ms` (whole-file `std::fs::read`) to **`0.87 ms` (~8× faster)** without opening out-of-window partitions.
 - **`ORDER BY TIME DESC LIMIT 20` & Zero-Decompression `ChunkMetadata::Statistics` Aggregations** (`six_deep_optimizations_tests`, unoptimized debug): Across **600,000 points (4 partitions, 12 chunks)**, `ORDER BY TIME DESC LIMIT 20 OFFSET 5` ran in **`1.70 ms`** (1 tail chunk scanned), and all 7 aggregations (`COUNT / SUM / AVG / MIN / MAX / FIRST / LAST`) completed in **`1.91 ms` total** (`0.27 ms` each, **`chunks_decoded == 0`**).
 - **Off-Lock MVCC `RegionSeriesSnapshot`, $O(\log D + \log M)$ B-Tree Descent + `TsFileReaderCache`, Streaming Compaction, and Native Prometheus Latency Histograms** (`iotdb_rust_write_duration_seconds`, `iotdb_rust_query_duration_seconds`).
+
+### Multi-Container 3C3D Cluster Chaos Verification (WSL2 Docker Compose, 6 Containers × `128 MiB / 0.5 CPU`)
+Verified with 3 ConfigNodes (`uu-iotdb-cn1..3`) + 3 DataNodes (`uu-iotdb-dn1..3`, `rf=2`) on a live Docker bridge network:
+- **Boot & Auto-Election**: 6/6 nodes `Running`, automatic Raft Leader election (`cn1`) and DataNode registration (`101/102/103`) visible via `SHOW CLUSTER` and `SHOW REGIONS`.
+- **Cross-Node Writes & Queries**: Writes via `dn101`/`dn102` (SQL + `insertTablet`) queried from `dn103` returned exact `COUNT / AVG / MAX`.
+- **ConfigNode Leader `docker kill` Failover**: Automatic failover `cn1 → cn2` in **`15.74s`**, writes/queries uninterrupted, `cn1` rejoined as `Running` Follower.
+- **Network Partition (`docker network disconnect`) on CN Leader & DataNode**: Minority CN stepped down while surviving quorum elected a new leader and accepted new databases/writes; isolated `dn103` was marked `Unknown` while cluster kept writing, and after `docker network connect`, `dn103` caught up via hinted handoff and served consistent `COUNT=40`.
+- **DataNode `docker kill` & Recovery**: Killing `dn102` caused **0 data loss** (`COUNT=45` from surviving nodes), recovering cleanly to `6/6 Running` on `docker start`.
+- **Total 6-Container Cluster Memory Footprint (`docker stats`)**: **`~32.6 MiB` combined** (`cn1–cn3`: `4.28 / 4.92 / 4.50 MiB`; `dn1–dn3`: `7.18 / 5.42 / 6.34 MiB`).
 
 ---
 
