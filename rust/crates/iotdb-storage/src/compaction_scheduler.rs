@@ -262,6 +262,12 @@ impl CompactionTask {
         for src in self.seq_files.iter().chain(self.unseq_files.iter()) {
             remove_tsfile_and_sidecars(&src.tsfile_path);
         }
+        self.remove_compaction_log();
+    }
+
+    /// Removes only the `.compaction.log` journal (used when source TsFile deletion is handled
+    /// via MVCC deferred unlink in [`crate::TsFileManager::delete_or_defer_files`]).
+    pub fn remove_compaction_log(&self) {
         let _ = fs::remove_file(&self.log_path);
     }
 

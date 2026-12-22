@@ -955,7 +955,8 @@ impl DataRegion {
     }
 
     /// Phase 3 of 3-phase decoupled compaction: atomically swaps source files for the merged
-    /// TsFile, releases source file pins, and only then removes old source files and `.compaction.log`.
+    /// TsFile, releases compaction's source pins, removes `.compaction.log`, and deletes old
+    /// source files immediately or defers unlinking until any concurrent MVCC readers finish.
     pub fn commit_compaction_result(&mut self, done: CompletedCompaction) {
         for p in &done.src_paths {
             self.tsfile_manager.unpin_file(p);
@@ -963,7 +964,8 @@ impl DataRegion {
         self.tsfile_manager.remove_by_paths(&done.src_paths);
         self.tsfile_manager
             .add(done.partition_id, done.new_resource);
-        done.task.cleanup_sources_and_log();
+        done.task.remove_compaction_log();
+        self.tsfile_manager.delete_or_defer_files(&done.src_paths);
     }
 
     /// Releases source file pins if an off-lock [`PendingCompaction::execute`] fails.

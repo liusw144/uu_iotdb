@@ -718,11 +718,28 @@ impl TsFileReaderCache {
     }
 }
 
+/// Removes a TsFile and its sidecar files (`.resource`, `.mods2`, `.mods`) from disk.
+pub(crate) fn remove_tsfile_and_sidecars(tsfile_path: &Path) {
+    let _ = fs::remove_file(tsfile_path);
+    let _ = fs::remove_file(format!("{}.resource", tsfile_path.to_string_lossy()));
+    let _ = fs::remove_file(format!("{}.mods2", tsfile_path.to_string_lossy()));
+    let _ = fs::remove_file(format!("{}.mods", tsfile_path.to_string_lossy()));
+}
+
+#[derive(Debug, Default)]
+struct PinState {
+    pins: std::collections::HashMap<PathBuf, usize>,
+    pending_deletes: std::collections::HashSet<PathBuf>,
+}
+
 /// RAII pin guard releasing pinned TsFile paths automatically when dropped (enabling off-lock
-/// MVCC snapshot reads without re-acquiring the `DataRegion` mutex).
+/// MVCC snapshot reads without re-acquiring the `DataRegion` mutex). When the last pin on a
+/// file marked for deferred deletion is released, the cached handle is evicted and the file
+/// is unlinked from disk.
 #[derive(Debug)]
 pub struct PinnedFilesGuard {
-    table: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<PathBuf, usize>>>,
+    state: std::sync::Arc<parking_lot::Mutex<PinState>>,
+    reader_cache: std::sync::Arc<TsFileReaderCache>,
     paths: Vec<PathBuf>,
 }
 
@@ -731,15 +748,27 @@ impl Drop for PinnedFilesGuard {
         if self.paths.is_empty() {
             return;
         }
-        let mut pinned = self.table.lock();
-        for p in &self.paths {
-            if let Some(cnt) = pinned.get_mut(p) {
-                if *cnt <= 1 {
-                    pinned.remove(p);
-                } else {
-                    *cnt -= 1;
+        let mut to_delete = Vec::new();
+        {
+            let mut st = self.state.lock();
+            for p in &self.paths {
+                let mut released_all = false;
+                if let Some(cnt) = st.pins.get_mut(p) {
+                    if *cnt <= 1 {
+                        st.pins.remove(p);
+                        released_all = true;
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+                if released_all && st.pending_deletes.remove(p) {
+                    to_delete.push(p.clone());
                 }
             }
+        }
+        for p in to_delete {
+            self.reader_cache.invalidate(&p);
+            remove_tsfile_and_sidecars(&p);
         }
     }
 }
@@ -749,8 +778,8 @@ impl Drop for PinnedFilesGuard {
 pub struct TsFileManager {
     sequence_files: BTreeMap<i64, Vec<TsFileResource>>,
     unsequence_files: BTreeMap<i64, Vec<TsFileResource>>,
-    /// Reference-counted pinned TsFiles (active MVCC snapshot queries, off-lock compaction, or Pipe extraction).
-    pinned_files: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<PathBuf, usize>>>,
+    /// Reference-counted pinned TsFiles and MVCC deferred-deletion set.
+    pin_state: std::sync::Arc<parking_lot::Mutex<PinState>>,
     /// Bounded LRU cache of open `TsFileSequenceReader` handles for managed TsFiles.
     reader_cache: std::sync::Arc<TsFileReaderCache>,
 }
@@ -844,38 +873,69 @@ impl TsFileManager {
     /// Upstream `#19508`: Pins a TsFile path (e.g. during Pipe historical TsFile extraction)
     /// so background Compaction will not delete or compact it while it is being read.
     pub fn pin_file(&self, path: PathBuf) {
-        *self.pinned_files.lock().entry(path).or_insert(0) += 1;
+        *self.pin_state.lock().pins.entry(path).or_insert(0) += 1;
     }
 
     /// Pins multiple TsFile paths and returns an RAII [`PinnedFilesGuard`] that automatically
     /// unpins them on drop without requiring the `DataRegion` mutex.
     pub fn pin_files_with_guard(&self, paths: Vec<PathBuf>) -> PinnedFilesGuard {
         if !paths.is_empty() {
-            let mut guard = self.pinned_files.lock();
+            let mut st = self.pin_state.lock();
             for p in &paths {
-                *guard.entry(p.clone()).or_insert(0) += 1;
+                *st.pins.entry(p.clone()).or_insert(0) += 1;
             }
         }
         PinnedFilesGuard {
-            table: std::sync::Arc::clone(&self.pinned_files),
+            state: std::sync::Arc::clone(&self.pin_state),
+            reader_cache: std::sync::Arc::clone(&self.reader_cache),
             paths,
         }
     }
 
-    /// Releases one pin reference on `path`.
+    /// Releases one pin reference on `path`, executing any deferred unlink if the refcount reaches 0.
     pub fn unpin_file(&self, path: &Path) {
-        let mut pinned = self.pinned_files.lock();
-        if let Some(cnt) = pinned.get_mut(path) {
-            if *cnt <= 1 {
-                pinned.remove(path);
-            } else {
-                *cnt -= 1;
+        let should_delete = {
+            let mut st = self.pin_state.lock();
+            let mut released_all = false;
+            if let Some(cnt) = st.pins.get_mut(path) {
+                if *cnt <= 1 {
+                    st.pins.remove(path);
+                    released_all = true;
+                } else {
+                    *cnt -= 1;
+                }
             }
+            released_all && st.pending_deletes.remove(path)
+        };
+        if should_delete {
+            self.reader_cache.invalidate(path);
+            remove_tsfile_and_sidecars(path);
+        }
+    }
+
+    /// Immediately deletes unpinned files (and sidecars) from disk, or defers deletion until
+    /// all active [`PinnedFilesGuard`] readers release their pins (MVCC-safe on Windows & POSIX).
+    pub fn delete_or_defer_files(&self, paths: &[PathBuf]) {
+        let mut delete_now = Vec::new();
+        {
+            let mut st = self.pin_state.lock();
+            for p in paths {
+                if st.pins.get(p).copied().unwrap_or(0) == 0 {
+                    st.pending_deletes.remove(p);
+                    delete_now.push(p.clone());
+                } else {
+                    st.pending_deletes.insert(p.clone());
+                }
+            }
+        }
+        for p in delete_now {
+            self.reader_cache.invalidate(&p);
+            remove_tsfile_and_sidecars(&p);
         }
     }
 
     /// Returns `true` if `path` currently has an active pin (must be skipped by Compaction / TTL).
     pub fn is_pinned(&self, path: &Path) -> bool {
-        self.pinned_files.lock().get(path).copied().unwrap_or(0) > 0
+        self.pin_state.lock().pins.get(path).copied().unwrap_or(0) > 0
     }
 }

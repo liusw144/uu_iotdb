@@ -84,14 +84,11 @@ pub fn purge_expired_tsfiles(region: &mut DataRegion, ttl_lower_bound: i64) -> R
         }
     }
     if !expired_paths.is_empty() {
-        // Evict cached reader file handles BEFORE unlinking files on disk (critical on Windows).
+        // Evict cached reader file handles and defer unlinking any file concurrently pinned by a reader.
         region.tsfile_manager_mut().remove_by_paths(&expired_paths);
-    }
-    for path in &expired_paths {
-        let _ = fs::remove_file(path);
-        let _ = fs::remove_file(format!("{}.resource", path.to_string_lossy()));
-        let _ = fs::remove_file(format!("{}.mods2", path.to_string_lossy()));
-        let _ = fs::remove_file(format!("{}.mods", path.to_string_lossy()));
+        region
+            .tsfile_manager()
+            .delete_or_defer_files(&expired_paths);
     }
     Ok(expired_paths.len())
 }
