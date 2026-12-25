@@ -29,6 +29,9 @@ use crate::config::TSFileConfig;
 use crate::constant::{MetaMarker, TsFileConstant};
 use crate::device_id::DeviceID;
 use crate::encoding::get_decoder_by_type;
+use crate::encrypt::{
+    EncryptAlgorithm, EncryptConfig, PROP_ENCRYPT_IV, PROP_ENCRYPT_KEY_CHECK, PROP_ENCRYPT_TYPE,
+};
 use crate::enums::{MetadataIndexNodeType, TSDataType};
 use crate::error::{Result, TsFileError};
 use crate::header::{ChunkHeader, PageHeader};
@@ -231,7 +234,9 @@ impl PageReader {
                 TSDataType::Double => TsValue::Double(val_dec.read_f64(&mut value_buf)?),
                 TSDataType::Text => TsValue::Text(val_dec.read_binary(&mut value_buf)?),
                 TSDataType::String => TsValue::String(val_dec.read_binary(&mut value_buf)?),
-                TSDataType::Blob => TsValue::Blob(val_dec.read_binary(&mut value_buf)?),
+                TSDataType::Blob | TSDataType::Object => {
+                    TsValue::Blob(val_dec.read_binary(&mut value_buf)?)
+                }
                 other => {
                     return Err(TsFileError::InvalidArgument(format!(
                         "unsupported PageReader data type: {other:?}"
@@ -416,6 +421,7 @@ pub struct TsFileSequenceReader {
     file_metadata_pos: usize,
     file_metadata_size: usize,
     file_metadata: TsFileMetadata,
+    decrypt_config: Option<EncryptConfig>,
 }
 
 impl TsFileSequenceReader {
@@ -424,17 +430,38 @@ impl TsFileSequenceReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Self::from_source(ByteSource::File {
-            file: Arc::new(file),
-            len,
-        })
+        Self::from_source(
+            ByteSource::File {
+                file: Arc::new(file),
+                len,
+            },
+            None,
+        )
+    }
+
+    /// Opens an encrypted TsFile using the provided [`EncryptConfig`] (validating algorithm and key).
+    pub fn open_encrypted(path: impl AsRef<Path>, key: [u8; 16]) -> Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Self::from_source(
+            ByteSource::File {
+                file: Arc::new(file),
+                len,
+            },
+            Some(key),
+        )
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
-        Self::from_source(ByteSource::Memory(Arc::new(data)))
+        Self::from_source(ByteSource::Memory(Arc::new(data)), None)
     }
 
-    fn from_source(data: ByteSource) -> Result<Self> {
+    /// Opens an encrypted in-memory TsFile using the provided 16-byte key.
+    pub fn from_bytes_encrypted(data: Vec<u8>, key: [u8; 16]) -> Result<Self> {
+        Self::from_source(ByteSource::Memory(Arc::new(data)), Some(key))
+    }
+
+    fn from_source(data: ByteSource, decrypt_key: Option<[u8; 16]>) -> Result<Self> {
         let magic = TsFileConstant::MAGIC_BYTES;
         let mlen = magic.len() as u64;
         let total = data.len();
@@ -477,13 +504,24 @@ impl TsFileSequenceReader {
         let file_metadata = TsFileMetadata::deserialize_slice(&mut meta_slice, version, true)?;
         drop(meta_buf);
 
+        let decrypt_config = resolve_decrypt_config(&file_metadata, decrypt_key)?;
+
         Ok(Self {
             data,
             version,
             file_metadata_pos,
             file_metadata_size,
             file_metadata,
+            decrypt_config,
         })
+    }
+
+    /// Returns the transparent encryption algorithm declared in this TsFile's metadata.
+    pub fn encryption_algorithm(&self) -> EncryptAlgorithm {
+        self.decrypt_config
+            .as_ref()
+            .map(|c| c.algorithm)
+            .unwrap_or(EncryptAlgorithm::Unencrypted)
     }
 
     #[inline]
@@ -954,12 +992,16 @@ impl TsFileSequenceReader {
                 remaining: available as usize,
             });
         }
-        let data = if header_len + data_size <= window.len() {
+        let raw_data = if header_len + data_size <= window.len() {
             window[header_len..header_len + data_size].to_vec()
         } else {
             self.data
                 .read_range(data_start, data_start + data_size as u64)?
                 .into_owned()
+        };
+        let data = match &self.decrypt_config {
+            Some(cfg) => cfg.apply_ctr(offset, &raw_data),
+            None => raw_data,
         };
         Ok(Chunk {
             header,
@@ -1117,4 +1159,52 @@ impl TsFileSequenceReader {
             "tables": tables_arr,
         }))
     }
+}
+
+fn resolve_decrypt_config(
+    meta: &TsFileMetadata,
+    decrypt_key: Option<[u8; 16]>,
+) -> Result<Option<EncryptConfig>> {
+    let Some(Some(raw_type)) = meta.ts_file_properties.get(PROP_ENCRYPT_TYPE) else {
+        return Ok(None);
+    };
+    let type_str = std::str::from_utf8(raw_type).map_err(|_| {
+        TsFileError::Corrupted("invalid UTF-8 in encrypt_type TsFile property".into())
+    })?;
+    let algo = EncryptAlgorithm::from_property_str(type_str)?;
+    if algo == EncryptAlgorithm::Unencrypted {
+        return Ok(None);
+    }
+    let key = decrypt_key.ok_or_else(|| {
+        TsFileError::InvalidArgument(format!(
+            "TsFile is encrypted with {} and requires a 16-byte decryption key",
+            algo.as_property_str()
+        ))
+    })?;
+    let iv_bytes = meta
+        .ts_file_properties
+        .get(PROP_ENCRYPT_IV)
+        .and_then(|v| v.as_deref())
+        .ok_or_else(|| TsFileError::Corrupted("missing encrypt_iv TsFile property".into()))?;
+    if iv_bytes.len() != 16 {
+        return Err(TsFileError::Corrupted(format!(
+            "invalid encrypt_iv length: {}",
+            iv_bytes.len()
+        )));
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(iv_bytes);
+    let cfg = EncryptConfig {
+        algorithm: algo,
+        key,
+        iv,
+    };
+    if let Some(Some(expected_check)) = meta.ts_file_properties.get(PROP_ENCRYPT_KEY_CHECK) {
+        if expected_check.as_slice() != cfg.key_check_token() {
+            return Err(TsFileError::InvalidArgument(
+                "invalid TsFile decryption key (key check failed)".into(),
+            ));
+        }
+    }
+    Ok(Some(cfg))
 }

@@ -1205,6 +1205,7 @@ fn parse_ts_data_type(s: &str) -> Result<TSDataType> {
         "TIMESTAMP" => Ok(TSDataType::Timestamp),
         "DATE" => Ok(TSDataType::Date),
         "BLOB" => Ok(TSDataType::Blob),
+        "OBJECT" => Ok(TSDataType::Object),
         other => Err(IoTDBError::status(
             TSStatusCode::IllegalParameter,
             format!("unsupported data type '{other}'"),

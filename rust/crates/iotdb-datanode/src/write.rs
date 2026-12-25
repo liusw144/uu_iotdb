@@ -274,7 +274,7 @@ pub fn handle_insert_tablet_rpc(
                     vals.push(Some(TsValue::Double(f64::from_bits(bits))));
                 }
             }
-            TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
                 for _ in 0..row_count {
                     let len = read_i32_slice(&mut val_cursor)?;
                     if len < 0 || val_cursor.len() < len as usize {
@@ -288,7 +288,7 @@ pub fn handle_insert_tablet_rpc(
                     let bin = Binary::new(head.to_vec());
                     let v = match dt {
                         TSDataType::String => TsValue::String(bin),
-                        TSDataType::Blob => TsValue::Blob(bin),
+                        TSDataType::Blob | TSDataType::Object => TsValue::Blob(bin),
                         _ => TsValue::Text(bin),
                     };
                     vals.push(Some(v));
@@ -692,7 +692,9 @@ fn coerce_literal_to_tsvalue(lit: &LiteralVal, target: TSDataType) -> Result<TsV
             Ok(TsValue::String(Binary::from(b.to_string().as_str())))
         }
         (TSDataType::Text, LiteralVal::Str(s)) => Ok(TsValue::Text(Binary::from(s.as_str()))),
-        (TSDataType::Blob, LiteralVal::Str(s)) => Ok(TsValue::Blob(Binary::from(s.as_str()))),
+        (TSDataType::Blob | TSDataType::Object, LiteralVal::Str(s)) => {
+            Ok(TsValue::Blob(Binary::from(s.as_str())))
+        }
         (TSDataType::Date, LiteralVal::Int(i)) => Ok(TsValue::Date(*i as i32)),
         (TSDataType::Date, LiteralVal::Str(s)) => Ok(TsValue::Date(parse_date_str(s)?)),
         _ => Err(IoTDBError::status(

@@ -25,6 +25,7 @@ use crate::catalog::normalize_ident;
 use crate::cluster::execute_tree_insert_tablet_local;
 use crate::cq::try_execute_cq_sql;
 use crate::executor::execute_statement_with_forecast_backend;
+use crate::ops_sql::try_execute_tree_ops_sql;
 use crate::pipe_runtime::try_execute_pipe_sql;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
@@ -463,6 +464,26 @@ impl RestServer {
             .or_else(|| try_execute_subscription_sql(&self.server, &req.sql, username, false))
             .or_else(|| try_execute_trigger_udf_sql(&self.server, &req.sql, username, false))
             .or_else(|| try_execute_cq_sql(&self.server, &req.sql, username, false))
+            .or_else(|| {
+                match try_execute_tree_ops_sql(
+                    &req.sql,
+                    username,
+                    &self.server.auth,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                ) {
+                    Ok(opt) => opt,
+                    Err(e) => Some(iotdb_thrift::client::TsExecuteStatementResp {
+                        status: iotdb_thrift::common::TsStatus {
+                            code: e.status_code().code(),
+                            message: Some(iotdb_thrift::pilota::FastStr::from(e.to_string())),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                }
+            })
         {
             let msg = resp
                 .status
@@ -1568,6 +1589,7 @@ fn parse_rest_data_type(name: &str) -> Result<TSDataType> {
         "TEXT" => Ok(TSDataType::Text),
         "STRING" => Ok(TSDataType::String),
         "BLOB" => Ok(TSDataType::Blob),
+        "OBJECT" => Ok(TSDataType::Object),
         "TIMESTAMP" => Ok(TSDataType::Timestamp),
         "DATE" => Ok(TSDataType::Date),
         other => Err(IoTDBError::status(
@@ -1675,7 +1697,10 @@ fn build_table_thrift_tablet_req(req: &TableInsertTabletJson) -> Result<TsInsert
                     TSDataType::Float => val_buf.put_f32(0.0),
                     TSDataType::Int64 | TSDataType::Timestamp => val_buf.put_i64(0),
                     TSDataType::Double => val_buf.put_f64(0.0),
-                    TSDataType::Text | TSDataType::String | TSDataType::Blob => val_buf.put_i32(0),
+                    TSDataType::Text
+                    | TSDataType::String
+                    | TSDataType::Blob
+                    | TSDataType::Object => val_buf.put_i32(0),
                     _ => {}
                 }
                 continue;
@@ -1736,7 +1761,7 @@ fn build_table_thrift_tablet_req(req: &TableInsertTabletJson) -> Result<TsInsert
                     })?;
                     val_buf.put_f64(v);
                 }
-                TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+                TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
                     let s = match cell {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),

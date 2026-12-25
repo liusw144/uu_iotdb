@@ -2770,7 +2770,7 @@ where
             }
             Arc::new(b.finish())
         }
-        TSDataType::Blob => {
+        TSDataType::Blob | TSDataType::Object => {
             let mut b = BinaryBuilder::with_capacity(cap, cap * 16);
             for v in iter {
                 match v {

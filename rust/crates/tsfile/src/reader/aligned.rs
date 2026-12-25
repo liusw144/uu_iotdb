@@ -184,7 +184,7 @@ pub(crate) fn read_typed_value(
         TSDataType::Double => Ok(TsValue::Double(val_dec.read_f64(value_buf)?)),
         TSDataType::Text => Ok(TsValue::Text(val_dec.read_binary(value_buf)?)),
         TSDataType::String => Ok(TsValue::String(val_dec.read_binary(value_buf)?)),
-        TSDataType::Blob => Ok(TsValue::Blob(val_dec.read_binary(value_buf)?)),
+        TSDataType::Blob | TSDataType::Object => Ok(TsValue::Blob(val_dec.read_binary(value_buf)?)),
         other => Err(TsFileError::InvalidArgument(format!(
             "unsupported value data type: {other:?}"
         ))),

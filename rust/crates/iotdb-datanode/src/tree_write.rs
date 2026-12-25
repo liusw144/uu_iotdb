@@ -126,9 +126,8 @@ pub fn parse_str_as_type(raw: &str, dt: TSDataType) -> Result<TsValue> {
                 format!("cannot parse '{raw}' as DOUBLE"),
             )
         }),
-        TSDataType::Text | TSDataType::String | TSDataType::Blob => {
-            Ok(TsValue::Text(Binary::from_str_utf8(raw)))
-        }
+        TSDataType::Text | TSDataType::String => Ok(TsValue::Text(Binary::from_str_utf8(raw))),
+        TSDataType::Blob | TSDataType::Object => Ok(TsValue::Blob(Binary::from_str_utf8(raw))),
         _ => Err(IoTDBError::status(
             TSStatusCode::DataTypeMismatch,
             format!("unsupported data type {dt:?}"),
@@ -158,7 +157,11 @@ fn coerce_value(val: TsValue, target: TSDataType) -> Result<TsValue> {
         (TsValue::Float(f), TSDataType::Double) => Ok(TsValue::Double(f as f64)),
         (TsValue::Double(d), TSDataType::Float) => Ok(TsValue::Float(d as f32)),
         (v @ TsValue::Double(_), TSDataType::Double) => Ok(v),
-        (v @ TsValue::Text(_), TSDataType::Text | TSDataType::String | TSDataType::Blob) => Ok(v),
+        (v @ TsValue::Text(_), TSDataType::Text | TSDataType::String) => Ok(v),
+        (
+            TsValue::Text(b) | TsValue::String(b) | TsValue::Blob(b),
+            TSDataType::Blob | TSDataType::Object,
+        ) => Ok(TsValue::Blob(b)),
         (other, tgt) => Err(IoTDBError::status(
             TSStatusCode::DataTypeMismatch,
             format!("cannot coerce value {other:?} to {tgt:?}"),
@@ -301,7 +304,7 @@ pub fn decode_record_values_buffer(buf: &[u8], count: usize) -> Result<DecodedRe
             TSDataType::Int64 | TSDataType::Timestamp => TsValue::Int64(read_i64_slice(&mut cur)?),
             TSDataType::Float => TsValue::Float(f32::from_bits(read_i32_slice(&mut cur)? as u32)),
             TSDataType::Double => TsValue::Double(f64::from_bits(read_i64_slice(&mut cur)? as u64)),
-            TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
                 let len = read_i32_slice(&mut cur)?;
                 if len < 0 || (len as usize) > cur.len() {
                     return Err(IoTDBError::status(
@@ -811,7 +814,7 @@ fn decode_tablet_column(
             TSDataType::Int64 | TSDataType::Timestamp => TsValue::Int64(read_i64_slice(cur)?),
             TSDataType::Float => TsValue::Float(f32::from_bits(read_i32_slice(cur)? as u32)),
             TSDataType::Double => TsValue::Double(f64::from_bits(read_i64_slice(cur)? as u64)),
-            TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
                 let len = read_i32_slice(cur)?;
                 if len < 0 || (len as usize) > cur.len() {
                     return Err(IoTDBError::status(
@@ -1252,6 +1255,7 @@ fn parse_data_type_name(name: &str) -> Result<TSDataType> {
         "TEXT" => Ok(TSDataType::Text),
         "STRING" => Ok(TSDataType::String),
         "BLOB" => Ok(TSDataType::Blob),
+        "OBJECT" => Ok(TSDataType::Object),
         "TIMESTAMP" => Ok(TSDataType::Timestamp),
         "DATE" => Ok(TSDataType::Date),
         other => Err(IoTDBError::status(
@@ -1393,7 +1397,7 @@ pub fn encode_tablet_column(dt: TSDataType, values: &[Option<TsValue>]) -> Vec<u
                 };
                 out.extend_from_slice(&d.to_bits().to_be_bytes());
             }
-            TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
                 let bytes = match v_opt {
                     Some(TsValue::Text(b)) => b.values(),
                     _ => &[],

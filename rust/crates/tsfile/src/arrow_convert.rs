@@ -64,7 +64,7 @@ pub fn ts_data_type_to_arrow(dt: TSDataType, timestamp_unit: Option<TimeUnit>) -
         TSDataType::Float => Ok(DataType::Float32),
         TSDataType::Double => Ok(DataType::Float64),
         TSDataType::Text | TSDataType::String => Ok(DataType::Utf8),
-        TSDataType::Blob => Ok(DataType::Binary),
+        TSDataType::Blob | TSDataType::Object => Ok(DataType::Binary),
         TSDataType::Date => Ok(DataType::Date32),
         TSDataType::Timestamp => match timestamp_unit {
             Some(u) => Ok(DataType::Timestamp(u, None)),
@@ -274,7 +274,7 @@ fn build_arrow_column(
             }
             Ok(Arc::new(b.finish()))
         }
-        TSDataType::Blob => {
+        TSDataType::Blob | TSDataType::Object => {
             let mut b = BinaryBuilder::new();
             for v in values {
                 match v {
@@ -282,7 +282,7 @@ fn build_arrow_column(
                     None => b.append_null(),
                     Some(other) => {
                         return Err(TsFileError::InvalidArgument(format!(
-                            "expected Blob, got {other:?}"
+                            "expected Blob/Object, got {other:?}"
                         )));
                     }
                 }
@@ -442,7 +442,7 @@ fn extract_ts_column(array: &ArrayRef, target_type: TSDataType) -> Result<Vec<Op
                 });
             }
         }
-        TSDataType::Blob => {
+        TSDataType::Blob | TSDataType::Object => {
             let arr = array
                 .as_any()
                 .downcast_ref::<BinaryArray>()

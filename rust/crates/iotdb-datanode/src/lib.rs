@@ -40,8 +40,8 @@ pub use ainode_ops::{
     DataNodeForecastBackend, LocalAINodeRegistry,
 };
 pub use auth::{
-    md5_hex, Authorizer, PrivilegeSet, RoleRecord, SystemPrivilege, TablePrivilege, TableScope,
-    TreePrivilege, UserRecord,
+    md5_hex, Authorizer, ExternalAuthProvider, LdapAuthConfig, LdapAuthProvider, PrivilegeSet,
+    RoleRecord, SystemPrivilege, TablePrivilege, TableScope, TreePrivilege, UserRecord,
 };
 pub use catalog::{
     Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEntry, TableMeta, TableViewMeta,
@@ -95,7 +95,10 @@ pub use subscription_runtime::{
     PipeSubscribeRequestType, SubscribeCommitBody, SubscribeHandshakeBody, SubscribePollBody,
     SubscribeTopicsBody, SubscriptionDeliveryEnvelope, SubscriptionRuntime, SubscriptionSqlCommand,
 };
-pub use tls::{build_tls_acceptor, build_tls_connector, TlsServerConfig};
+pub use tls::{
+    build_hot_reload_tls_acceptor, build_tls_acceptor, build_tls_connector, HotReloadCertResolver,
+    TlsServerConfig,
+};
 pub use tree_executor::execute_tree_statement;
 pub use tree_write::{
     decode_record_values_buffer, encode_record_values_buffer, encode_tablet_column,

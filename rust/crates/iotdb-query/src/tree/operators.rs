@@ -4,7 +4,8 @@
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/execution/operator/process/last/
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/execution/operator/sink/IdentitySinkOperator.java
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
 use iotdb_plan_serde::{InsertRowNode, WritePlanNode};
@@ -26,20 +27,77 @@ use super::planner::{
     ExpandedSeries, TreeDataSource, TreeQueryPlan,
 };
 
-/// In-memory `LastCache` for tree-model `SELECT LAST` queries (`full_path -> (time, value, data_type)`).
-#[derive(Debug, Default)]
+/// In-memory `LastCache` for tree-model `SELECT LAST` queries (`full_path -> (time, value, data_type)`),
+/// with per-database enable/disable switches and invalidation versioning.
+#[derive(Debug)]
 pub struct TreeLastCache {
     entries: RwLock<BTreeMap<String, (i64, TsValue, TSDataType)>>,
+    global_enabled: AtomicBool,
+    disabled_prefixes: RwLock<BTreeSet<String>>,
+    invalidation_version: AtomicU64,
+}
+
+impl Default for TreeLastCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TreeLastCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: RwLock::new(BTreeMap::new()),
+            global_enabled: AtomicBool::new(true),
+            disabled_prefixes: RwLock::new(BTreeSet::new()),
+            invalidation_version: AtomicU64::new(0),
+        }
     }
 
-    /// Updates the cached last point if `time >= existing_time`.
+    pub fn set_global_enabled(&self, enabled: bool) {
+        self.global_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.entries.write().clear();
+            self.invalidation_version.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_global_enabled(&self) -> bool {
+        self.global_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables Last Cache for a database/path prefix (e.g. `root.sg1`).
+    /// Disabling immediately purges all cached entries under that prefix.
+    pub fn set_database_enabled(&self, database: &str, enabled: bool) {
+        let prefix = database.trim_end_matches('.').to_string();
+        if enabled {
+            self.disabled_prefixes.write().remove(&prefix);
+        } else {
+            self.disabled_prefixes.write().insert(prefix.clone());
+            self.invalidate_prefix(&prefix);
+        }
+    }
+
+    pub fn is_enabled_for_path(&self, full_path: &str) -> bool {
+        if !self.global_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let guard = self.disabled_prefixes.read();
+        !guard.iter().any(|p| {
+            full_path == p
+                || (full_path.starts_with(p) && full_path.as_bytes().get(p.len()) == Some(&b'.'))
+        })
+    }
+
+    pub fn invalidation_version(&self) -> u64 {
+        self.invalidation_version.load(Ordering::Relaxed)
+    }
+
+    /// Updates the cached last point if enabled for `full_path` and `time >= existing_time`.
     pub fn update(&self, full_path: impl Into<String>, time: i64, value: TsValue, dt: TSDataType) {
         let key = full_path.into();
+        if !self.is_enabled_for_path(&key) {
+            return;
+        }
         let mut guard = self.entries.write();
         match guard.get(&key) {
             Some((existing_t, _, _)) if *existing_t > time => {}
@@ -63,16 +121,33 @@ impl TreeLastCache {
         if !is_complete_region_result {
             return false;
         }
-        self.update(full_path, time, value, dt);
+        let key = full_path.into();
+        if !self.is_enabled_for_path(&key) {
+            return false;
+        }
+        self.update(key, time, value, dt);
         true
     }
 
     pub fn get(&self, full_path: &str) -> Option<(i64, TsValue, TSDataType)> {
+        if !self.is_enabled_for_path(full_path) {
+            return None;
+        }
         self.entries.read().get(full_path).cloned()
     }
 
     pub fn invalidate(&self, full_path: &str) {
         self.entries.write().remove(full_path);
+        self.invalidation_version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Invalidates every cached entry under `prefix` (e.g. `root.db1` or `root.db1.d1`).
+    pub fn invalidate_prefix(&self, prefix: &str) {
+        let p = prefix.trim_end_matches('.');
+        self.entries.write().retain(|k, _| {
+            !(k == p || (k.starts_with(p) && k.as_bytes().get(p.len()) == Some(&b'.')))
+        });
+        self.invalidation_version.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn len(&self) -> usize {

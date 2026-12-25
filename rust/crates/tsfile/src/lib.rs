@@ -8,6 +8,7 @@ pub mod config;
 pub mod constant;
 pub mod device_id;
 pub mod encoding;
+pub mod encrypt;
 pub mod enums;
 pub mod error;
 pub mod filter;
@@ -24,6 +25,10 @@ pub use config::TSFileConfig;
 pub use constant::{MetaMarker, TsFileConstant};
 pub use device_id::{DeviceID, PlainDeviceID, StringArrayDeviceID};
 pub use encoding::{get_decoder_by_type, get_encoder_by_type, Decoder, Encoder, TSEncodingBuilder};
+pub use encrypt::{
+    aes128_encrypt_block, sm4_encrypt_block, EncryptAlgorithm, EncryptConfig, PROP_ENCRYPT_IV,
+    PROP_ENCRYPT_KEY_CHECK, PROP_ENCRYPT_TYPE,
+};
 pub use enums::{ColumnCategory, CompressionType, MetadataIndexNodeType, TSDataType, TSEncoding};
 pub use error::{Result, TsFileError};
 pub use filter::Filter;

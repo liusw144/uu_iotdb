@@ -9,6 +9,9 @@ use std::path::{Path as FsPath, PathBuf};
 use crate::config::TSFileConfig;
 use crate::constant::{MetaMarker, TsFileConstant};
 use crate::device_id::DeviceID;
+use crate::encrypt::{
+    EncryptAlgorithm, EncryptConfig, PROP_ENCRYPT_IV, PROP_ENCRYPT_KEY_CHECK, PROP_ENCRYPT_TYPE,
+};
 use crate::enums::{MetadataIndexNodeType, TSDataType};
 use crate::error::{Result, TsFileError};
 use crate::header::ChunkGroupHeader;
@@ -30,6 +33,7 @@ pub struct TsFileIOWriter {
     chunk_group_metadata_list: Vec<ChunkGroupMetadata>,
     table_schema_map: BTreeMap<String, TableSchema>,
     ts_file_properties: BTreeMap<String, Option<Vec<u8>>>,
+    encrypt_config: Option<EncryptConfig>,
     closed: bool,
 }
 
@@ -59,6 +63,7 @@ impl TsFileIOWriter {
             chunk_group_metadata_list: Vec::new(),
             table_schema_map: BTreeMap::new(),
             ts_file_properties: BTreeMap::new(),
+            encrypt_config: None,
             closed: false,
         })
     }
@@ -79,8 +84,28 @@ impl TsFileIOWriter {
             chunk_group_metadata_list,
             table_schema_map: BTreeMap::new(),
             ts_file_properties: BTreeMap::new(),
+            encrypt_config: None,
             closed: false,
         }
+    }
+
+    /// Enables transparent chunk-level encryption (AES-128-CTR or SM4-CTR) on this TsFile.
+    pub fn set_encryption(&mut self, cfg: EncryptConfig) {
+        if cfg.algorithm == EncryptAlgorithm::Unencrypted {
+            self.encrypt_config = None;
+            return;
+        }
+        self.ts_file_properties.insert(
+            PROP_ENCRYPT_TYPE.to_string(),
+            Some(cfg.algorithm.as_property_str().as_bytes().to_vec()),
+        );
+        self.ts_file_properties
+            .insert(PROP_ENCRYPT_IV.to_string(), Some(cfg.iv.to_vec()));
+        self.ts_file_properties.insert(
+            PROP_ENCRYPT_KEY_CHECK.to_string(),
+            Some(cfg.key_check_token().to_vec()),
+        );
+        self.encrypt_config = Some(cfg);
     }
 
     #[inline]
@@ -130,7 +155,15 @@ impl TsFileIOWriter {
             ));
         }
         let offset = self.buf.len() as i64;
-        self.buf.extend_from_slice(&chunk.to_bytes());
+        if let Some(ref enc) = self.encrypt_config {
+            let mut hdr = Vec::with_capacity(chunk.header.serialized_size());
+            let _ = chunk.header.serialize(&mut hdr);
+            let ct = enc.apply_ctr(offset as u64, &chunk.data);
+            self.buf.extend_from_slice(&hdr);
+            self.buf.extend_from_slice(&ct);
+        } else {
+            self.buf.extend_from_slice(&chunk.to_bytes());
+        }
 
         let mask = chunk.header.chunk_type
             & (TsFileConstant::TIME_COLUMN_MASK | TsFileConstant::VALUE_COLUMN_MASK);

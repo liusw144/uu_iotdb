@@ -88,7 +88,18 @@ pub fn run_shell(mut cfg: ShellConfig) -> Result<()> {
                         "  \\db <database>        Set active database for Table model queries"
                     );
                     println!("  \\ping                 Check server connectivity (/ping)");
+                    println!("  \\complete <prefix>    Suggest SQL & meta-command completions");
                     println!("  \\q | exit | quit      Exit the shell");
+                    continue;
+                }
+                _ if trimmed.starts_with("\\complete ") => {
+                    let pfx = trimmed.trim_start_matches("\\complete ").trim();
+                    let matches = complete_shell_input(pfx);
+                    if matches.is_empty() {
+                        println!("(no completions for '{pfx}')");
+                    } else {
+                        println!("{}", matches.join("  "));
+                    }
                     continue;
                 }
                 "\\ping" => {
@@ -190,6 +201,80 @@ pub fn execute_sql_statement(cfg: &ShellConfig, sql: &str) -> Result<String> {
     Ok(format_rest_response(&val))
 }
 
+/// Returns sorted SQL keyword and REPL meta-command completion suggestions matching `prefix`.
+pub fn complete_shell_input(prefix: &str) -> Vec<&'static str> {
+    const CANDIDATES: &[&str] = &[
+        "\\complete",
+        "\\db",
+        "\\dialect",
+        "\\help",
+        "\\ping",
+        "\\q",
+        "ALTER TABLE",
+        "CALL INFERENCE",
+        "COUNT TIMESERIES",
+        "CREATE CONTINUOUS QUERY",
+        "CREATE DATABASE",
+        "CREATE FUNCTION",
+        "CREATE MODEL",
+        "CREATE PIPE",
+        "CREATE SCHEMA TEMPLATE",
+        "CREATE TABLE",
+        "CREATE TIMESERIES",
+        "CREATE TOPIC",
+        "CREATE TRIGGER",
+        "CREATE VIEW",
+        "DELETE FROM",
+        "DESCRIBE",
+        "DROP CONTINUOUS QUERY",
+        "DROP DATABASE",
+        "DROP FUNCTION",
+        "DROP MODEL",
+        "DROP PIPE",
+        "DROP TABLE",
+        "DROP TIMESERIES",
+        "DROP TOPIC",
+        "DROP TRIGGER",
+        "DROP VIEW",
+        "EXPLAIN ANALYZE",
+        "GRANT",
+        "INSERT INTO",
+        "LOAD",
+        "LOAD CONFIGURATION",
+        "LOAD MODEL",
+        "REVOKE",
+        "SELECT",
+        "SELECT LAST",
+        "SET SPACE QUOTA",
+        "SHOW AINODES",
+        "SHOW AI_DEVICES",
+        "SHOW CLUSTER",
+        "SHOW CONTINUOUS QUERIES",
+        "SHOW DATABASES",
+        "SHOW DEVICES",
+        "SHOW DISK_USAGE",
+        "SHOW FUNCTIONS",
+        "SHOW LOADED MODELS",
+        "SHOW MODELS",
+        "SHOW PIPES",
+        "SHOW SUBSCRIPTIONS",
+        "SHOW TABLES",
+        "SHOW TIMESERIES",
+        "SHOW TOPICS",
+        "SHOW TRIGGERS",
+        "START PIPE",
+        "STOP PIPE",
+        "UNLOAD MODEL",
+        "USE",
+    ];
+    let p = prefix.trim().to_ascii_uppercase();
+    CANDIDATES
+        .iter()
+        .copied()
+        .filter(|c| p.is_empty() || c.to_ascii_uppercase().starts_with(&p))
+        .collect()
+}
+
 /// Returns true for SQL statements that return a tabular result set.
 pub fn is_query_sql(sql: &str) -> bool {
     let first = sql
@@ -225,7 +310,10 @@ pub fn format_rest_response(val: &Value) -> String {
         val.get("expressions").and_then(|v| v.as_array()),
         val.get("values").and_then(|v| v.as_array()),
     ) {
-        let timestamps = val.get("timestamps").and_then(|v| v.as_array());
+        let timestamps = val
+            .get("timestamps")
+            .and_then(|v| v.as_array())
+            .filter(|t| !t.is_empty());
         let mut headers = Vec::new();
         if timestamps.is_some() {
             headers.push("Time".to_string());
@@ -334,7 +422,7 @@ fn http_get(host: &str, port: u16, path: &str, auth: Option<&str>) -> Result<(u1
     http_request("GET", host, port, path, None, auth)
 }
 
-fn http_post_json(
+pub(crate) fn http_post_json(
     host: &str,
     port: u16,
     path: &str,
@@ -407,7 +495,7 @@ fn http_request(
     Ok((status_code, String::from_utf8_lossy(&resp_body).to_string()))
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {

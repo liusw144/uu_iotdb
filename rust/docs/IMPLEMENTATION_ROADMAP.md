@@ -33,7 +33,7 @@
 | **M3** | IoTDB 2.0.12 高级 SQL、时序函数、TVF 与运维语法 | **P1** | 对齐 2.0.12 分析能力（FFT/M4/`read_tsfile`/`ASOF JOIN`/速率函数/模板与视图） | `5 / 5` ✅ |
 | **M4** | AINode 全链路打通与官方 Python 实机联调 | **P1** | 原生支持时序大模型与统计预测（含零依赖纯 Rust 兜底） | `4 / 4` ✅ |
 | **M5** | 数据流与插件生态接入服务端（Pipe / Subscription / Trigger / UDF / CQ） | **P1/P2** | 将 `iotdb-plugin-host` 从库级骨架全面接入生产运行时 | `4 / 4` ✅ |
-| **M6** | 企业级安全、存储高级特性与 CLI 工具链对等 | **P2** | 加密、大对象、分层存储、证书热载与批处理工具全齐 | `0 / 2` |
+| **M6** | 企业级安全、存储高级特性与 CLI 工具链对等 | **P2** | 加密、大对象、分层存储、证书热载与批处理工具全齐 | `2 / 2` ✅ |
 
 ---
 
@@ -343,14 +343,14 @@
 
 ### Milestone 6（P2）：企业级安全、存储高级特性与工具链对等
 
-#### - [ ] **M6.1 TsFile 透明静态加密（AES/SM4）、`OBJECT` 大对象类型、分层存储与 Last Cache 细粒度开关**
+#### - [x] **M6.1 TsFile 透明静态加密（AES/SM4）、`OBJECT` 大对象类型、分层存储与 Last Cache 细粒度开关**
 - **Rust 目标文件**：
   - `rust/crates/tsfile/src/`（新增 `encrypt.rs`，在 Chunk/Page 层支持可选 AES-128-CTR / SM4 透明加解密并保留头部加密算法标识）
   - `rust/crates/iotdb-storage/src/`（新增热/温/冷多目录策略 `TieredStoragePolicy`、按库/表粒度的 Last Cache 开关及失效通知）
   - `rust/crates/iotdb-datanode/src/`（打通 `OBJECT` 二进制大对象列端到端读写）
 - **验收标准**：新增加密 TsFile 读写与错误密钥拒绝测试、`OBJECT` 读写测试及冷热目录迁移单测。
 
-#### - [ ] **M6.2 企业认证（TLS 证书热重载 / LDAP）与 `iotdb-tools` 完整批处理工具集**
+#### - [x] **M6.2 企业认证（TLS 证书热重载 / LDAP）与 `iotdb-tools` 完整批处理工具集**
 - **Rust 目标文件**：
   - `rust/crates/iotdb-datanode/src/tls.rs`（`ResolvesServerCert` 动态文件监控热重载证书，零重启轮换 TLS）与 `auth.rs`（可选 LDAP 外部认证插件接口）
   - `rust/crates/iotdb-tools/src/main.rs`（补齐 `import-data`、`export-data`、`load-tsfile`、`import-schema`、`export-schema` 子命令与交互式 `shell` 命令补全/格式化表格输出）

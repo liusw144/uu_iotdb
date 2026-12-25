@@ -9,6 +9,7 @@ pub mod memtable;
 pub mod modification;
 pub mod read;
 pub mod snapshot_ttl;
+pub mod tiered;
 pub mod tsfile_resource;
 pub mod tvlist;
 
@@ -45,6 +46,7 @@ pub use snapshot_ttl::{
     purge_expired_tsfiles, SnapshotLoader, SnapshotSummary, SnapshotTaker, TTLManager,
     INFINITE_TTL, SNAPSHOT_LOG_FILENAME,
 };
+pub use tiered::{StorageTier, TierDirConfig, TierMigrationReport, TieredStoragePolicy};
 pub use tsfile_resource::{
     ArrayDeviceTimeIndex, FileTimeIndex, PinnedFilesGuard, ProgressIndex, TsFileManager,
     TsFileName, TsFileReaderCache, TsFileResource, TsFileResourceStatus,

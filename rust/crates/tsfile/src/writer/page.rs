@@ -34,7 +34,9 @@ pub(crate) fn encode_ts_value(
         | (TSDataType::String, TsValue::String(v))
         | (TSDataType::Text, TsValue::String(v))
         | (TSDataType::String, TsValue::Text(v))
-        | (TSDataType::Blob, TsValue::Blob(v)) => encoder.encode_binary(v, out),
+        | (TSDataType::Blob | TSDataType::Object, TsValue::Blob(v))
+        | (TSDataType::Object, TsValue::Text(v))
+        | (TSDataType::Object, TsValue::String(v)) => encoder.encode_binary(v, out),
         _ => Err(TsFileError::InvalidArgument(format!(
             "value {value:?} does not match schema data type {data_type:?}"
         ))),
@@ -60,6 +62,9 @@ pub(crate) fn update_statistics(stats: &mut Statistics, time: i64, value: &TsVal
             s.update(time, v)
         }
         (Statistics::Blob(s), TsValue::Blob(v)) => s.update(time, v),
+        (Statistics::Object(s), TsValue::Blob(v))
+        | (Statistics::Object(s), TsValue::Text(v))
+        | (Statistics::Object(s), TsValue::String(v)) => s.update(time, v),
         (st, val) => {
             return Err(TsFileError::InvalidArgument(format!(
                 "statistics {:?} cannot update with value {val:?}",

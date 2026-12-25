@@ -44,7 +44,9 @@ impl ColumnEncoding {
             TSDataType::Boolean => Ok(Self::ByteArray),
             TSDataType::Int32 | TSDataType::Date | TSDataType::Float => Ok(Self::Int32Array),
             TSDataType::Int64 | TSDataType::Timestamp | TSDataType::Double => Ok(Self::Int64Array),
-            TSDataType::Text | TSDataType::String | TSDataType::Blob => Ok(Self::BinaryArray),
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
+                Ok(Self::BinaryArray)
+            }
             other => Err(IoTDBError::status(
                 TSStatusCode::UnsupportedOperation,
                 format!("unsupported TsBlock column data type: {other:?}"),
@@ -212,7 +214,7 @@ impl TsBlock {
 fn wire_column_data_type(dt: TSDataType) -> TSDataType {
     match dt {
         TSDataType::Date => TSDataType::Int32,
-        TSDataType::String | TSDataType::Blob => TSDataType::Text,
+        TSDataType::String | TSDataType::Blob | TSDataType::Object => TSDataType::Text,
         other => other,
     }
 }
@@ -332,7 +334,7 @@ fn write_value_column(col: &TsColumn, out: &mut Vec<u8>) -> Result<()> {
                 }
             }
         }
-        TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+        TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
             for v in col.values.iter().flatten() {
                 match v {
                     TsValue::Text(b) | TsValue::String(b) | TsValue::Blob(b) => {
@@ -436,7 +438,7 @@ fn read_column(
                     let bin = Binary::new(raw.to_vec());
                     let v = match data_type {
                         TSDataType::String => TsValue::String(bin),
-                        TSDataType::Blob => TsValue::Blob(bin),
+                        TSDataType::Blob | TSDataType::Object => TsValue::Blob(bin),
                         _ => TsValue::Text(bin),
                     };
                     values.push(Some(v));

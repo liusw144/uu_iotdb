@@ -1735,6 +1735,8 @@ name = "iotdb-datanode"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
+ "arrow-schema",
  "bytes",
  "clap",
  "criterion",
@@ -1749,6 +1751,7 @@ dependencies = [
  "iotdb-sql",
  "iotdb-storage",
  "iotdb-thrift",
+ "iotdb-tools",
  "iotdb-wal",
  "parking_lot 0.13.0",
  "proptest",

@@ -418,7 +418,7 @@ fn build_arrow_column(
                 }
                 Arc::new(b.finish())
             }
-            TSDataType::Blob => {
+            TSDataType::Blob | TSDataType::Object => {
                 let mut b = BinaryBuilder::with_capacity(n, n * 8);
                 for (_, _, fm) in rows {
                     match fm.get(&spec.name) {
@@ -607,7 +607,7 @@ pub fn ts_data_type_to_arrow(dt: TSDataType) -> DataType {
         TSDataType::Int64 | TSDataType::Timestamp => DataType::Int64,
         TSDataType::Float => DataType::Float32,
         TSDataType::Double => DataType::Float64,
-        TSDataType::Blob => DataType::Binary,
+        TSDataType::Blob | TSDataType::Object => DataType::Binary,
         _ => DataType::Utf8,
     }
 }

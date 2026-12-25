@@ -32,7 +32,7 @@ impl TypedColumn {
             TSDataType::Int64 | TSDataType::Timestamp => Ok(Self::Int64(Vec::new())),
             TSDataType::Float => Ok(Self::Float(Vec::new())),
             TSDataType::Double => Ok(Self::Double(Vec::new())),
-            TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
                 Ok(Self::Binary(Vec::new()))
             }
             other => Err(IoTDBError::status(
@@ -49,7 +49,7 @@ impl TypedColumn {
             TSDataType::Int64 | TSDataType::Timestamp => Ok(Self::Int64(vec![0; len])),
             TSDataType::Float => Ok(Self::Float(vec![0.0; len])),
             TSDataType::Double => Ok(Self::Double(vec![0.0; len])),
-            TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
                 Ok(Self::Binary(vec![Binary::default(); len]))
             }
             other => Err(IoTDBError::status(
@@ -98,7 +98,9 @@ impl TypedColumn {
             }
             (Self::Binary(v), TSDataType::Text, TsValue::Text(b))
             | (Self::Binary(v), TSDataType::String, TsValue::String(b))
-            | (Self::Binary(v), TSDataType::Blob, TsValue::Blob(b))
+            | (Self::Binary(v), TSDataType::Blob | TSDataType::Object, TsValue::Blob(b))
+            | (Self::Binary(v), TSDataType::Object, TsValue::Text(b))
+            | (Self::Binary(v), TSDataType::Object, TsValue::String(b))
             | (Self::Binary(v), TSDataType::Text, TsValue::String(b))
             | (Self::Binary(v), TSDataType::String, TsValue::Text(b)) => {
                 let bytes = std::mem::size_of::<Binary>() + b.len();
@@ -122,7 +124,9 @@ impl TypedColumn {
             (Self::Float(v), _) => TsValue::Float(v[idx]),
             (Self::Double(v), _) => TsValue::Double(v[idx]),
             (Self::Binary(v), TSDataType::String) => TsValue::String(v[idx].clone()),
-            (Self::Binary(v), TSDataType::Blob) => TsValue::Blob(v[idx].clone()),
+            (Self::Binary(v), TSDataType::Blob | TSDataType::Object) => {
+                TsValue::Blob(v[idx].clone())
+            }
             (Self::Binary(v), _) => TsValue::Text(v[idx].clone()),
         }
     }
@@ -244,7 +248,7 @@ impl TVList {
         let val_bytes = self.values.push_value(self.data_type, value)?;
         if matches!(
             self.data_type,
-            TSDataType::Text | TSDataType::String | TSDataType::Blob
+            TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object
         ) {
             self.binary_payload_bytes += val_bytes;
         }
@@ -664,7 +668,8 @@ fn validate_type(data_type: TSDataType, val: &TsValue) -> Result<()> {
                 TSDataType::Text | TSDataType::String,
                 TsValue::Text(_) | TsValue::String(_)
             )
-            | (TSDataType::Blob, TsValue::Blob(_))
+            | (TSDataType::Blob | TSDataType::Object, TsValue::Blob(_))
+            | (TSDataType::Object, TsValue::Text(_) | TsValue::String(_))
     );
     if ok {
         Ok(())

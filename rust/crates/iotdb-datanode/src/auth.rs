@@ -5,7 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
 use parking_lot::RwLock;
@@ -210,10 +214,214 @@ struct AuthState {
     roles: BTreeMap<String, RoleRecord>,
 }
 
+/// Pluggable external enterprise authentication backend (e.g. LDAP / Active Directory / OIDC).
+pub trait ExternalAuthProvider: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+    fn authenticate(&self, username: &str, password: &str) -> Result<()>;
+}
+
+/// Configuration for [`LdapAuthProvider`] performing RFC 4511 LDAP v3 Simple Bind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LdapAuthConfig {
+    pub host: String,
+    pub port: u16,
+    /// Distinguished Name template containing `{username}`, e.g. `"uid={username},ou=users,dc=example,dc=com"`.
+    pub bind_dn_template: String,
+    pub timeout_ms: u64,
+}
+
+impl Default for LdapAuthConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 389,
+            bind_dn_template: "uid={username},ou=users,dc=iotdb,dc=local".to_string(),
+            timeout_ms: 5_000,
+        }
+    }
+}
+
+/// Zero-dependency pure-Rust RFC 4511 LDAP v3 Simple Bind external authenticator.
+pub struct LdapAuthProvider {
+    config: LdapAuthConfig,
+}
+
+impl LdapAuthProvider {
+    pub fn new(config: LdapAuthConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &LdapAuthConfig {
+        &self.config
+    }
+
+    /// Encodes an RFC 4511 LDAP v3 `BindRequest` (`messageID = 1`, `version = 3`, simple bind).
+    pub fn encode_simple_bind_request(dn: &str, password: &str) -> Vec<u8> {
+        let mut bind_body = Vec::new();
+        // version INTEGER 3
+        bind_body.extend_from_slice(&[0x02, 0x01, 0x03]);
+        // name OCTET STRING (DN)
+        encode_ber_tlv(0x04, dn.as_bytes(), &mut bind_body);
+        // authentication [0] IMPLICIT OCTET STRING (simple password)
+        encode_ber_tlv(0x80, password.as_bytes(), &mut bind_body);
+
+        let mut msg_body = Vec::new();
+        // messageID INTEGER 1
+        msg_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        // protocolOp [APPLICATION 0] SEQUENCE (BindRequest = 0x60)
+        encode_ber_tlv(0x60, &bind_body, &mut msg_body);
+
+        let mut out = Vec::new();
+        encode_ber_tlv(0x30, &msg_body, &mut out);
+        out
+    }
+
+    /// Parses an RFC 4511 `BindResponse` (`0x30 -> [messageID, 0x61 -> [ENUMERATED resultCode, ...]]`)
+    /// and returns the LDAP `resultCode` (`0` = `success`, `49` = `invalidCredentials`).
+    pub fn decode_bind_response_code(resp: &[u8]) -> Result<u8> {
+        let (tag, msg_body, _) = decode_ber_tlv(resp)?;
+        if tag != 0x30 {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("unexpected LDAP outer BER tag 0x{tag:02x}"),
+            ));
+        }
+        // Skip messageID
+        let (_, _, rest) = decode_ber_tlv(msg_body)?;
+        // Read BindResponse (0x61)
+        let (op_tag, op_body, _) = decode_ber_tlv(rest)?;
+        if op_tag != 0x61 {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("unexpected LDAP BindResponse tag 0x{op_tag:02x}"),
+            ));
+        }
+        // First field inside BindResponse is ENUMERATED (0x0A) resultCode
+        let (rc_tag, rc_val, _) = decode_ber_tlv(op_body)?;
+        if rc_tag != 0x0A || rc_val.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                "malformed LDAP resultCode in BindResponse",
+            ));
+        }
+        Ok(rc_val[0])
+    }
+}
+
+impl ExternalAuthProvider for LdapAuthProvider {
+    fn provider_name(&self) -> &'static str {
+        "LDAP"
+    }
+
+    fn authenticate(&self, username: &str, password: &str) -> Result<()> {
+        if password.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                "LDAP simple bind rejects empty password",
+            ));
+        }
+        let dn = self.config.bind_dn_template.replace("{username}", username);
+        let req = Self::encode_simple_bind_request(&dn, password);
+        let timeout = Duration::from_millis(self.config.timeout_ms.max(200));
+        let addr_str = format!("{}:{}", self.config.host, self.config.port);
+        let addr = addr_str
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("cannot resolve LDAP server address '{addr_str}'"),
+                )
+            })?;
+        let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("LDAP connect to {addr_str} failed: {e}"),
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        stream.write_all(&req).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("LDAP write BindRequest failed: {e}"),
+            )
+        })?;
+        let mut buf = [0u8; 512];
+        let n = stream.read(&mut buf).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("LDAP read BindResponse failed: {e}"),
+            )
+        })?;
+        let code = Self::decode_bind_response_code(&buf[..n])?;
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("LDAP authentication failed for user '{username}' (resultCode={code})"),
+            ))
+        }
+    }
+}
+
+fn encode_ber_tlv(tag: u8, value: &[u8], out: &mut Vec<u8>) {
+    out.push(tag);
+    let len = value.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xFF) as u8);
+    }
+    out.extend_from_slice(value);
+}
+
+fn decode_ber_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        return Err(IoTDBError::status(
+            TSStatusCode::WrongLoginPassword,
+            "truncated LDAP BER frame",
+        ));
+    }
+    let tag = input[0];
+    let len_byte = input[1];
+    let (len, hdr_len) = if (len_byte & 0x80) == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let num_octets = (len_byte & 0x7F) as usize;
+        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                "invalid LDAP BER length",
+            ));
+        }
+        let mut l = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + num_octets)
+    };
+    if input.len() < hdr_len + len {
+        return Err(IoTDBError::status(
+            TSStatusCode::WrongLoginPassword,
+            "truncated LDAP BER payload",
+        ));
+    }
+    Ok((tag, &input[hdr_len..hdr_len + len], &input[hdr_len + len..]))
+}
+
 /// Thread-safe RBAC Authorizer for both Tree-Model and Table-Model IoTDB 2.0.12.
 pub struct Authorizer {
     snapshot_path: Option<PathBuf>,
     state: RwLock<AuthState>,
+    external_auth: RwLock<Option<Arc<dyn ExternalAuthProvider>>>,
 }
 
 impl Default for Authorizer {
@@ -229,6 +437,7 @@ impl Authorizer {
         Self {
             snapshot_path: None,
             state: RwLock::new(state),
+            external_auth: RwLock::new(None),
         }
     }
 
@@ -261,7 +470,14 @@ impl Authorizer {
         Ok(Self {
             snapshot_path: Some(snap),
             state: RwLock::new(state),
+            external_auth: RwLock::new(None),
         })
+    }
+
+    /// Configures an optional external enterprise authentication provider (e.g. [`LdapAuthProvider`]).
+    /// Local superuser `root` always authenticates against the local credential store.
+    pub fn set_external_auth(&self, provider: Option<Arc<dyn ExternalAuthProvider>>) {
+        *self.external_auth.write() = provider;
     }
 
     fn persist_locked(&self, state: &AuthState) -> Result<()> {
@@ -277,8 +493,26 @@ impl Authorizer {
         Ok(())
     }
 
-    /// Authenticates `username` with plaintext `password`.
+    /// Authenticates `username` with plaintext `password` (delegating non-root users to the
+    /// configured [`ExternalAuthProvider`] when enabled, with local RBAC fallback).
     pub fn authenticate(&self, username: &str, password: &str) -> Result<()> {
+        if username != SUPER_USER {
+            if let Some(ext) = self.external_auth.read().clone() {
+                ext.authenticate(username, password)?;
+                // Ensure an RBAC principal entry exists for externally authenticated users.
+                let mut guard = self.state.write();
+                guard
+                    .users
+                    .entry(username.to_string())
+                    .or_insert_with(|| UserRecord {
+                        name: username.to_string(),
+                        password_hash: String::new(),
+                        roles: BTreeSet::new(),
+                        privileges: PrivilegeSet::default(),
+                    });
+                return Ok(());
+            }
+        }
         let guard = self.state.read();
         let user = guard.users.get(username).ok_or_else(|| {
             IoTDBError::status(

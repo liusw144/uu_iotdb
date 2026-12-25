@@ -1124,6 +1124,7 @@ fn parse_data_type_kw(w: &str) -> Option<TSDataType> {
         "TEXT" => Some(TSDataType::Text),
         "STRING" | "VARCHAR" => Some(TSDataType::String),
         "BLOB" | "VARBINARY" => Some(TSDataType::Blob),
+        "OBJECT" => Some(TSDataType::Object),
         "TIMESTAMP" => Some(TSDataType::Timestamp),
         "DATE" => Some(TSDataType::Date),
         _ => None,

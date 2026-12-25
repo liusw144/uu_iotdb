@@ -135,6 +135,108 @@ enum Commands {
         #[arg(short = 'e', long = "execute")]
         execute: Option<String>,
     },
+    /// Batch import CSV data into Tree or Table model via REST
+    ImportData {
+        #[arg(short = 'H', long = "host", default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short = 'p', long = "port", default_value_t = 18080)]
+        port: u16,
+        #[arg(short = 'u', long = "user", default_value = "root")]
+        user: String,
+        #[arg(short = 'P', long = "password", default_value = "root")]
+        password: String,
+        #[arg(short = 'd', long = "dialect", default_value = "tree")]
+        dialect: String,
+        #[arg(long = "db")]
+        database: Option<String>,
+        /// Target table name (required when `--dialect table`)
+        #[arg(long = "table")]
+        table: Option<String>,
+        /// Input CSV file path
+        #[arg(long = "in")]
+        input: PathBuf,
+    },
+    /// Export SQL query results to an RFC 4180 CSV file via REST
+    ExportData {
+        #[arg(short = 'H', long = "host", default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short = 'p', long = "port", default_value_t = 18080)]
+        port: u16,
+        #[arg(short = 'u', long = "user", default_value = "root")]
+        user: String,
+        #[arg(short = 'P', long = "password", default_value = "root")]
+        password: String,
+        #[arg(short = 'd', long = "dialect", default_value = "tree")]
+        dialect: String,
+        #[arg(long = "db")]
+        database: Option<String>,
+        /// SELECT SQL statement to export
+        #[arg(long = "sql")]
+        sql: String,
+        /// Output CSV file path
+        #[arg(long = "out")]
+        output: PathBuf,
+    },
+    /// Load a local TsFile (or directory of TsFiles) into a DataNode via `LOAD` SQL
+    LoadTsfile {
+        #[arg(short = 'H', long = "host", default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short = 'p', long = "port", default_value_t = 18080)]
+        port: u16,
+        #[arg(short = 'u', long = "user", default_value = "root")]
+        user: String,
+        #[arg(short = 'P', long = "password", default_value = "root")]
+        password: String,
+        #[arg(short = 'd', long = "dialect", default_value = "tree")]
+        dialect: String,
+        #[arg(long = "db")]
+        database: Option<String>,
+        /// Path to .tsfile or directory accessible by the DataNode
+        #[arg(long = "path")]
+        path: PathBuf,
+        /// Optional `delete` or `none`
+        #[arg(long = "on-success")]
+        on_success: Option<String>,
+        /// Optional Tree database level
+        #[arg(long = "database-level")]
+        database_level: Option<usize>,
+    },
+    /// Export Tree or Table schema DDL statements to a runnable `.sql` file
+    ExportSchema {
+        #[arg(short = 'H', long = "host", default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short = 'p', long = "port", default_value_t = 18080)]
+        port: u16,
+        #[arg(short = 'u', long = "user", default_value = "root")]
+        user: String,
+        #[arg(short = 'P', long = "password", default_value = "root")]
+        password: String,
+        #[arg(short = 'd', long = "dialect", default_value = "tree")]
+        dialect: String,
+        #[arg(long = "db")]
+        database: Option<String>,
+        /// Output `.sql` schema file path
+        #[arg(long = "out")]
+        output: PathBuf,
+    },
+    /// Import Tree or Table schema DDL statements from a `.sql` file
+    ImportSchema {
+        #[arg(short = 'H', long = "host", default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short = 'p', long = "port", default_value_t = 18080)]
+        port: u16,
+        #[arg(short = 'u', long = "user", default_value = "root")]
+        user: String,
+        #[arg(short = 'P', long = "password", default_value = "root")]
+        password: String,
+        #[arg(short = 'd', long = "dialect", default_value = "tree")]
+        dialect: String,
+        #[arg(long = "db")]
+        database: Option<String>,
+        /// Input `.sql` schema file path
+        #[arg(long = "in")]
+        input: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -258,6 +360,131 @@ fn main() -> Result<()> {
                 database,
                 execute,
             })?;
+        }
+        Commands::ImportData {
+            host,
+            port,
+            user,
+            password,
+            dialect,
+            database,
+            table,
+            input,
+        } => {
+            let cfg = iotdb_tools::BatchConnConfig {
+                host,
+                port,
+                username: user,
+                password,
+                dialect,
+                database,
+            };
+            let rep = iotdb_tools::import_data_csv(&cfg, &input, table.as_deref())?;
+            println!(
+                "Imported {} rows ({} statements)",
+                rep.rows_imported, rep.statements_executed
+            );
+        }
+        Commands::ExportData {
+            host,
+            port,
+            user,
+            password,
+            dialect,
+            database,
+            sql,
+            output,
+        } => {
+            let cfg = iotdb_tools::BatchConnConfig {
+                host,
+                port,
+                username: user,
+                password,
+                dialect,
+                database,
+            };
+            let rep = iotdb_tools::export_data_csv(&cfg, &sql, &output)?;
+            println!(
+                "Exported {} rows ({} columns) to {}",
+                rep.rows_exported,
+                rep.columns.len(),
+                output.display()
+            );
+        }
+        Commands::LoadTsfile {
+            host,
+            port,
+            user,
+            password,
+            dialect,
+            database,
+            path,
+            on_success,
+            database_level,
+        } => {
+            let cfg = iotdb_tools::BatchConnConfig {
+                host,
+                port,
+                username: user,
+                password,
+                dialect,
+                database,
+            };
+            let msg = iotdb_tools::load_tsfile_remote(
+                &cfg,
+                &path,
+                on_success.as_deref(),
+                database_level,
+            )?;
+            println!("{msg}");
+        }
+        Commands::ExportSchema {
+            host,
+            port,
+            user,
+            password,
+            dialect,
+            database,
+            output,
+        } => {
+            let cfg = iotdb_tools::BatchConnConfig {
+                host,
+                port,
+                username: user,
+                password,
+                dialect,
+                database,
+            };
+            let rep = iotdb_tools::export_schema_sql(&cfg, &output)?;
+            println!(
+                "Exported {} schema statements to {}",
+                rep.statements_exported,
+                output.display()
+            );
+        }
+        Commands::ImportSchema {
+            host,
+            port,
+            user,
+            password,
+            dialect,
+            database,
+            input,
+        } => {
+            let cfg = iotdb_tools::BatchConnConfig {
+                host,
+                port,
+                username: user,
+                password,
+                dialect,
+                database,
+            };
+            let rep = iotdb_tools::import_schema_sql(&cfg, &input)?;
+            println!(
+                "Imported {} schema statements from {}",
+                rep.statements_executed,
+                input.display()
+            );
         }
     }
     Ok(())

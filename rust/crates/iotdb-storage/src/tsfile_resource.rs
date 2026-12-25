@@ -934,6 +934,26 @@ impl TsFileManager {
         }
     }
 
+    /// Updates the on-disk `tsfile_path` of a managed resource in place (e.g. during Hot->Warm->Cold
+    /// tiered storage migration) and invalidates the old path in [`TsFileReaderCache`].
+    pub fn relocate_file(&mut self, old_path: &Path, new_path: PathBuf) -> bool {
+        self.reader_cache.invalidate(old_path);
+        let mut updated = false;
+        for list in self
+            .sequence_files
+            .values_mut()
+            .chain(self.unsequence_files.values_mut())
+        {
+            for res in list.iter_mut() {
+                if res.tsfile_path == old_path {
+                    res.tsfile_path = new_path.clone();
+                    updated = true;
+                }
+            }
+        }
+        updated
+    }
+
     /// Returns `true` if `path` currently has an active pin (must be skipped by Compaction / TTL).
     pub fn is_pinned(&self, path: &Path) -> bool {
         self.pin_state.lock().pins.get(path).copied().unwrap_or(0) > 0

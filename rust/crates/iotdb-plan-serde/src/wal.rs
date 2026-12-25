@@ -425,7 +425,9 @@ fn write_wal_scalar(dt: TSDataType, v: &TsValue, out: &mut Vec<u8>) -> Result<()
         | (TSDataType::String, TsValue::String(b))
         | (TSDataType::Text, TsValue::String(b))
         | (TSDataType::String, TsValue::Text(b))
-        | (TSDataType::Blob, TsValue::Blob(b)) => {
+        | (TSDataType::Blob | TSDataType::Object, TsValue::Blob(b))
+        | (TSDataType::Object, TsValue::Text(b))
+        | (TSDataType::Object, TsValue::String(b)) => {
             write_i32(b.len() as i32, out)?;
             out.extend_from_slice(b.values());
             4 + b.len()
@@ -457,7 +459,7 @@ fn write_wal_default_scalar(dt: TSDataType, out: &mut Vec<u8>) -> Result<()> {
         TSDataType::Double => {
             write_f64(0.0, out)?;
         }
-        TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+        TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
             write_i32(0, out)?;
         }
         other => {
@@ -479,7 +481,7 @@ fn read_wal_scalar(dt: TSDataType, buf: &mut &[u8]) -> Result<TsValue> {
         TSDataType::Timestamp => TsValue::Timestamp(read_i64_slice(buf)?),
         TSDataType::Float => TsValue::Float(read_f32_slice(buf)?),
         TSDataType::Double => TsValue::Double(read_f64_slice(buf)?),
-        TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+        TSDataType::Text | TSDataType::String | TSDataType::Blob | TSDataType::Object => {
             let len = read_i32_slice(buf)?;
             if len < 0 || (len as usize) > buf.len() {
                 return Err(IoTDBError::TsFile(tsfile::TsFileError::UnexpectedEof {
