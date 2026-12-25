@@ -24,6 +24,7 @@ use crate::auth::TablePrivilege;
 use crate::catalog::normalize_ident;
 use crate::cluster::execute_tree_insert_tablet_local;
 use crate::executor::execute_statement_with_forecast_backend;
+use crate::pipe_runtime::try_execute_pipe_sql;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::tree_executor::execute_tree_statement;
@@ -451,8 +452,11 @@ impl RestServer {
                 );
             }
         };
-        if let Some(resp) =
-            try_execute_ainode_sql_async(&self.server, &req.sql, username, false).await
+        if let Some(resp) = try_execute_ainode_sql_async(&self.server, &req.sql, username, false)
+            .await
+            .or_else(|| {
+                try_execute_pipe_sql(&self.server, Some(&self.server), &req.sql, username, false)
+            })
         {
             let msg = resp
                 .status
@@ -554,7 +558,12 @@ impl RestServer {
         offset_secs: i32,
         iso_time: bool,
     ) -> (u16, &'static str, Value) {
-        if let Some(resp) = try_execute_ainode_sql_async(&self.server, sql, username, false).await {
+        if let Some(resp) = try_execute_ainode_sql_async(&self.server, sql, username, false)
+            .await
+            .or_else(|| {
+                try_execute_pipe_sql(&self.server, Some(&self.server), sql, username, false)
+            })
+        {
             let msg = resp
                 .status
                 .message
@@ -1177,6 +1186,10 @@ impl RestServer {
             try_execute_ainode_sql_async(&self.server, &req.sql, username, true).await
         {
             ai_resp
+        } else if let Some(pipe_resp) =
+            try_execute_pipe_sql(&self.server, Some(&self.server), &req.sql, username, true)
+        {
+            pipe_resp
         } else if let Some(sc_resp) =
             try_execute_standalone_show_cluster_with_ainode(&self.server, &req.sql, username, true)
         {

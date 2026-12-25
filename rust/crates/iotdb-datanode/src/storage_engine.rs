@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::catalog::{normalize_ident, DatabaseMeta};
+use crate::pipe_runtime::PipeEventHub;
 
 /// Non-blocking on-disk storage usage summary for one database (`SHOW DISK_USAGE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub struct StorageEngine {
     ttl_purged_files_total: AtomicU64,
     memtable_flush_threshold_bytes: AtomicU64,
     auto_flushes_total: AtomicU64,
+    pub pipe_hub: Arc<PipeEventHub>,
 }
 
 impl StorageEngine {
@@ -65,6 +67,7 @@ impl StorageEngine {
             ttl_purged_files_total: AtomicU64::new(0),
             memtable_flush_threshold_bytes: AtomicU64::new(256 * 1024 * 1024),
             auto_flushes_total: AtomicU64::new(0),
+            pipe_hub: Arc::new(PipeEventHub::new()),
         }
     }
 
@@ -376,6 +379,66 @@ impl StorageEngine {
         guard.remove(&normalize_ident(db_key));
     }
 
+    /// Lists all currently closed TsFiles across open regions (plus persisted directories) and
+    /// pins them via RAII [`iotdb_storage::PinnedFilesGuard`] handles so background Compaction
+    /// cannot delete them while Pipe historical transfer is streaming them.
+    pub fn list_and_pin_closed_tsfiles(
+        &self,
+    ) -> (
+        Vec<(String, PathBuf, u64)>,
+        Vec<iotdb_storage::PinnedFilesGuard>,
+    ) {
+        let mut files = Vec::new();
+        let mut seen_paths = BTreeSet::new();
+        let mut guards = Vec::new();
+        let regions: Vec<(String, Arc<Mutex<DataRegion>>)> = {
+            let guard = self.regions.read();
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        for (db_name, reg) in regions {
+            let r = reg.lock();
+            let mut paths = Vec::new();
+            for res in r
+                .tsfile_manager()
+                .all_sequence_files()
+                .into_iter()
+                .chain(r.tsfile_manager().all_unsequence_files())
+            {
+                let p = res.tsfile_path.clone();
+                if p.exists() && seen_paths.insert(p.clone()) {
+                    if let Ok(md) = std::fs::metadata(&p) {
+                        files.push((db_name.clone(), p.clone(), md.len()));
+                        paths.push(p);
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                guards.push(r.tsfile_manager().pin_files_with_guard(paths));
+            }
+        }
+        // Also scan on-disk sequence/unsequence directories for any closed TsFiles not yet opened.
+        for sub in ["sequence", "unsequence"] {
+            let base = self.datanode_dir.join("data").join(sub);
+            if let Ok(db_entries) = std::fs::read_dir(&base) {
+                for db_ent in db_entries.flatten() {
+                    let db_path = db_ent.path();
+                    if !db_path.is_dir() {
+                        continue;
+                    }
+                    let Some(db_name) = db_ent.file_name().to_str().map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    collect_tsfiles_recursive(&db_path, &db_name, &mut seen_paths, &mut files);
+                }
+            }
+        }
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        (files, guards)
+    }
+
     // -----------------------------------------------------------------------
     // Non-Blocking `SHOW DISK_USAGE` & Per-Database Space Quota
     // -----------------------------------------------------------------------
@@ -584,6 +647,32 @@ fn walk_dir_all_bytes(root: &Path, total_bytes: &mut u64, file_count: &mut usize
             } else if let Ok(meta) = entry.metadata() {
                 *file_count += 1;
                 *total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+}
+
+fn collect_tsfiles_recursive(
+    root: &Path,
+    db_name: &str,
+    seen: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("tsfile")
+                && seen.insert(p.clone())
+            {
+                if let Ok(md) = entry.metadata() {
+                    out.push((db_name.to_string(), p, md.len()));
+                }
             }
         }
     }

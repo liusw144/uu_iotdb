@@ -6,10 +6,106 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
+use iotdb_common::{atomic_write_synced, IoTDBError, PartialPath, Result, TSStatusCode};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+
+/// Fast IoTDB 2.0.12 wildcard path matcher with $O(1)$ prefix fast-path for `**` patterns
+/// (e.g. `root.**`, `root.db.**`) before falling back to [`PartialPath::match_full_path`].
+pub fn fast_wildcard_match_pattern(pattern: &str, target: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat == "**" || pat == "root.**" {
+        return true;
+    }
+    if let Some(prefix) = pat.strip_suffix(".**") {
+        if !prefix.contains('*') {
+            return target == prefix
+                || target
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'));
+        }
+    }
+    if !pat.contains('*') {
+        return target == pat
+            || target
+                .strip_prefix(pat)
+                .is_some_and(|rest| rest.starts_with('.'));
+    }
+    if let (Ok(pp), Ok(tp)) = (PartialPath::parse(pat), PartialPath::parse(target)) {
+        return pp.match_full_path(&tp);
+    }
+    false
+}
+
+/// Per-Pipe runtime memory quota & in-flight TsFile throttling policy (IoTDB 2.0.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeRuntimePolicy {
+    /// Maximum buffered event memory per Pipe in bytes (default 64 MiB).
+    pub max_memory_bytes: u64,
+    /// Maximum concurrent in-flight TsFile transfers per Pipe (default 4).
+    pub max_inflight_tsfiles: usize,
+    /// Initial retry backoff in milliseconds (default 100ms).
+    pub initial_backoff_ms: u64,
+    /// Maximum retry backoff ceiling in milliseconds (default 5000ms).
+    pub max_backoff_ms: u64,
+    /// Consecutive failures before engaging circuit breaker pause (default 5).
+    pub circuit_breaker_threshold: u32,
+}
+
+impl Default for PipeRuntimePolicy {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: 64 * 1024 * 1024,
+            max_inflight_tsfiles: 4,
+            initial_backoff_ms: 100,
+            max_backoff_ms: 5_000,
+            circuit_breaker_threshold: 5,
+        }
+    }
+}
+
+/// Exponential backoff & circuit breaker state for a single Pipe sink connection.
+#[derive(Debug, Clone, Default)]
+pub struct PipeBackoffState {
+    pub consecutive_failures: u32,
+    pub next_retry_at: Option<Instant>,
+    pub circuit_open: bool,
+    pub last_error: Option<String>,
+}
+
+impl PipeBackoffState {
+    /// Returns `true` if the sink is currently cooling down under backoff / circuit breaker.
+    pub fn should_wait(&self) -> bool {
+        self.next_retry_at
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    /// Record a sink failure (e.g. unreachable receiver or `SystemReadOnly` disk-full error),
+    /// returning the computed backoff delay.
+    pub fn record_failure(&mut self, policy: &PipeRuntimePolicy, reason: String) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = self.consecutive_failures.saturating_sub(1).min(10);
+        let delay_ms = policy
+            .initial_backoff_ms
+            .saturating_mul(1u64 << shift)
+            .min(policy.max_backoff_ms);
+        self.circuit_open = self.consecutive_failures >= policy.circuit_breaker_threshold;
+        self.last_error = Some(reason);
+        let delay = Duration::from_millis(delay_ms);
+        self.next_retry_at = Some(Instant::now() + delay);
+        delay
+    }
+
+    /// Reset backoff & close circuit breaker upon successful sink delivery.
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+        self.circuit_open = false;
+        self.last_error = None;
+    }
+}
 
 /// Event flowing through an IoTDB Pipe (`PipeSource -> PipeProcessor -> PipeSink`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +151,10 @@ pub enum PipeStatus {
 pub struct CommitProgressIndex {
     pub last_committed_index: u64,
     pub total_events_transferred: u64,
+    /// Persisted TsFile checkpoint (`file_name -> committed_byte_offset`), allowing partial
+    /// TsFile transfers to resume across network disconnects or restarts.
+    #[serde(default)]
+    pub synced_tsfiles: BTreeMap<String, u64>,
 }
 
 /// Metadata for a registered Pipe task.
@@ -62,10 +162,14 @@ pub struct CommitProgressIndex {
 pub struct PipeMeta {
     pub name: String,
     pub status: PipeStatus,
+    #[serde(default)]
+    pub creation_time_ms: i64,
     pub source_params: BTreeMap<String, String>,
     pub processor_params: BTreeMap<String, String>,
     pub sink_params: BTreeMap<String, String>,
     pub progress: CommitProgressIndex,
+    #[serde(default)]
+    pub exception_message: Option<String>,
 }
 
 /// Stage 1: Extracts historical (TsFile) and realtime (Tablet/WAL) events.
@@ -108,10 +212,8 @@ impl PipeProcessor for PathFilterProcessor {
     fn process(&self, event: PipeEvent) -> Result<Option<PipeEvent>> {
         match &event {
             PipeEvent::Tablet { device, .. } => {
-                if let Ok(dev_p) = PartialPath::parse(device) {
-                    if self.pattern.match_full_path(&dev_p) {
-                        return Ok(Some(event));
-                    }
+                if fast_wildcard_match_pattern(&self.pattern.to_string(), device) {
+                    return Ok(Some(event));
                 }
                 Ok(None)
             }
@@ -184,25 +286,13 @@ impl PipeManager {
         let Some(ref snap) = self.snapshot_path else {
             return Ok(());
         };
-        let tmp = snap.with_extension("snapshot.tmp");
         let bytes = serde_json::to_vec(state).map_err(|e| {
             IoTDBError::status(
                 TSStatusCode::MetadataError,
                 format!("encode pipe snap: {e}"),
             )
         })?;
-        fs::write(&tmp, &bytes).map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::InternalServerError,
-                format!("write pipe snap: {e}"),
-            )
-        })?;
-        fs::rename(&tmp, snap).map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::InternalServerError,
-                format!("rename pipe snap: {e}"),
-            )
-        })?;
+        atomic_write_synced(snap, &bytes)?;
         Ok(())
     }
 
@@ -222,13 +312,19 @@ impl PipeManager {
                 format!("pipe '{name}' already exists"),
             ));
         }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let meta = PipeMeta {
             name: name.clone(),
             status: PipeStatus::Running,
+            creation_time_ms: now_ms,
             source_params,
             processor_params,
             sink_params,
             progress: CommitProgressIndex::default(),
+            exception_message: None,
         };
         guard.pipes.insert(name, meta.clone());
         self.persist_locked(&guard)?;
@@ -277,6 +373,55 @@ impl PipeManager {
 
     pub fn get_pipe(&self, name: &str) -> Option<PipeMeta> {
         self.state.read().pipes.get(name).cloned()
+    }
+
+    /// Persists a TsFile chunk checkpoint (`file_name -> committed_offset`) for resume across
+    /// disconnects or restarts.
+    pub fn update_tsfile_checkpoint(
+        &self,
+        name: &str,
+        file_name: &str,
+        committed_offset: u64,
+        completed: bool,
+    ) -> Result<()> {
+        let mut guard = self.state.write();
+        if let Some(pipe) = guard.pipes.get_mut(name) {
+            pipe.progress
+                .synced_tsfiles
+                .insert(file_name.to_string(), committed_offset);
+            if completed {
+                pipe.progress.total_events_transferred += 1;
+            }
+            self.persist_locked(&guard)?;
+        }
+        Ok(())
+    }
+
+    /// Advances the realtime event `last_committed_index` checkpoint atomically.
+    pub fn advance_commit_index(
+        &self,
+        name: &str,
+        commit_index: u64,
+        delta_events: u64,
+    ) -> Result<()> {
+        let mut guard = self.state.write();
+        if let Some(pipe) = guard.pipes.get_mut(name) {
+            if commit_index > pipe.progress.last_committed_index {
+                pipe.progress.last_committed_index = commit_index;
+            }
+            pipe.progress.total_events_transferred += delta_events;
+            pipe.exception_message = None;
+            self.persist_locked(&guard)?;
+        }
+        Ok(())
+    }
+
+    /// Records the latest transient sink/source exception message for `SHOW PIPES`.
+    pub fn set_exception(&self, name: &str, msg: Option<String>) {
+        let mut guard = self.state.write();
+        if let Some(pipe) = guard.pipes.get_mut(name) {
+            pipe.exception_message = msg;
+        }
     }
 
     /// Pumps up to `max_batch` events from `source` through `processor` into `sink`.

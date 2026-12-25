@@ -12,6 +12,7 @@ pub mod load_export;
 pub mod metrics;
 pub mod mqtt;
 pub mod ops_sql;
+pub mod pipe_runtime;
 pub mod prepared;
 pub mod query_manager;
 pub mod region_migrate;
@@ -63,6 +64,10 @@ pub use load_export::{
 };
 pub use metrics::{LatencyHistogram, MetricsRegistry, LATENCY_BUCKET_BOUNDS_SECS};
 pub use mqtt::{JsonPayloadFormatter, MqttBrokerServer, MqttMessage, PayloadFormatter};
+pub use pipe_runtime::{
+    parse_pipe_sql, try_execute_pipe_sql, PipeEventHub, PipeRuntime, PipeSqlCommand,
+    PIPE_TSFILE_CHUNK_BYTES,
+};
 pub use prepared::{
     bind_prepared_sql, decode_prepared_parameters, encode_prepared_parameters, prepare_sql_template,
 };

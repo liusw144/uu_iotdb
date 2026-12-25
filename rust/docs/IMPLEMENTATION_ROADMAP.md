@@ -32,7 +32,7 @@
 | **M2** | 分布式存储与集群高可用深化（DataRegion 持久化共识、在线迁移搬迁、分布式 DDL/聚合、IPv6） | **P0** | 从“提示移交集群”升级为“强持久化生产集群” | `4 / 4` ✅ |
 | **M3** | IoTDB 2.0.12 高级 SQL、时序函数、TVF 与运维语法 | **P1** | 对齐 2.0.12 分析能力（FFT/M4/`read_tsfile`/`ASOF JOIN`/速率函数/模板与视图） | `5 / 5` ✅ |
 | **M4** | AINode 全链路打通与官方 Python 实机联调 | **P1** | 原生支持时序大模型与统计预测（含零依赖纯 Rust 兜底） | `4 / 4` ✅ |
-| **M5** | 数据流与插件生态接入服务端（Pipe / Subscription / Trigger / UDF / CQ） | **P1/P2** | 将 `iotdb-plugin-host` 从库级骨架全面接入生产运行时 | `0 / 4` |
+| **M5** | 数据流与插件生态接入服务端（Pipe / Subscription / Trigger / UDF / CQ） | **P1/P2** | 将 `iotdb-plugin-host` 从库级骨架全面接入生产运行时 | `1 / 4` |
 | **M6** | 企业级安全、存储高级特性与 CLI 工具链对等 | **P2** | 加密、大对象、分层存储、证书热载与批处理工具全齐 | `0 / 2` |
 
 ---
@@ -305,7 +305,7 @@
 
 ### Milestone 5（P1/P2）：数据流与插件生态全面接入服务端
 
-#### - [ ] **M5.1 Pipe 数据同步全链路接入（采集、传输、接收端与 2.0.12 容错特性）**
+#### - [x] **M5.1 Pipe 数据同步全链路接入（采集、传输、接收端与 2.0.12 容错特性）**
 - **上游参考**：
   - `iotdb-core/datanode/src/main/java/org/apache/iotdb/db/pipe/`
   - `iotdb-protocol/thrift-datanode/src/main/thrift/client.thrift`（`sendPipeData`、`sendFile`）

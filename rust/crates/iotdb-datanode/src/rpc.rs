@@ -13,9 +13,10 @@ use iotdb_common::{PartialPath, TSStatusCode, IOTDB_VERSION};
 use iotdb_query::TreeLastCache;
 use iotdb_schema::{decode_client_serialized_template, MeasurementSpec, SchemaRegion};
 use iotdb_thrift::client::{
-    ServerProperties, TCreateTimeseriesUsingSchemaTemplateReq, TsAggregationQueryReq,
-    TsAppendSchemaTemplateReq, TsBackupConfigurationResp, TsCloseOperationReq, TsCloseSessionReq,
-    TsConnectionInfo, TsConnectionInfoResp, TsConnectionType, TsCreateAlignedTimeseriesReq,
+    ServerProperties, TCreateTimeseriesUsingSchemaTemplateReq, TPipeTransferReq, TPipeTransferResp,
+    TSyncTransportMetaInfo, TsAggregationQueryReq, TsAppendSchemaTemplateReq,
+    TsBackupConfigurationResp, TsCloseOperationReq, TsCloseSessionReq, TsConnectionInfo,
+    TsConnectionInfoResp, TsConnectionType, TsCreateAlignedTimeseriesReq,
     TsCreateMultiTimeseriesReq, TsCreateSchemaTemplateReq, TsCreateTimeseriesReq,
     TsDeallocatePreparedReq, TsDeleteDataReq, TsDropSchemaTemplateReq, TsExecuteBatchStatementReq,
     TsExecutePreparedReq, TsExecuteStatementReq, TsExecuteStatementResp,
@@ -56,6 +57,10 @@ use crate::guard::{
     reload_runtime_configuration, AuditLogger, DiskWatermarkMonitor, MemoryManager,
 };
 use crate::metrics::LatencyHistogram;
+use crate::pipe_runtime::{
+    handle_pipe_transfer, handle_send_file, handle_send_pipe_data, try_execute_pipe_sql,
+    PipeRuntime,
+};
 use crate::prepared::{bind_prepared_sql, decode_prepared_parameters, prepare_sql_template};
 use crate::query_manager::QueryManager;
 use crate::session::{ClientSession, SessionManager, SqlDialect};
@@ -103,6 +108,7 @@ pub struct ClientRpcServer {
     pub ainode_inference_latency: Arc<LatencyHistogram>,
     pub ainode_endpoint: RwLock<Option<String>>,
     pub local_ainode: Arc<LocalAINodeRegistry>,
+    pub pipe_runtime: Arc<PipeRuntime>,
     pub active_connections: Arc<AtomicU64>,
     pub cluster: RwLock<Option<Arc<ClusterRuntime>>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
@@ -163,6 +169,10 @@ impl ClientRpcServer {
         let catalog_path = root.join("catalog.redb");
         let catalog = Catalog::open(&catalog_path)?;
         let storage = StorageEngine::new(root);
+        let pipe_runtime = Arc::new(PipeRuntime::open_with_hub(
+            root,
+            Arc::clone(&storage.pipe_hub),
+        )?);
         let tree_schema = SchemaRegion::open(root.join("system").join("schema").join("tree"))?;
         let auth = Arc::new(Authorizer::open(root.join("system").join("users"))?);
         let audit = AuditLogger::open(root.join("system").join("audit.log"))?;
@@ -188,6 +198,7 @@ impl ClientRpcServer {
             ainode_inference_latency: Arc::new(LatencyHistogram::new()),
             ainode_endpoint: RwLock::new(None),
             local_ainode: Arc::new(LocalAINodeRegistry::open(root)),
+            pipe_runtime,
             active_connections: Arc::new(AtomicU64::new(0)),
             cluster: RwLock::new(None),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
@@ -262,10 +273,12 @@ impl ClientRpcServer {
         let local_addr = listener.local_addr()?;
         let proto = if tls.is_some() { "TLS" } else { "TCP" };
         info!("Rust IoTDB DataNode listening on {local_addr} ({proto})");
+        PipeRuntime::resume_running_pipes(&self);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
+                        self.pipe_runtime.shutdown_all();
                         info!("DataNode shutting down");
                         break;
                     }
@@ -541,6 +554,15 @@ impl ClientRpcServer {
             }
             DecodedRpcCall::CreateTimeseriesUsingSchemaTemplate(req) => {
                 RpcReply::Status(self.handle_create_timeseries_using_schema_template(req))
+            }
+            DecodedRpcCall::PipeTransfer(req) => {
+                RpcReply::PipeTransfer(handle_pipe_transfer(self, req))
+            }
+            DecodedRpcCall::SendPipeData(buff) => {
+                RpcReply::Status(handle_send_pipe_data(self, buff))
+            }
+            DecodedRpcCall::SendFile { meta, buff } => {
+                RpcReply::Status(handle_send_file(self, meta, buff))
             }
             DecodedRpcCall::Unknown(name) => {
                 warn!("unimplemented RPC method: {name}");
@@ -847,6 +869,24 @@ impl ClientRpcServer {
                 )
                 .unwrap_or(ai_resp);
         }
+        if let Some(mut pipe_resp) = try_execute_pipe_sql(
+            self,
+            Some(self),
+            &req.statement,
+            &username,
+            is_table_dialect,
+        ) {
+            return self
+                .finalize_execute_statement_resp(
+                    req.session_id,
+                    &username,
+                    &req.statement,
+                    req.fetch_size,
+                    started,
+                    &mut pipe_resp,
+                )
+                .unwrap_or(pipe_resp);
+        }
         if let Some(mut sc_resp) = try_execute_standalone_show_cluster_with_ainode(
             self,
             &req.statement,
@@ -1028,6 +1068,20 @@ impl ClientRpcServer {
                     &mut ai_resp,
                 )
                 .unwrap_or(ai_resp);
+        }
+        if let Some(mut pipe_resp) =
+            try_execute_pipe_sql(self, None, &req.statement, &username, is_table_dialect)
+        {
+            return self
+                .finalize_execute_statement_resp(
+                    req.session_id,
+                    &username,
+                    &req.statement,
+                    req.fetch_size,
+                    started,
+                    &mut pipe_resp,
+                )
+                .unwrap_or(pipe_resp);
         }
         if let Some(mut sc_resp) = try_execute_standalone_show_cluster_with_ainode(
             self,
@@ -2943,6 +2997,12 @@ enum DecodedRpcCall {
     UnsetSchemaTemplate(TsUnsetSchemaTemplateReq),
     DropSchemaTemplate(TsDropSchemaTemplateReq),
     CreateTimeseriesUsingSchemaTemplate(TCreateTimeseriesUsingSchemaTemplateReq),
+    PipeTransfer(TPipeTransferReq),
+    SendPipeData(Bytes),
+    SendFile {
+        meta: TSyncTransportMetaInfo,
+        buff: Bytes,
+    },
     Unknown(String),
 }
 
@@ -2959,6 +3019,7 @@ enum RpcReply {
     BackupConfiguration(TsBackupConfigurationResp),
     Prepare(TsPrepareResp),
     QueryTemplate(TsQueryTemplateResp),
+    PipeTransfer(TPipeTransferResp),
     AppException(String),
 }
 
@@ -3096,6 +3157,12 @@ fn decode_rpc_call_sync<I: TInputProtocol>(
         "createTimeseriesUsingSchemaTemplate" => {
             DecodedRpcCall::CreateTimeseriesUsingSchemaTemplate(read_single_struct_arg(iprot)?)
         }
+        "pipeTransfer" => DecodedRpcCall::PipeTransfer(read_pipe_transfer_arg(iprot)?),
+        "sendPipeData" => DecodedRpcCall::SendPipeData(read_send_pipe_data_arg(iprot)?),
+        "sendFile" => {
+            let (meta, buff) = read_send_file_args(iprot)?;
+            DecodedRpcCall::SendFile { meta, buff }
+        }
         other => {
             skip_args_struct(iprot)?;
             DecodedRpcCall::Unknown(other.to_string())
@@ -3103,6 +3170,68 @@ fn decode_rpc_call_sync<I: TInputProtocol>(
     };
     iprot.read_message_end()?;
     Ok((method, seq_id, call))
+}
+
+fn read_pipe_transfer_arg<I: TInputProtocol>(iprot: &mut I) -> anyhow::Result<TPipeTransferReq> {
+    iprot.read_struct_begin()?;
+    let mut val = TPipeTransferReq::default();
+    loop {
+        let f = iprot.read_field_begin()?;
+        if f.field_type == TType::Stop {
+            break;
+        }
+        if matches!(f.id, Some(-1) | Some(1)) {
+            val = TPipeTransferReq::decode(iprot)?;
+        } else {
+            iprot.skip(f.field_type)?;
+        }
+        iprot.read_field_end()?;
+    }
+    iprot.read_struct_end()?;
+    Ok(val)
+}
+
+fn read_send_pipe_data_arg<I: TInputProtocol>(iprot: &mut I) -> anyhow::Result<Bytes> {
+    iprot.read_struct_begin()?;
+    let mut val = Bytes::new();
+    loop {
+        let f = iprot.read_field_begin()?;
+        if f.field_type == TType::Stop {
+            break;
+        }
+        if matches!(f.id, Some(1) | Some(-1)) {
+            val = iprot.read_bytes()?;
+        } else {
+            iprot.skip(f.field_type)?;
+        }
+        iprot.read_field_end()?;
+    }
+    iprot.read_struct_end()?;
+    Ok(val)
+}
+
+fn read_send_file_args<I: TInputProtocol>(
+    iprot: &mut I,
+) -> anyhow::Result<(TSyncTransportMetaInfo, Bytes)> {
+    iprot.read_struct_begin()?;
+    let mut meta = TSyncTransportMetaInfo::default();
+    let mut buff = Bytes::new();
+    loop {
+        let f = iprot.read_field_begin()?;
+        if f.field_type == TType::Stop {
+            break;
+        }
+        match f.id {
+            Some(1) => meta = TSyncTransportMetaInfo::decode(iprot)?,
+            Some(2) => buff = iprot.read_bytes()?,
+            _ => {
+                iprot.skip(f.field_type)?;
+            }
+        }
+        iprot.read_field_end()?;
+    }
+    iprot.read_struct_end()?;
+    Ok((meta, buff))
 }
 
 fn encode_rpc_reply<O: TOutputProtocol>(
@@ -3124,6 +3253,7 @@ fn encode_rpc_reply<O: TOutputProtocol>(
         RpcReply::BackupConfiguration(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::Prepare(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::QueryTemplate(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::PipeTransfer(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::AppException(msg) => write_application_exception(oprot, method, seq_id, msg),
     }
 }

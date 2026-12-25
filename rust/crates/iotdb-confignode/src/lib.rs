@@ -24,5 +24,5 @@ pub use rpc::{
 pub use state_machine::{
     encode_command, AINodeInfo, AINodeLocation, ClusterCommand, ClusterState, ConfigNodeInfo,
     ConfigNodeLocation, ConfigNodeStateMachine, DataNodeInfo, DataNodeLocation, NodeStatus,
-    RegisteredModelInfo,
+    PipeClusterRecord, RegisteredModelInfo,
 };

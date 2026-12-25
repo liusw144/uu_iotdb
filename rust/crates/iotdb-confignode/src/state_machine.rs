@@ -78,6 +78,16 @@ pub struct RegisteredModelInfo {
     pub state: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeClusterRecord {
+    pub name: String,
+    pub status: String,
+    pub creation_time_ms: i64,
+    pub source_params: BTreeMap<String, String>,
+    pub processor_params: BTreeMap<String, String>,
+    pub sink_params: BTreeMap<String, String>,
+}
+
 /// Replicated commands applied to [`ConfigNodeStateMachine`] via Raft (`ConfigPhysicalPlan`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClusterCommand {
@@ -114,6 +124,18 @@ pub enum ClusterCommand {
     DropModel {
         model_id: String,
     },
+    CreatePipe {
+        pipe: PipeClusterRecord,
+    },
+    StartPipe {
+        name: String,
+    },
+    StopPipe {
+        name: String,
+    },
+    DropPipe {
+        name: String,
+    },
     UpdateNodeStatus {
         node_id: i32,
         status: NodeStatus,
@@ -141,6 +163,8 @@ pub struct ClusterState {
     pub ai_nodes: BTreeMap<i32, AINodeInfo>,
     #[serde(default)]
     pub models: BTreeMap<String, RegisteredModelInfo>,
+    #[serde(default)]
+    pub pipes: BTreeMap<String, PipeClusterRecord>,
     /// Generic replicated namespaces (`databases`, `tables`, `regions`, `schema_partitions`, `data_partitions`).
     pub metadata: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -205,6 +229,10 @@ impl ConfigNodeStateMachine {
 
     pub fn list_models(&self) -> Vec<RegisteredModelInfo> {
         self.state.read().models.values().cloned().collect()
+    }
+
+    pub fn list_pipes(&self) -> Vec<PipeClusterRecord> {
+        self.state.read().pipes.values().cloned().collect()
     }
 
     pub fn get_meta(&self, namespace: &str, key: &str) -> Option<String> {
@@ -338,6 +366,26 @@ impl ConfigNodeStateMachine {
             }
             ClusterCommand::DropModel { model_id } => {
                 st.models.remove(&model_id.to_ascii_lowercase());
+                Ok(ConsensusResponse::ok(None))
+            }
+            ClusterCommand::CreatePipe { pipe } => {
+                st.pipes.insert(pipe.name.clone(), pipe);
+                Ok(ConsensusResponse::ok(None))
+            }
+            ClusterCommand::StartPipe { name } => {
+                if let Some(p) = st.pipes.get_mut(&name) {
+                    p.status = "RUNNING".to_string();
+                }
+                Ok(ConsensusResponse::ok(None))
+            }
+            ClusterCommand::StopPipe { name } => {
+                if let Some(p) = st.pipes.get_mut(&name) {
+                    p.status = "STOPPED".to_string();
+                }
+                Ok(ConsensusResponse::ok(None))
+            }
+            ClusterCommand::DropPipe { name } => {
+                st.pipes.remove(&name);
                 Ok(ConsensusResponse::ok(None))
             }
             ClusterCommand::UpdateNodeStatus { node_id, status } => {

@@ -167,7 +167,7 @@ fn coerce_value(val: TsValue, target: TSDataType) -> Result<TsValue> {
 
 /// Ensures database and measurements exist in `schema` (auto-creating if configured) and
 /// returns `(owning_database, resolved_measurement_schemas)`.
-fn ensure_device_measurements(
+pub(crate) fn ensure_device_measurements(
     device_path: &PartialPath,
     measurements: &[String],
     inferred_types: &[Option<TSDataType>],
@@ -358,6 +358,11 @@ pub fn write_tree_row(
         }
     }
 
+    let pipe_capture = storage.pipe_hub.has_listeners().then(|| {
+        let dts: Vec<TSDataType> = schemas.iter().map(|s| s.data_type).collect();
+        let cols: Vec<Vec<Option<TsValue>>> = coerced.iter().map(|v| vec![v.clone()]).collect();
+        (dts, cols)
+    });
     let node = InsertRowNode {
         plan_node_id: "0".to_string(),
         search_index: 0,
@@ -370,6 +375,17 @@ pub fn write_tree_row(
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertRow(node))?;
+    if let Some((dts, cols)) = pipe_capture {
+        storage.pipe_hub.publish_tree_write(
+            &db,
+            &device_path.to_string(),
+            is_aligned,
+            &[timestamp],
+            measurements,
+            &dts,
+            &cols,
+        );
+    }
     Ok(())
 }
 
@@ -563,6 +579,11 @@ fn write_tree_string_row(
         typed_vals.push(Some(parse_str_as_type(raw, m_schema.data_type)?));
     }
 
+    let pipe_capture = storage.pipe_hub.has_listeners().then(|| {
+        let dts: Vec<TSDataType> = schemas.iter().map(|s| s.data_type).collect();
+        let cols: Vec<Vec<Option<TsValue>>> = typed_vals.iter().map(|v| vec![v.clone()]).collect();
+        (dts, cols)
+    });
     let node = InsertRowNode {
         plan_node_id: "0".to_string(),
         search_index: 0,
@@ -575,6 +596,17 @@ fn write_tree_string_row(
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertRow(node))?;
+    if let Some((dts, cols)) = pipe_capture {
+        storage.pipe_hub.publish_tree_write(
+            &db,
+            &device_path.to_string(),
+            is_aligned,
+            &[timestamp],
+            measurements,
+            &dts,
+            &cols,
+        );
+    }
     Ok(())
 }
 
@@ -685,6 +717,10 @@ fn write_tree_tablet_raw(
         columns.push(coerced);
     }
 
+    let pipe_capture = storage.pipe_hub.has_listeners().then(|| {
+        let dts: Vec<TSDataType> = schemas.iter().map(|s| s.data_type).collect();
+        (dts, times.clone(), columns.clone())
+    });
     let node = InsertTabletNode {
         plan_node_id: "0".to_string(),
         search_index: 0,
@@ -697,6 +733,17 @@ fn write_tree_tablet_raw(
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertTablet(node))?;
+    if let Some((dts, ts_copy, cols_copy)) = pipe_capture {
+        storage.pipe_hub.publish_tree_write(
+            &db,
+            &device_path.to_string(),
+            is_aligned,
+            &ts_copy,
+            measurements,
+            &dts,
+            &cols_copy,
+        );
+    }
     Ok(())
 }
 

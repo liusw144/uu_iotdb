@@ -25,8 +25,9 @@ pub use jvm::{
     PluginClassLoaderManager, PluginKind, RegisteredPluginJar,
 };
 pub use pipe::{
-    CommitProgressIndex, DoNothingProcessor, PathFilterProcessor, PipeEvent, PipeManager, PipeMeta,
-    PipeProcessor, PipeSink, PipeSource, PipeStatus,
+    fast_wildcard_match_pattern, CommitProgressIndex, DoNothingProcessor, PathFilterProcessor,
+    PipeBackoffState, PipeEvent, PipeManager, PipeMeta, PipeProcessor, PipeRuntimePolicy, PipeSink,
+    PipeSource, PipeStatus,
 };
 pub use pipe_protocol::{
     chunk_tsfile_into_frames, PipePayload, PipeRequestType, PipeSyncReceiver, PipeTransferFrame,
