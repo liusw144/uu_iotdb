@@ -26,10 +26,10 @@ pub use auth::{
 };
 pub use catalog::{Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEntry, TableMeta};
 pub use cluster::{
-    execute_tree_insert_tablet_local, route_data_write, spawn_datanode_cluster_loop,
-    ClusterCacheBroadcaster, ClusterPartitionCache, ClusterRuntime, DataNodeInternalRpcClient,
-    DataNodeInternalRpcServer, DistributedQueryResult, DistributedTcpExchange, InternalRpcCommand,
-    InternalRpcResponse,
+    decode_thrift_msg, encode_thrift_msg, execute_tree_insert_tablet_local, route_data_write,
+    spawn_datanode_cluster_loop, ClusterCacheBroadcaster, ClusterPartitionCache, ClusterRuntime,
+    DataNodeInternalRpcClient, DataNodeInternalRpcServer, DistributedQueryResult,
+    DistributedTcpExchange, InternalRpcCommand, InternalRpcResponse,
 };
 pub use guard::{
     detect_cgroup_memory_limit, parse_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
@@ -43,7 +43,7 @@ pub use metrics::{LatencyHistogram, MetricsRegistry, LATENCY_BUCKET_BOUNDS_SECS}
 pub use mqtt::{JsonPayloadFormatter, MqttBrokerServer, MqttMessage, PayloadFormatter};
 pub use query_manager::{ActiveQueryInfo, QueryManager};
 pub use rest::RestServer;
-pub use rpc::ClientRpcServer;
+pub use rpc::{ClientRpcServer, CompactInputProtocol};
 pub use session::{ClientSession, SessionManager, SqlDialect};
 pub use storage_engine::StorageEngine;
 pub use tls::{build_tls_acceptor, build_tls_connector, TlsServerConfig};

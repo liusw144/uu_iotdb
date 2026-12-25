@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Bytes, BytesMut};
 use iotdb_common::{IoTDBError, Result, TSStatusCode, TimePartitionCalculator, IOTDB_VERSION};
 use iotdb_confignode::{
     ClusterOverview, ConfigControlClient, ConfigControlRequest, ConfigControlResponse,
@@ -17,10 +18,19 @@ use iotdb_confignode::{
 };
 use iotdb_consensus::{ConsensusGroupId, ConsensusGroupType};
 use iotdb_schema::SchemaRegion;
-use iotdb_sql::{parse_tree_sql, TreeLiteral, TreeStatement};
+use iotdb_sql::{parse_sql, parse_tree_sql, Statement, TreeLiteral, TreeStatement};
+use iotdb_thrift::client::{
+    TsExecuteStatementResp, TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq,
+    TsInsertStringRecordReq, TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq,
+    TsInsertTabletReq, TsInsertTabletsReq,
+};
+use iotdb_thrift::common::TsStatus;
+use iotdb_thrift::pilota::thrift::binary::TBinaryProtocol;
+use iotdb_thrift::pilota::thrift::Message as ThriftMessage;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlparser::ast::{FromTable, SetExpr, Statement as SpStatement, TableFactor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info};
@@ -28,12 +38,19 @@ use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
+use crate::executor::execute_statement;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tree_executor::execute_tree_statement;
-use crate::tree_write::{execute_tree_ddl_or_insert_sql, write_tree_row, TreeWriteConfig};
+use crate::tree_write::{
+    execute_tree_ddl_or_insert_sql, execute_tree_insert_record, execute_tree_insert_records,
+    execute_tree_insert_records_of_one_device, execute_tree_insert_string_record,
+    execute_tree_insert_string_records, execute_tree_insert_string_records_of_one_device,
+    execute_tree_insert_tablet, execute_tree_insert_tablets, write_tree_row, TreeWriteConfig,
+};
 use crate::tsblock::{TsBlock, TsColumn};
+use crate::write::handle_insert_tablet_rpc;
 
 const MAX_INTERNAL_RPC_FRAME: usize = 64 * 1024 * 1024;
 const MAX_PENDING_HINTS_PER_NODE: usize = 4096;
@@ -75,6 +92,83 @@ impl InternalRpcResponse {
             tsblock_frames: Vec::new(),
         }
     }
+
+    /// Converts an [`InternalRpcResponse`] into a Thrift [`TsExecuteStatementResp`].
+    pub fn into_ts_execute_resp(self) -> TsExecuteStatementResp {
+        let has_dataset = !self.columns.is_empty() || !self.tsblock_frames.is_empty();
+        TsExecuteStatementResp {
+            status: TsStatus {
+                code: self.code,
+                message: Some(self.message.into()),
+                ..Default::default()
+            },
+            query_id: has_dataset.then_some(1),
+            columns: has_dataset.then(|| self.columns.into_iter().map(Into::into).collect()),
+            data_type_list: has_dataset
+                .then(|| self.data_types.into_iter().map(Into::into).collect()),
+            ignore_time_stamp: has_dataset.then_some(self.ignore_time_stamp),
+            query_result: has_dataset
+                .then(|| self.tsblock_frames.into_iter().map(Bytes::from).collect()),
+            more_data: has_dataset.then_some(false),
+            ..Default::default()
+        }
+    }
+
+    /// Builds an [`InternalRpcResponse`] from a local [`TsExecuteStatementResp`].
+    pub fn from_ts_execute_resp(resp: TsExecuteStatementResp) -> Self {
+        Self {
+            code: resp.status.code,
+            message: resp
+                .status
+                .message
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "OK".to_string()),
+            columns: resp
+                .columns
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.to_string())
+                .collect(),
+            data_types: resp
+                .data_type_list
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| d.to_string())
+                .collect(),
+            ignore_time_stamp: resp.ignore_time_stamp.unwrap_or(false),
+            tsblock_frames: resp
+                .query_result
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.to_vec())
+                .collect(),
+        }
+    }
+}
+
+/// Encodes any Thrift [`ThriftMessage`] into binary protocol bytes for cross-node forwarding.
+pub fn encode_thrift_msg<T: ThriftMessage>(msg: &T) -> Result<Vec<u8>> {
+    let mut buf = BytesMut::with_capacity(256);
+    let mut oprot = TBinaryProtocol::new(&mut buf, true);
+    msg.encode(&mut oprot).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::InternalServerError,
+            format!("encode thrift message: {e}"),
+        )
+    })?;
+    Ok(buf.to_vec())
+}
+
+/// Decodes binary protocol bytes back into a Thrift [`ThriftMessage`].
+pub fn decode_thrift_msg<T: ThriftMessage>(raw: Vec<u8>) -> Result<T> {
+    let mut bytes = Bytes::from(raw);
+    let mut iprot = TBinaryProtocol::new(&mut bytes, true);
+    T::decode(&mut iprot).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            format!("decode thrift message: {e}"),
+        )
+    })
 }
 
 /// Internal RPC commands sent between ConfigNode and DataNodes (`datanode.thrift`).
@@ -104,6 +198,20 @@ pub enum InternalRpcCommand {
         data_types: Vec<String>,
         values_json: Vec<Vec<Value>>,
         is_aligned: bool,
+    },
+    /// Table-model SQL (DDL, DML, or SELECT) executed strictly locally on a target DataNode.
+    ForwardTableSql {
+        database: Option<String>,
+        sql: String,
+        username: String,
+    },
+    /// Native Thrift write RPC (`insertTablet`, `insertRecord`, etc.) forwarded losslessly.
+    ForwardThriftWrite {
+        method: String,
+        is_table: bool,
+        database: Option<String>,
+        username: String,
+        thrift_bytes: Vec<u8>,
     },
     /// Distributed query fragment executed on a remote shard DataNode, returning wire `TsBlock`s.
     ExecuteQueryFragment {
@@ -422,37 +530,47 @@ impl DataNodeInternalRpcServer {
                     &self.server.tree_write_config,
                     &self.server.tree_last_cache,
                 );
-                let frames = resp
-                    .query_result
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|b| b.to_vec())
-                    .collect();
-                let columns = resp
-                    .columns
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| c.to_string())
-                    .collect();
-                let data_types = resp
-                    .data_type_list
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|d| d.to_string())
-                    .collect();
-                InternalRpcResponse {
-                    code: resp.status.code,
-                    message: resp
-                        .status
-                        .message
-                        .map(|m| m.to_string())
-                        .unwrap_or_else(|| "OK".to_string()),
-                    columns,
-                    data_types,
-                    ignore_time_stamp: resp.ignore_time_stamp.unwrap_or(false),
-                    tsblock_frames: frames,
-                }
+                InternalRpcResponse::from_ts_execute_resp(resp)
             }
+            InternalRpcCommand::ForwardTableSql {
+                database,
+                sql,
+                username,
+            } => {
+                let sid = self.server.sessions.create_authenticated_session(
+                    &username,
+                    "UTC",
+                    SqlDialect::Table,
+                    database,
+                );
+                let stmt_id = self.server.sessions.request_statement_id(sid).unwrap_or(1);
+                let resp = execute_statement(
+                    &sql,
+                    sid,
+                    stmt_id,
+                    &self.server.sessions,
+                    &self.server.catalog,
+                    &self.server.storage,
+                );
+                let _ = self.server.sessions.close_session(sid);
+                InternalRpcResponse::from_ts_execute_resp(resp)
+            }
+            InternalRpcCommand::ForwardThriftWrite {
+                method,
+                is_table,
+                database,
+                username,
+                thrift_bytes,
+            } => match self.handle_local_thrift_write(
+                &method,
+                is_table,
+                database,
+                &username,
+                thrift_bytes,
+            ) {
+                Ok(()) => InternalRpcResponse::ok(),
+                Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+            },
             InternalRpcCommand::InvalidateTableCache { database, table } => {
                 self.partition_cache.invalidate_table(&database, &table);
                 InternalRpcResponse::ok()
@@ -464,6 +582,111 @@ impl DataNodeInternalRpcServer {
             InternalRpcCommand::CreateRegion { .. } | InternalRpcCommand::DropRegion { .. } => {
                 InternalRpcResponse::ok()
             }
+        }
+    }
+
+    fn handle_local_thrift_write(
+        &self,
+        method: &str,
+        is_table: bool,
+        database: Option<String>,
+        username: &str,
+        thrift_bytes: Vec<u8>,
+    ) -> Result<()> {
+        match method {
+            "insertTablet" => {
+                let req: TsInsertTabletReq = decode_thrift_msg(thrift_bytes)?;
+                if is_table {
+                    let sess = ClientSession {
+                        session_id: 0,
+                        username: username.to_string(),
+                        zone_id: "UTC".to_string(),
+                        database,
+                        sql_dialect: SqlDialect::Table,
+                        statement_ids: Default::default(),
+                    };
+                    handle_insert_tablet_rpc(
+                        &req,
+                        &sess,
+                        &self.server.catalog,
+                        &self.server.storage,
+                    )
+                } else {
+                    execute_tree_insert_tablet(
+                        &req,
+                        &self.server.tree_schema,
+                        &self.server.storage,
+                        &self.server.tree_write_config,
+                    )
+                }
+            }
+            "insertTablets" => {
+                let req: TsInsertTabletsReq = decode_thrift_msg(thrift_bytes)?;
+                execute_tree_insert_tablets(
+                    &req,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                )
+            }
+            "insertRecord" => {
+                let req: TsInsertRecordReq = decode_thrift_msg(thrift_bytes)?;
+                execute_tree_insert_record(
+                    &req,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                )
+            }
+            "insertRecords" => {
+                let req: TsInsertRecordsReq = decode_thrift_msg(thrift_bytes)?;
+                execute_tree_insert_records(
+                    &req,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                )
+            }
+            "insertRecordsOfOneDevice" => {
+                let req: TsInsertRecordsOfOneDeviceReq = decode_thrift_msg(thrift_bytes)?;
+                execute_tree_insert_records_of_one_device(
+                    &req,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                )
+            }
+            "insertStringRecord" => {
+                let req: TsInsertStringRecordReq = decode_thrift_msg(thrift_bytes)?;
+                execute_tree_insert_string_record(
+                    &req,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                )
+            }
+            "insertStringRecords" => {
+                let req: TsInsertStringRecordsReq = decode_thrift_msg(thrift_bytes)?;
+                execute_tree_insert_string_records(
+                    &req,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                )
+            }
+            "insertStringRecordsOfOneDevice" => {
+                let req: TsInsertStringRecordsOfOneDeviceReq = decode_thrift_msg(thrift_bytes)?;
+                execute_tree_insert_string_records_of_one_device(
+                    &req,
+                    &self.server.tree_schema,
+                    &self.server.storage,
+                    &self.server.tree_write_config,
+                )
+            }
+            other => Err(IoTDBError::status(
+                TSStatusCode::UnsupportedOperation,
+                format!("unsupported forwarded Thrift write method: {other}"),
+            )),
         }
     }
 
@@ -508,7 +731,17 @@ impl DataNodeInternalRpcServer {
                             return;
                         }
                         let resp = match serde_json::from_slice::<InternalRpcCommand>(&buf) {
-                            Ok(cmd) => this.handle_command(cmd),
+                            Ok(cmd) => {
+                                let srv_clone = Arc::clone(&this);
+                                tokio::task::spawn_blocking(move || srv_clone.handle_command(cmd))
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        InternalRpcResponse::err(
+                                            TSStatusCode::InternalServerError.code(),
+                                            format!("internal RPC task join error: {e}"),
+                                        )
+                                    })
+                            }
                             Err(e) => InternalRpcResponse::err(
                                 TSStatusCode::IllegalParameter.code(),
                                 format!("decode InternalRpcCommand: {e}"),
@@ -1635,6 +1868,1087 @@ impl ClusterRuntime {
             Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
         }
     }
+
+    /// Executes a Thrift Tree SQL statement in cluster mode: routes `SELECT` across DataRegions,
+    /// routes `INSERT` / Tree DDL via `execute_tree_non_query`, and serves live `SHOW CLUSTER/DATANODES/REGIONS`.
+    pub async fn execute_tree_statement_clustered(
+        &self,
+        server: &ClientRpcServer,
+        sql: &str,
+        session: &ClientSession,
+    ) -> TsExecuteStatementResp {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if matches!(
+            upper.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["SHOW", "CLUSTER"] | ["SHOW", "DATANODES"] | ["SHOW", "REGIONS"]
+        ) {
+            if let Some(ov) = self.refresh_overview().await {
+                if let Some(resp) = Self::format_cluster_show(&upper, &ov) {
+                    return resp.into_ts_execute_resp();
+                }
+            }
+        }
+
+        match parse_tree_sql(trimmed) {
+            Ok(TreeStatement::Select(_)) => self
+                .execute_tree_query(server, sql, &session.username)
+                .await
+                .into_ts_execute_resp(),
+            Ok(
+                TreeStatement::Insert { .. }
+                | TreeStatement::CreateDatabase { .. }
+                | TreeStatement::DeleteDatabase { .. }
+                | TreeStatement::CreateTimeseries { .. }
+                | TreeStatement::CreateAlignedTimeseries { .. }
+                | TreeStatement::DeleteTimeseries { .. }
+                | TreeStatement::AlterTimeseries { .. },
+            ) => match self.execute_tree_non_query(server, sql).await {
+                Ok(()) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: Some("EXECUTE_STATEMENT_SUCCESS".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Err(e) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: e.status_code().code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+            _ => execute_tree_statement(
+                sql,
+                session,
+                &server.auth,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+                &server.tree_last_cache,
+            ),
+        }
+    }
+
+    async fn execute_local_table_sql(
+        server: &Arc<ClientRpcServer>,
+        sql: &str,
+        username: &str,
+        session_db: Option<String>,
+        caller_session_id: Option<i64>,
+        stmt_id: i64,
+    ) -> TsExecuteStatementResp {
+        let srv = Arc::clone(server);
+        let sql_owned = sql.to_string();
+        let user_owned = username.to_string();
+        tokio::task::spawn_blocking(move || match caller_session_id {
+            Some(sid) => execute_statement(
+                &sql_owned,
+                sid,
+                stmt_id,
+                &srv.sessions,
+                &srv.catalog,
+                &srv.storage,
+            ),
+            None => {
+                let sid = srv.sessions.create_authenticated_session(
+                    &user_owned,
+                    "UTC",
+                    SqlDialect::Table,
+                    session_db,
+                );
+                let sid_stmt = srv.sessions.request_statement_id(sid).unwrap_or(stmt_id);
+                let resp = execute_statement(
+                    &sql_owned,
+                    sid,
+                    sid_stmt,
+                    &srv.sessions,
+                    &srv.catalog,
+                    &srv.storage,
+                );
+                let _ = srv.sessions.close_session(sid);
+                resp
+            }
+        })
+        .await
+        .unwrap_or_else(|e| TsExecuteStatementResp {
+            status: TsStatus {
+                code: TSStatusCode::InternalServerError.code(),
+                message: Some(format!("table SQL task join error: {e}").into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn broadcast_table_ddl(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        sql: &str,
+        username: &str,
+        session_db: Option<String>,
+        caller_session_id: Option<i64>,
+        stmt_id: i64,
+    ) -> TsExecuteStatementResp {
+        let local_resp = Self::execute_local_table_sql(
+            server,
+            sql,
+            username,
+            session_db.clone(),
+            caller_session_id,
+            stmt_id,
+        )
+        .await;
+        if local_resp.status.code != TSStatusCode::SuccessStatus.code() {
+            return local_resp;
+        }
+        let Some(ov) = self.refresh_overview().await else {
+            return local_resp;
+        };
+        let self_id = self.node_id();
+        let cmd = InternalRpcCommand::ForwardTableSql {
+            database: session_db,
+            sql: sql.to_string(),
+            username: username.to_string(),
+        };
+        let mut tasks = Vec::new();
+        for dn in &ov.data_nodes {
+            if dn.location.node_id == self_id {
+                continue;
+            }
+            let dn_id = dn.location.node_id;
+            let ep = format!("{}:{}", dn.location.internal_ip, dn.location.internal_port);
+            let cmd_clone = cmd.clone();
+            tasks.push((
+                dn_id,
+                cmd_clone.clone(),
+                tokio::spawn(async move {
+                    DataNodeInternalRpcClient::send_endpoint(&ep, &cmd_clone).await
+                }),
+            ));
+        }
+        for (dn_id, cmd_copy, task) in tasks {
+            match task.await {
+                Ok(Ok(_)) => {}
+                _ => self.queue_hint(dn_id, cmd_copy),
+            }
+        }
+        local_resp
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn replicate_table_write_to_region(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        region: &RegionReplicaSet,
+        sql: &str,
+        username: &str,
+        session_db: Option<String>,
+        caller_session_id: Option<i64>,
+        stmt_id: i64,
+    ) -> TsExecuteStatementResp {
+        let self_id = self.node_id();
+        let ov = match self.cached_overview() {
+            Some(ov) if !ov.data_nodes.is_empty() => ov,
+            _ => self.refresh_overview().await.unwrap_or(ClusterOverview {
+                leader_id: None,
+                term: 0,
+                config_nodes: Vec::new(),
+                data_nodes: Vec::new(),
+                regions: Vec::new(),
+            }),
+        };
+
+        let remote_cmd = InternalRpcCommand::ForwardTableSql {
+            database: session_db.clone(),
+            sql: sql.to_string(),
+            username: username.to_string(),
+        };
+
+        let mut acks = 0usize;
+        let mut ok_resp: Option<TsExecuteStatementResp> = None;
+        let mut last_err_resp: Option<TsExecuteStatementResp> = None;
+
+        if region.data_node_ids.contains(&self_id) {
+            let r = Self::execute_local_table_sql(
+                server,
+                sql,
+                username,
+                session_db,
+                caller_session_id,
+                stmt_id,
+            )
+            .await;
+            if r.status.code == TSStatusCode::SuccessStatus.code() {
+                acks += 1;
+                ok_resp = Some(r);
+            } else {
+                last_err_resp = Some(r);
+            }
+        }
+
+        let mut remote_tasks = Vec::new();
+        for &dn_id in &region.data_node_ids {
+            if dn_id == self_id {
+                continue;
+            }
+            let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) else {
+                self.queue_hint(dn_id, remote_cmd.clone());
+                continue;
+            };
+            let cmd_clone = remote_cmd.clone();
+            remote_tasks.push((
+                dn_id,
+                cmd_clone.clone(),
+                tokio::spawn(async move {
+                    DataNodeInternalRpcClient::send_endpoint(&ep, &cmd_clone).await
+                }),
+            ));
+        }
+
+        for (dn_id, cmd_copy, task) in remote_tasks {
+            match task.await {
+                Ok(Ok(r)) if r.code == TSStatusCode::SuccessStatus.code() => {
+                    acks += 1;
+                    if ok_resp.is_none() {
+                        ok_resp = Some(r.into_ts_execute_resp());
+                    }
+                }
+                Ok(Ok(r)) => {
+                    last_err_resp = Some(r.into_ts_execute_resp());
+                }
+                Ok(Err(e)) => {
+                    self.queue_hint(dn_id, cmd_copy);
+                    last_err_resp = Some(TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: e.status_code().code(),
+                            message: Some(e.to_string().into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
+                Err(e) => {
+                    self.queue_hint(dn_id, cmd_copy);
+                    last_err_resp = Some(TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: TSStatusCode::InternalServerError.code(),
+                            message: Some(e.to_string().into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        let required = if region.data_node_ids.len() >= 3 {
+            region.data_node_ids.len() / 2 + 1
+        } else {
+            1
+        };
+        if acks >= required {
+            ok_resp.unwrap_or_else(|| TsExecuteStatementResp {
+                status: TsStatus {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    message: Some("EXECUTE_STATEMENT_SUCCESS".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        } else {
+            last_err_resp.unwrap_or_else(|| TsExecuteStatementResp {
+                status: TsStatus {
+                    code: TSStatusCode::WriteProcessError.code(),
+                    message: Some(
+                        format!(
+                            "table write replication achieved only {acks}/{required} acks for region {}",
+                            region.region_id
+                        )
+                        .into(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Executes a Table-model SQL statement (from REST `/rest/table/v1/*` or Thrift Table
+    /// dialect) with full cluster routing: DDL broadcast + hinted handoff, partitioned DML
+    /// replication, and healthy-replica query forwarding with automatic failover.
+    pub async fn execute_table_sql(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        sql: &str,
+        username: &str,
+        session_db: Option<String>,
+        caller_session_id: Option<i64>,
+        stmt_id: i64,
+    ) -> TsExecuteStatementResp {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if matches!(
+            upper.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["SHOW", "CLUSTER"] | ["SHOW", "DATANODES"] | ["SHOW", "REGIONS"]
+        ) {
+            if let Some(ov) = self.refresh_overview().await {
+                if let Some(resp) = Self::format_cluster_show(&upper, &ov) {
+                    return resp.into_ts_execute_resp();
+                }
+            }
+        }
+
+        let Ok(stmt) = parse_sql(trimmed) else {
+            return Self::execute_local_table_sql(
+                server,
+                sql,
+                username,
+                session_db,
+                caller_session_id,
+                stmt_id,
+            )
+            .await;
+        };
+
+        match &stmt {
+            // Table DDL: apply locally and broadcast to all peer DataNodes with hinted handoff.
+            Statement::CreateDB { .. }
+            | Statement::AlterDB { .. }
+            | Statement::CreateTable { .. }
+            | Statement::AlterTable { .. } => {
+                self.broadcast_table_ddl(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                )
+                .await
+            }
+            Statement::DropDB { name, .. } => {
+                let resp = self
+                    .broadcast_table_ddl(
+                        server,
+                        sql,
+                        username,
+                        session_db,
+                        caller_session_id,
+                        stmt_id,
+                    )
+                    .await;
+                if resp.status.code == TSStatusCode::SuccessStatus.code() {
+                    let db_key = format!("table:{}", strip_ident_quotes(name));
+                    self.partition_cache.invalidate_database(&db_key);
+                }
+                resp
+            }
+            Statement::DropTable { target, .. } => {
+                let db_opt = target
+                    .database
+                    .as_deref()
+                    .or(session_db.as_deref())
+                    .map(strip_ident_quotes);
+                let resp = self
+                    .broadcast_table_ddl(
+                        server,
+                        sql,
+                        username,
+                        session_db,
+                        caller_session_id,
+                        stmt_id,
+                    )
+                    .await;
+                if resp.status.code == TSStatusCode::SuccessStatus.code() {
+                    if let Some(db) = db_opt {
+                        let db_key = format!("table:{db}");
+                        self.partition_cache
+                            .invalidate_table(&db_key, &strip_ident_quotes(&target.name));
+                    }
+                }
+                resp
+            }
+
+            // Table DML: route and replicate to the owning DataRegion replicas.
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+                let Some((db, tbl)) = extract_table_target_for_dml(&stmt, session_db.as_deref())
+                else {
+                    return Self::execute_local_table_sql(
+                        server,
+                        sql,
+                        username,
+                        session_db,
+                        caller_session_id,
+                        stmt_id,
+                    )
+                    .await;
+                };
+                let (db_key, device_key) = table_partition_keys(&db, &tbl);
+                let region = match self.resolve_data_partition(&db_key, &device_key, 0).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return TsExecuteStatementResp {
+                            status: TsStatus {
+                                code: e.status_code().code(),
+                                message: Some(e.to_string().into()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                    }
+                };
+                self.replicate_table_write_to_region(
+                    server,
+                    &region,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                )
+                .await
+            }
+
+            // Table data reads: route to a healthy replica owning the target table's DataRegion.
+            Statement::ShowDevices { target, .. } | Statement::CountDevices { target, .. } => {
+                let db_opt = target
+                    .database
+                    .as_deref()
+                    .or(session_db.as_deref())
+                    .map(strip_ident_quotes);
+                let refs = match db_opt {
+                    Some(db) => vec![(db, strip_ident_quotes(&target.name))],
+                    None => Vec::new(),
+                };
+                self.route_table_read_query(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                    &refs,
+                )
+                .await
+            }
+            Statement::Query(q) => {
+                let mut refs = Vec::new();
+                extract_tables_from_query(q, session_db.as_deref(), &mut refs);
+                self.route_table_read_query(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                    &refs,
+                )
+                .await
+            }
+            Statement::Explain { statement, .. } => {
+                let mut refs = Vec::new();
+                if let Statement::Query(q) = statement.as_ref() {
+                    extract_tables_from_query(q, session_db.as_deref(), &mut refs);
+                }
+                self.route_table_read_query(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                    &refs,
+                )
+                .await
+            }
+
+            // Session-scoped / catalog-replicated metadata statements run locally.
+            _ => {
+                Self::execute_local_table_sql(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_table_read_query(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        sql: &str,
+        username: &str,
+        session_db: Option<String>,
+        caller_session_id: Option<i64>,
+        stmt_id: i64,
+        table_refs: &[(String, String)],
+    ) -> TsExecuteStatementResp {
+        if table_refs.is_empty()
+            || table_refs
+                .iter()
+                .any(|(db, _)| db.eq_ignore_ascii_case("information_schema"))
+        {
+            return Self::execute_local_table_sql(
+                server,
+                sql,
+                username,
+                session_db,
+                caller_session_id,
+                stmt_id,
+            )
+            .await;
+        }
+
+        let Some(ov) = self.refresh_overview().await else {
+            return Self::execute_local_table_sql(
+                server,
+                sql,
+                username,
+                session_db,
+                caller_session_id,
+                stmt_id,
+            )
+            .await;
+        };
+
+        let mut unique_refs = Vec::new();
+        for pair in table_refs {
+            if !unique_refs.contains(pair) {
+                unique_refs.push(pair.clone());
+            }
+        }
+
+        let mut resolved_regions = Vec::new();
+        for (db, tbl) in &unique_refs {
+            let (db_key, device_key) = table_partition_keys(db, tbl);
+            let db_has_region = ov.regions.iter().any(|r| {
+                r.region_id.group_type == ConsensusGroupType::DataRegion && r.database == db_key
+            });
+            if !db_has_region {
+                continue;
+            }
+            if let Ok(region) = self.resolve_data_partition(&db_key, &device_key, 0).await {
+                resolved_regions.push(region);
+            }
+        }
+
+        if resolved_regions.is_empty() {
+            return Self::execute_local_table_sql(
+                server,
+                sql,
+                username,
+                session_db,
+                caller_session_id,
+                stmt_id,
+            )
+            .await;
+        }
+
+        // Order candidate DataNodes: prefer any healthy replica that hosts all referenced tables.
+        let mut candidates = Self::pick_healthy_replicas_ordered(&ov, &resolved_regions[0]);
+        if resolved_regions.len() > 1 {
+            let common: Vec<i32> = candidates
+                .iter()
+                .copied()
+                .filter(|dn| {
+                    resolved_regions[1..]
+                        .iter()
+                        .all(|r| r.data_node_ids.contains(dn))
+                })
+                .collect();
+            if !common.is_empty() {
+                let mut prioritized = common;
+                for c in candidates {
+                    if !prioritized.contains(&c) {
+                        prioritized.push(c);
+                    }
+                }
+                candidates = prioritized;
+            }
+        }
+
+        let self_id = self.node_id();
+        let mut last_err: Option<TsExecuteStatementResp> = None;
+        for dn_id in candidates {
+            if dn_id == self_id {
+                return Self::execute_local_table_sql(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                )
+                .await;
+            }
+            let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) else {
+                continue;
+            };
+            let cmd = InternalRpcCommand::ForwardTableSql {
+                database: session_db.clone(),
+                sql: sql.to_string(),
+                username: username.to_string(),
+            };
+            match DataNodeInternalRpcClient::send_endpoint(&ep, &cmd).await {
+                Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => {
+                    return r.into_ts_execute_resp();
+                }
+                Ok(r)
+                    if r.code != TSStatusCode::InternalRequestTimeOut.code()
+                        && r.code != TSStatusCode::InternalServerError.code() =>
+                {
+                    return r.into_ts_execute_resp();
+                }
+                Ok(r) => {
+                    last_err = Some(r.into_ts_execute_resp());
+                }
+                Err(e) => {
+                    last_err = Some(TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: e.status_code().code(),
+                            message: Some(e.to_string().into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
+            return err;
+        }
+        Self::execute_local_table_sql(
+            server,
+            sql,
+            username,
+            session_db,
+            caller_session_id,
+            stmt_id,
+        )
+        .await
+    }
+
+    /// Routes and replicates a single-target Thrift binary write RPC (`insertTablet` Tree/Table,
+    /// `insertRecord`, `insertRecordsOfOneDevice`, `insertStringRecord`,
+    /// `insertStringRecordsOfOneDevice`) across the target `DataRegion`'s replicas.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_thrift_write<F>(
+        &self,
+        method: &str,
+        is_table: bool,
+        database: Option<String>,
+        username: &str,
+        db_key: &str,
+        device_key: &str,
+        timestamp: i64,
+        thrift_bytes: Vec<u8>,
+        local_exec: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let region = self
+            .resolve_data_partition(db_key, device_key, timestamp)
+            .await?;
+        let remote_cmd = InternalRpcCommand::ForwardThriftWrite {
+            method: method.to_string(),
+            is_table,
+            database,
+            username: username.to_string(),
+            thrift_bytes,
+        };
+        self.replicate_write_to_region(&region, local_exec, remote_cmd)
+            .await
+    }
+
+    /// Routes a Thrift `insertTablet` (both Tree and Table `write_to_table=true`) across replicas.
+    pub async fn execute_thrift_insert_tablet(
+        &self,
+        server: &ClientRpcServer,
+        req: &TsInsertTabletReq,
+        session: &ClientSession,
+    ) -> Result<()> {
+        let is_tree = req.write_to_table != Some(true)
+            && (session.sql_dialect == SqlDialect::Tree || req.prefix_path.starts_with("root."));
+        let thrift_bytes = encode_thrift_msg(req)?;
+        if is_tree {
+            let db = Self::extract_db_from_device(req.prefix_path.as_str());
+            let ts0 = first_be_i64(req.timestamps.as_ref()).unwrap_or(0);
+            self.execute_thrift_write(
+                "insertTablet",
+                false,
+                None,
+                &session.username,
+                &db,
+                req.prefix_path.as_str(),
+                ts0,
+                thrift_bytes,
+                || {
+                    execute_tree_insert_tablet(
+                        req,
+                        &server.tree_schema,
+                        &server.storage,
+                        &server.tree_write_config,
+                    )
+                },
+            )
+            .await
+        } else {
+            let (db_name, tbl_name) =
+                split_qualified_name(req.prefix_path.as_str(), session.database.as_deref())
+                    .ok_or_else(|| {
+                        IoTDBError::status(
+                            TSStatusCode::SemanticError,
+                            "database is not set on session for insertTablet",
+                        )
+                    })?;
+            let (db_key, device_key) = table_partition_keys(&db_name, &tbl_name);
+            self.execute_thrift_write(
+                "insertTablet",
+                true,
+                session.database.clone(),
+                &session.username,
+                &db_key,
+                &device_key,
+                0,
+                thrift_bytes,
+                || handle_insert_tablet_rpc(req, session, &server.catalog, &server.storage),
+            )
+            .await
+        }
+    }
+
+    /// Routes a Thrift `insertTablets` batch by grouping tablets per target `DataRegion`.
+    pub async fn execute_thrift_insert_tablets(
+        &self,
+        server: &ClientRpcServer,
+        req: &TsInsertTabletsReq,
+        username: &str,
+    ) -> Result<()> {
+        if req.prefix_paths.is_empty() {
+            return Ok(());
+        }
+        let mut by_region: BTreeMap<i32, (RegionReplicaSet, Vec<usize>)> = BTreeMap::new();
+        for i in 0..req.prefix_paths.len() {
+            let dev = req.prefix_paths[i].as_str();
+            let db = Self::extract_db_from_device(dev);
+            let ts0 = req
+                .timestamps_list
+                .get(i)
+                .and_then(|b| first_be_i64(b.as_ref()))
+                .unwrap_or(0);
+            let region = self.resolve_data_partition(&db, dev, ts0).await?;
+            by_region
+                .entry(region.region_id.id)
+                .or_insert_with(|| (region, Vec::new()))
+                .1
+                .push(i);
+        }
+        for (_, (region, idxs)) in by_region {
+            let sub = TsInsertTabletsReq {
+                session_id: req.session_id,
+                prefix_paths: idxs.iter().map(|&i| req.prefix_paths[i].clone()).collect(),
+                measurements_list: idxs
+                    .iter()
+                    .map(|&i| req.measurements_list[i].clone())
+                    .collect(),
+                values_list: idxs.iter().map(|&i| req.values_list[i].clone()).collect(),
+                timestamps_list: idxs
+                    .iter()
+                    .map(|&i| req.timestamps_list[i].clone())
+                    .collect(),
+                types_list: idxs.iter().map(|&i| req.types_list[i].clone()).collect(),
+                size_list: idxs.iter().map(|&i| req.size_list[i]).collect(),
+                is_aligned: req.is_aligned,
+            };
+            let bytes = encode_thrift_msg(&sub)?;
+            let remote_cmd = InternalRpcCommand::ForwardThriftWrite {
+                method: "insertTablets".to_string(),
+                is_table: false,
+                database: None,
+                username: username.to_string(),
+                thrift_bytes: bytes,
+            };
+            self.replicate_write_to_region(
+                &region,
+                || {
+                    execute_tree_insert_tablets(
+                        &sub,
+                        &server.tree_schema,
+                        &server.storage,
+                        &server.tree_write_config,
+                    )
+                },
+                remote_cmd,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Routes a Thrift `insertRecords` batch by grouping records per target `DataRegion`.
+    pub async fn execute_thrift_insert_records(
+        &self,
+        server: &ClientRpcServer,
+        req: &TsInsertRecordsReq,
+        username: &str,
+    ) -> Result<()> {
+        if req.prefix_paths.is_empty() {
+            return Ok(());
+        }
+        let mut by_region: BTreeMap<i32, (RegionReplicaSet, Vec<usize>)> = BTreeMap::new();
+        for i in 0..req.prefix_paths.len() {
+            let dev = req.prefix_paths[i].as_str();
+            let db = Self::extract_db_from_device(dev);
+            let ts = req.timestamps.get(i).copied().unwrap_or(0);
+            let region = self.resolve_data_partition(&db, dev, ts).await?;
+            by_region
+                .entry(region.region_id.id)
+                .or_insert_with(|| (region, Vec::new()))
+                .1
+                .push(i);
+        }
+        for (_, (region, idxs)) in by_region {
+            let sub = TsInsertRecordsReq {
+                session_id: req.session_id,
+                prefix_paths: idxs.iter().map(|&i| req.prefix_paths[i].clone()).collect(),
+                measurements_list: idxs
+                    .iter()
+                    .map(|&i| req.measurements_list[i].clone())
+                    .collect(),
+                values_list: idxs.iter().map(|&i| req.values_list[i].clone()).collect(),
+                timestamps: idxs.iter().map(|&i| req.timestamps[i]).collect(),
+                is_aligned: req.is_aligned,
+            };
+            let bytes = encode_thrift_msg(&sub)?;
+            let remote_cmd = InternalRpcCommand::ForwardThriftWrite {
+                method: "insertRecords".to_string(),
+                is_table: false,
+                database: None,
+                username: username.to_string(),
+                thrift_bytes: bytes,
+            };
+            self.replicate_write_to_region(
+                &region,
+                || {
+                    execute_tree_insert_records(
+                        &sub,
+                        &server.tree_schema,
+                        &server.storage,
+                        &server.tree_write_config,
+                    )
+                },
+                remote_cmd,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Routes a Thrift `insertStringRecords` batch by grouping records per target `DataRegion`.
+    pub async fn execute_thrift_insert_string_records(
+        &self,
+        server: &ClientRpcServer,
+        req: &TsInsertStringRecordsReq,
+        username: &str,
+    ) -> Result<()> {
+        if req.prefix_paths.is_empty() {
+            return Ok(());
+        }
+        let mut by_region: BTreeMap<i32, (RegionReplicaSet, Vec<usize>)> = BTreeMap::new();
+        for i in 0..req.prefix_paths.len() {
+            let dev = req.prefix_paths[i].as_str();
+            let db = Self::extract_db_from_device(dev);
+            let ts = req.timestamps.get(i).copied().unwrap_or(0);
+            let region = self.resolve_data_partition(&db, dev, ts).await?;
+            by_region
+                .entry(region.region_id.id)
+                .or_insert_with(|| (region, Vec::new()))
+                .1
+                .push(i);
+        }
+        for (_, (region, idxs)) in by_region {
+            let sub = TsInsertStringRecordsReq {
+                session_id: req.session_id,
+                prefix_paths: idxs.iter().map(|&i| req.prefix_paths[i].clone()).collect(),
+                measurements_list: idxs
+                    .iter()
+                    .map(|&i| req.measurements_list[i].clone())
+                    .collect(),
+                values_list: idxs.iter().map(|&i| req.values_list[i].clone()).collect(),
+                timestamps: idxs.iter().map(|&i| req.timestamps[i]).collect(),
+                is_aligned: req.is_aligned,
+            };
+            let bytes = encode_thrift_msg(&sub)?;
+            let remote_cmd = InternalRpcCommand::ForwardThriftWrite {
+                method: "insertStringRecords".to_string(),
+                is_table: false,
+                database: None,
+                username: username.to_string(),
+                thrift_bytes: bytes,
+            };
+            self.replicate_write_to_region(
+                &region,
+                || {
+                    execute_tree_insert_string_records(
+                        &sub,
+                        &server.tree_schema,
+                        &server.storage,
+                        &server.tree_write_config,
+                    )
+                },
+                remote_cmd,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Public helper extracting `root.<db>` from a Tree device path.
+    pub fn tree_db_from_device(device: &str) -> String {
+        Self::extract_db_from_device(device)
+    }
+}
+
+fn first_be_i64(buf: &[u8]) -> Option<i64> {
+    if buf.len() < 8 {
+        return None;
+    }
+    Some(i64::from_be_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]))
+}
+
+fn strip_ident_quotes(s: &str) -> String {
+    let trimmed = s.trim();
+    let stripped = trimmed
+        .strip_prefix('`')
+        .and_then(|x| x.strip_suffix('`'))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
+        .unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+fn split_qualified_name(raw: &str, default_db: Option<&str>) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if let Some((db, tbl)) = trimmed.split_once('.') {
+        Some((strip_ident_quotes(db), strip_ident_quotes(tbl)))
+    } else {
+        let db = default_db?;
+        Some((strip_ident_quotes(db), strip_ident_quotes(trimmed)))
+    }
+}
+
+fn table_partition_keys(db: &str, table: &str) -> (String, String) {
+    let db_norm = strip_ident_quotes(db);
+    let tbl_norm = strip_ident_quotes(table);
+    (
+        format!("table:{db_norm}"),
+        format!("table:{db_norm}.{tbl_norm}"),
+    )
+}
+
+fn extract_table_target_for_dml(
+    stmt: &Statement,
+    default_db: Option<&str>,
+) -> Option<(String, String)> {
+    match stmt {
+        Statement::Insert(ins) => split_qualified_name(&ins.table.to_string(), default_db),
+        Statement::Delete(del) => {
+            let tables = match &del.from {
+                FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+            };
+            for twj in tables {
+                if let TableFactor::Table { name, .. } = &twj.relation {
+                    if let Some(pair) = split_qualified_name(&name.to_string(), default_db) {
+                        return Some(pair);
+                    }
+                }
+            }
+            None
+        }
+        Statement::Update(sp) => {
+            if let SpStatement::Update { table, .. } = sp.as_ref() {
+                if let TableFactor::Table { name, .. } = &table.relation {
+                    return split_qualified_name(&name.to_string(), default_db);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_tables_from_factor(
+    factor: &TableFactor,
+    default_db: Option<&str>,
+    out: &mut Vec<(String, String)>,
+) {
+    match factor {
+        TableFactor::Table { name, .. } => {
+            if let Some(pair) = split_qualified_name(&name.to_string(), default_db) {
+                out.push(pair);
+            }
+        }
+        TableFactor::Derived { subquery, .. } => {
+            extract_tables_from_query(subquery, default_db, out);
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            extract_tables_from_factor(&table_with_joins.relation, default_db, out);
+            for j in &table_with_joins.joins {
+                extract_tables_from_factor(&j.relation, default_db, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_tables_from_set_expr(
+    expr: &SetExpr,
+    default_db: Option<&str>,
+    out: &mut Vec<(String, String)>,
+) {
+    match expr {
+        SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                extract_tables_from_factor(&twj.relation, default_db, out);
+                for j in &twj.joins {
+                    extract_tables_from_factor(&j.relation, default_db, out);
+                }
+            }
+        }
+        SetExpr::Query(sub) => extract_tables_from_query(sub, default_db, out),
+        SetExpr::SetOperation { left, right, .. } => {
+            extract_tables_from_set_expr(left, default_db, out);
+            extract_tables_from_set_expr(right, default_db, out);
+        }
+        _ => {}
+    }
+}
+
+fn extract_tables_from_query(
+    q: &sqlparser::ast::Query,
+    default_db: Option<&str>,
+    out: &mut Vec<(String, String)>,
+) {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            extract_tables_from_query(&cte.query, default_db, out);
+        }
+    }
+    extract_tables_from_set_expr(&q.body, default_db, out);
 }
 
 /// Spawns the background DataNode registration + ConfigNode heartbeat + hint-replay task.

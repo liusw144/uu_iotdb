@@ -303,12 +303,16 @@ impl RestServer {
                 r
             }
             ("POST", "/rest/table/v1/nonQuery") => {
-                let r = self.handle_table_sql(&username, &password, body, false);
+                let r = self
+                    .handle_table_sql(&username, &password, body, false)
+                    .await;
                 self.server.write_latency.observe(t0.elapsed());
                 r
             }
             ("POST", "/rest/table/v1/query") => {
-                let r = self.handle_table_sql(&username, &password, body, true);
+                let r = self
+                    .handle_table_sql(&username, &password, body, true)
+                    .await;
                 self.server.query_latency.observe(t0.elapsed());
                 r
             }
@@ -540,7 +544,7 @@ impl RestServer {
         }
     }
 
-    fn handle_table_sql(
+    async fn handle_table_sql(
         &self,
         username: &str,
         password: &str,
@@ -560,27 +564,41 @@ impl RestServer {
                 );
             }
         };
-        let session_id = self.server.sessions.create_authenticated_session(
-            username,
-            "UTC",
-            SqlDialect::Table,
-            req.database.clone(),
-        );
         let _ = password;
-        let stmt_id = self
-            .server
-            .sessions
-            .request_statement_id(session_id)
-            .unwrap_or(1);
-        let resp = execute_statement(
-            &req.sql,
-            session_id,
-            stmt_id,
-            &self.server.sessions,
-            &self.server.catalog,
-            &self.server.storage,
-        );
-        let _ = self.server.sessions.close_session(session_id);
+        let cluster_rt = self.server.cluster.read().clone();
+        let resp = if let Some(rt) = cluster_rt {
+            rt.execute_table_sql(
+                &self.server,
+                &req.sql,
+                username,
+                req.database.clone(),
+                None,
+                1,
+            )
+            .await
+        } else {
+            let session_id = self.server.sessions.create_authenticated_session(
+                username,
+                "UTC",
+                SqlDialect::Table,
+                req.database.clone(),
+            );
+            let stmt_id = self
+                .server
+                .sessions
+                .request_statement_id(session_id)
+                .unwrap_or(1);
+            let resp = execute_statement(
+                &req.sql,
+                session_id,
+                stmt_id,
+                &self.server.sessions,
+                &self.server.catalog,
+                &self.server.storage,
+            );
+            let _ = self.server.sessions.close_session(session_id);
+            resp
+        };
 
         if resp.status.code != TSStatusCode::SuccessStatus.code() {
             return (

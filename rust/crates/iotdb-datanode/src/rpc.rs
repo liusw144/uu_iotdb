@@ -22,12 +22,13 @@ use iotdb_thrift::client::{
 };
 use iotdb_thrift::common::TsStatus;
 use iotdb_thrift::pilota::thrift::binary::TBinaryProtocol;
-use iotdb_thrift::pilota::thrift::compact::{TAsyncCompactProtocol, TCompactOutputProtocol};
+use iotdb_thrift::pilota::thrift::compact::TCompactOutputProtocol;
 use iotdb_thrift::pilota::thrift::{
-    Message, TAsyncInputProtocol, TFieldIdentifier, TInputProtocol, TMessageIdentifier,
-    TMessageType, TOutputProtocol, TStructIdentifier, TType,
+    new_protocol_exception, Message, ProtocolExceptionKind, TFieldIdentifier, TInputProtocol,
+    TLengthProtocol, TListIdentifier, TMapIdentifier, TMessageIdentifier, TMessageType,
+    TOutputProtocol, TSetIdentifier, TStructIdentifier, TType, ThriftException,
 };
-use iotdb_thrift::pilota::AHashMap;
+use iotdb_thrift::pilota::{AHashMap, FastStr};
 use parking_lot::RwLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -36,7 +37,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{Authorizer, SystemPrivilege};
 use crate::catalog::Catalog;
-use crate::cluster::ClusterRuntime;
+use crate::cluster::{encode_thrift_msg, ClusterRuntime};
 use crate::executor::execute_statement;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
 use crate::metrics::LatencyHistogram;
@@ -230,7 +231,7 @@ impl ClientRpcServer {
     }
 
     async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
+        self: &Arc<Self>,
         mut stream: S,
         peer: SocketAddr,
     ) -> anyhow::Result<()> {
@@ -264,8 +265,8 @@ impl ClientRpcServer {
 
             let wire_proto = detect_wire_protocol(&frame);
             let reply_payload = match wire_proto {
-                WireProtocol::Binary => self.dispatch_binary(Bytes::from(frame))?,
-                WireProtocol::Compact => self.dispatch_compact(&frame).await?,
+                WireProtocol::Binary => self.dispatch_binary(Bytes::from(frame)).await?,
+                WireProtocol::Compact => self.dispatch_compact(Bytes::from(frame)).await?,
             };
 
             let mut framed_out = BytesMut::with_capacity(4 + reply_payload.len());
@@ -276,216 +277,43 @@ impl ClientRpcServer {
         }
     }
 
-    fn dispatch_binary(&self, mut payload: Bytes) -> anyhow::Result<Bytes> {
-        let mut iprot = TBinaryProtocol::new(&mut payload, true);
+    async fn dispatch_binary(self: &Arc<Self>, mut payload: Bytes) -> anyhow::Result<Bytes> {
+        let (method, seq_id, call) = {
+            let mut iprot = TBinaryProtocol::new(&mut payload, true);
+            decode_rpc_call_sync(&mut iprot)?
+        };
+        debug!("RPC call: {method} (seq={seq_id})");
+        let reply = self.execute_decoded_rpc(call).await;
         let mut out_buf = BytesMut::with_capacity(256);
         let mut oprot = TBinaryProtocol::new(&mut out_buf, true);
-        self.dispatch_with_protocols(&mut iprot, &mut oprot)?;
+        encode_rpc_reply(&mut oprot, &method, seq_id, &reply)?;
         Ok(out_buf.freeze())
     }
 
-    async fn dispatch_compact(&self, mut payload: &[u8]) -> anyhow::Result<Bytes> {
-        let mut iprot = TAsyncCompactProtocol::new(&mut payload);
+    async fn dispatch_compact(self: &Arc<Self>, mut payload: Bytes) -> anyhow::Result<Bytes> {
+        let (method, seq_id, call) = {
+            let mut iprot = CompactInputProtocol::new(&mut payload);
+            decode_rpc_call_sync(&mut iprot)?
+        };
+        debug!("RPC call (compact): {method} (seq={seq_id})");
+        let reply = self.execute_decoded_rpc(call).await;
         let mut out_buf = BytesMut::with_capacity(256);
         let mut oprot = TCompactOutputProtocol::new(&mut out_buf, true);
-        let msg = iprot.read_message_begin().await?;
-        let method = msg.name.to_string();
-        let seq_id = msg.sequence_number;
-        debug!("RPC call (compact): {method} (seq={seq_id})");
-
-        match method.as_str() {
-            "openSession" => {
-                let req: TsOpenSessionReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_open_session(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "closeSession" => {
-                let req: TsCloseSessionReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_close_session(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "requestStatementId" => {
-                let session_id = read_single_i64_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let stmt_id = self.sessions.request_statement_id(session_id).unwrap_or(-1);
-                write_i64_reply(&mut oprot, &method, seq_id, stmt_id)?;
-            }
-            "getTimeZone" => {
-                let session_id = read_single_i64_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = match self.sessions.get_time_zone(session_id) {
-                    Ok(tz) => TsGetTimeZoneResp {
-                        status: ok_status(),
-                        time_zone: tz.into(),
-                    },
-                    Err(e) => TsGetTimeZoneResp {
-                        status: err_status(e.status_code(), e.to_string()),
-                        time_zone: "UTC".into(),
-                    },
-                };
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "setTimeZone" => {
-                let req: TsSetTimeZoneReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = match self
-                    .sessions
-                    .set_time_zone(req.session_id, req.time_zone.to_string())
-                {
-                    Ok(()) => ok_status(),
-                    Err(e) => err_status(e.status_code(), e.to_string()),
-                };
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "getProperties" => {
-                skip_args_struct_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_get_properties();
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "testConnectionEmptyRPC" | "cancelOperation" => {
-                skip_args_struct_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                write_struct_reply(&mut oprot, &method, seq_id, &ok_status())?;
-            }
-            "closeOperation" => {
-                let req: TsCloseOperationReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                if let Some(qid) = req.query_id {
-                    self.query_manager.close_query(qid);
-                }
-                write_struct_reply(&mut oprot, &method, seq_id, &ok_status())?;
-            }
-            "fetchResultsV2" | "fetchResults" => {
-                let req: TsFetchResultsReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_fetch_results(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "executeBatchStatement" => {
-                let req: TsExecuteBatchStatementReq =
-                    read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_execute_batch_statement(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "fetchMetadata" => {
-                let req: TsFetchMetadataReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_fetch_metadata(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "executeStatementV2"
-            | "executeQueryStatementV2"
-            | "executeUpdateStatementV2"
-            | "executeStatement"
-            | "executeQueryStatement"
-            | "executeUpdateStatement" => {
-                let req: TsExecuteStatementReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_execute_statement(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertTablet" => {
-                let req: TsInsertTabletReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_tablet(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertTablets" => {
-                let req: TsInsertTabletsReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_tablets(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertRecord" => {
-                let req: TsInsertRecordReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_record(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertRecords" => {
-                let req: TsInsertRecordsReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_records(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertRecordsOfOneDevice" => {
-                let req: TsInsertRecordsOfOneDeviceReq =
-                    read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_records_of_one_device(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertStringRecord" => {
-                let req: TsInsertStringRecordReq = read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_string_record(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertStringRecords" => {
-                let req: TsInsertStringRecordsReq =
-                    read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_string_records(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            "insertStringRecordsOfOneDevice" => {
-                let req: TsInsertStringRecordsOfOneDeviceReq =
-                    read_single_struct_arg_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                let resp = self.handle_insert_string_records_of_one_device(req);
-                write_struct_reply(&mut oprot, &method, seq_id, &resp)?;
-            }
-            other => {
-                warn!("unimplemented RPC method (compact): {other}");
-                skip_args_struct_async(&mut iprot).await?;
-                iprot.read_message_end().await?;
-                write_application_exception(
-                    &mut oprot,
-                    &method,
-                    seq_id,
-                    &format!("Unknown or unimplemented method: {other}"),
-                )?;
-            }
-        }
+        encode_rpc_reply(&mut oprot, &method, seq_id, &reply)?;
         Ok(out_buf.freeze())
     }
 
-    fn dispatch_with_protocols<I: TInputProtocol, O: TOutputProtocol>(
-        &self,
-        iprot: &mut I,
-        oprot: &mut O,
-    ) -> anyhow::Result<()> {
-        let msg = iprot.read_message_begin()?;
-        let method = msg.name.to_string();
-        let seq_id = msg.sequence_number;
-        debug!("RPC call: {method} (seq={seq_id})");
-
-        match method.as_str() {
-            "openSession" => {
-                let req: TsOpenSessionReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_open_session(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+    async fn execute_decoded_rpc(self: &Arc<Self>, call: DecodedRpcCall) -> RpcReply {
+        match call {
+            DecodedRpcCall::OpenSession(req) => {
+                RpcReply::OpenSession(self.handle_open_session(req))
             }
-            "closeSession" => {
-                let req: TsCloseSessionReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_close_session(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
-            }
-            "requestStatementId" => {
-                let session_id = read_single_i64_arg(iprot)?;
-                iprot.read_message_end()?;
+            DecodedRpcCall::CloseSession(req) => RpcReply::Status(self.handle_close_session(req)),
+            DecodedRpcCall::RequestStatementId(session_id) => {
                 let stmt_id = self.sessions.request_statement_id(session_id).unwrap_or(-1);
-                write_i64_reply(oprot, &method, seq_id, stmt_id)?;
+                RpcReply::I64(stmt_id)
             }
-            "getTimeZone" => {
-                let session_id = read_single_i64_arg(iprot)?;
-                iprot.read_message_end()?;
+            DecodedRpcCall::GetTimeZone(session_id) => {
                 let resp = match self.sessions.get_time_zone(session_id) {
                     Ok(tz) => TsGetTimeZoneResp {
                         status: ok_status(),
@@ -496,11 +324,9 @@ impl ClientRpcServer {
                         time_zone: "UTC".into(),
                     },
                 };
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+                RpcReply::GetTimeZone(resp)
             }
-            "setTimeZone" => {
-                let req: TsSetTimeZoneReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
+            DecodedRpcCall::SetTimeZone(req) => {
                 let resp = match self
                     .sessions
                     .set_time_zone(req.session_id, req.time_zone.to_string())
@@ -508,125 +334,60 @@ impl ClientRpcServer {
                     Ok(()) => ok_status(),
                     Err(e) => err_status(e.status_code(), e.to_string()),
                 };
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+                RpcReply::Status(resp)
             }
-            "getProperties" => {
-                skip_args_struct(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_get_properties();
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::GetProperties => {
+                RpcReply::ServerProperties(self.handle_get_properties())
             }
-            "testConnectionEmptyRPC" => {
-                skip_args_struct(iprot)?;
-                iprot.read_message_end()?;
-                let resp = ok_status();
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
-            }
-            "cancelOperation" => {
-                skip_args_struct(iprot)?;
-                iprot.read_message_end()?;
-                let resp = ok_status();
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
-            }
-            "closeOperation" => {
-                let req: TsCloseOperationReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
+            DecodedRpcCall::EmptyOk => RpcReply::Status(ok_status()),
+            DecodedRpcCall::CloseOperation(req) => {
                 if let Some(qid) = req.query_id {
                     self.query_manager.close_query(qid);
                 }
-                let resp = ok_status();
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+                RpcReply::Status(ok_status())
             }
-            "fetchResultsV2" | "fetchResults" => {
-                let req: TsFetchResultsReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_fetch_results(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::FetchResults(req) => {
+                RpcReply::FetchResults(self.handle_fetch_results(req))
             }
-            "executeBatchStatement" => {
-                let req: TsExecuteBatchStatementReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_execute_batch_statement(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::ExecuteBatchStatement(req) => {
+                RpcReply::Status(self.handle_execute_batch_statement_async(req).await)
             }
-            "fetchMetadata" => {
-                let req: TsFetchMetadataReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_fetch_metadata(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::FetchMetadata(req) => {
+                RpcReply::FetchMetadata(self.handle_fetch_metadata(req))
             }
-            "executeStatementV2"
-            | "executeQueryStatementV2"
-            | "executeUpdateStatementV2"
-            | "executeStatement"
-            | "executeQueryStatement"
-            | "executeUpdateStatement" => {
-                let req: TsExecuteStatementReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_execute_statement(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::ExecuteStatement(req) => {
+                RpcReply::ExecuteStatement(Box::new(self.handle_execute_statement_async(req).await))
             }
-            "insertTablet" => {
-                let req: TsInsertTabletReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_tablet(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::InsertTablet(req) => {
+                RpcReply::Status(self.handle_insert_tablet_async(req).await)
             }
-            "insertTablets" => {
-                let req: TsInsertTabletsReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_tablets(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::InsertTablets(req) => {
+                RpcReply::Status(self.handle_insert_tablets_async(req).await)
             }
-            "insertRecord" => {
-                let req: TsInsertRecordReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_record(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::InsertRecord(req) => {
+                RpcReply::Status(self.handle_insert_record_async(req).await)
             }
-            "insertRecords" => {
-                let req: TsInsertRecordsReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_records(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::InsertRecords(req) => {
+                RpcReply::Status(self.handle_insert_records_async(req).await)
             }
-            "insertRecordsOfOneDevice" => {
-                let req: TsInsertRecordsOfOneDeviceReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_records_of_one_device(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::InsertRecordsOfOneDevice(req) => {
+                RpcReply::Status(self.handle_insert_records_of_one_device_async(req).await)
             }
-            "insertStringRecord" => {
-                let req: TsInsertStringRecordReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_string_record(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::InsertStringRecord(req) => {
+                RpcReply::Status(self.handle_insert_string_record_async(req).await)
             }
-            "insertStringRecords" => {
-                let req: TsInsertStringRecordsReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_string_records(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
+            DecodedRpcCall::InsertStringRecords(req) => {
+                RpcReply::Status(self.handle_insert_string_records_async(req).await)
             }
-            "insertStringRecordsOfOneDevice" => {
-                let req: TsInsertStringRecordsOfOneDeviceReq = read_single_struct_arg(iprot)?;
-                iprot.read_message_end()?;
-                let resp = self.handle_insert_string_records_of_one_device(req);
-                write_struct_reply(oprot, &method, seq_id, &resp)?;
-            }
-            other => {
-                warn!("unimplemented RPC method: {other}");
-                skip_args_struct(iprot)?;
-                iprot.read_message_end()?;
-                write_application_exception(
-                    oprot,
-                    &method,
-                    seq_id,
-                    &format!("Unknown or unimplemented method: {other}"),
-                )?;
+            DecodedRpcCall::InsertStringRecordsOfOneDevice(req) => RpcReply::Status(
+                self.handle_insert_string_records_of_one_device_async(req)
+                    .await,
+            ),
+            DecodedRpcCall::Unknown(name) => {
+                warn!("unimplemented RPC method: {name}");
+                RpcReply::AppException(format!("Unknown or unimplemented method: {name}"))
             }
         }
-        Ok(())
     }
 
     fn handle_open_session(&self, req: TsOpenSessionReq) -> TsOpenSessionResp {
@@ -733,6 +494,45 @@ impl ClientRpcServer {
     /// Public entry point for JDBC `DatabaseMetaData` probes (`fetchMetadata`).
     pub fn fetch_metadata_req(&self, req: TsFetchMetadataReq) -> TsFetchMetadataResp {
         self.handle_fetch_metadata(req)
+    }
+
+    async fn handle_execute_batch_statement_async(
+        self: &Arc<Self>,
+        req: TsExecuteBatchStatementReq,
+    ) -> TsStatus {
+        let mut sub_statuses = Vec::with_capacity(req.statements.len());
+        let mut all_ok = true;
+        for stmt in req.statements {
+            let r = self
+                .handle_execute_statement_async(TsExecuteStatementReq {
+                    session_id: req.session_id,
+                    statement: stmt,
+                    statement_id: 0,
+                    fetch_size: None,
+                    timeout: None,
+                    enable_redirect_query: None,
+                    jdbc_query: None,
+                })
+                .await;
+            if r.status.code != TSStatusCode::SuccessStatus.code() {
+                all_ok = false;
+            }
+            sub_statuses.push(r.status);
+        }
+        if all_ok {
+            TsStatus {
+                code: TSStatusCode::SuccessStatus.code(),
+                sub_status: Some(sub_statuses),
+                ..Default::default()
+            }
+        } else {
+            TsStatus {
+                code: TSStatusCode::MultipleError.code(),
+                message: Some("One or more batch statements failed".into()),
+                sub_status: Some(sub_statuses),
+                ..Default::default()
+            }
+        }
     }
 
     fn handle_execute_batch_statement(&self, req: TsExecuteBatchStatementReq) -> TsStatus {
@@ -842,6 +642,131 @@ impl ClientRpcServer {
 
     fn handle_fetch_results(&self, req: TsFetchResultsReq) -> TsFetchResultsResp {
         self.query_manager.fetch_next(req.query_id)
+    }
+
+    async fn handle_execute_statement_async(
+        self: &Arc<Self>,
+        req: TsExecuteStatementReq,
+    ) -> TsExecuteStatementResp {
+        let started = std::time::Instant::now();
+        let session = self.sessions.get_session(req.session_id);
+        let username = session
+            .as_ref()
+            .map(|s| s.username.clone())
+            .unwrap_or_else(|| "anonymous".to_string());
+        let upper = req
+            .statement
+            .trim()
+            .trim_end_matches(';')
+            .to_ascii_uppercase();
+
+        if upper == "SHOW QUERIES" {
+            return self.handle_show_queries();
+        }
+        if let Some(rest) = upper.strip_prefix("KILL QUERY ") {
+            return self.handle_kill_query(&username, rest.trim(), &req.statement);
+        }
+
+        let cluster_rt = self.cluster.read().clone();
+        let mut resp = if let Some(rt) = cluster_rt {
+            if let Some(ref sess) = session {
+                if sess.sql_dialect == SqlDialect::Tree {
+                    let r = rt
+                        .execute_tree_statement_clustered(self, &req.statement, sess)
+                        .await;
+                    if upper.starts_with("SET SYSTEM")
+                        || upper.starts_with("FLUSH")
+                        || upper.starts_with("CREATE USER")
+                        || upper.starts_with("DROP USER")
+                        || upper.starts_with("GRANT ")
+                    {
+                        let code = TSStatusCode::from_code(r.status.code)
+                            .unwrap_or(TSStatusCode::InternalServerError);
+                        self.audit
+                            .record(&sess.username, "ADMIN_SQL", &req.statement, code);
+                    }
+                    r
+                } else {
+                    rt.execute_table_sql(
+                        self,
+                        &req.statement,
+                        &sess.username,
+                        sess.database.clone(),
+                        Some(req.session_id),
+                        req.statement_id,
+                    )
+                    .await
+                }
+            } else {
+                execute_statement(
+                    &req.statement,
+                    req.session_id,
+                    req.statement_id,
+                    &self.sessions,
+                    &self.catalog,
+                    &self.storage,
+                )
+            }
+        } else {
+            return self.handle_execute_statement(req);
+        };
+
+        self.finalize_execute_statement_resp(
+            req.session_id,
+            &username,
+            &req.statement,
+            req.fetch_size,
+            started,
+            &mut resp,
+        )
+        .unwrap_or(resp)
+    }
+
+    fn finalize_execute_statement_resp(
+        &self,
+        session_id: i64,
+        username: &str,
+        statement: &str,
+        fetch_size: Option<i32>,
+        started: std::time::Instant,
+        resp: &mut TsExecuteStatementResp,
+    ) -> Option<TsExecuteStatementResp> {
+        let elapsed = started.elapsed();
+        if resp.query_result.is_some() || resp.columns.is_some() {
+            self.query_latency.observe(elapsed);
+        } else {
+            self.write_latency.observe(elapsed);
+        }
+        self.query_manager
+            .observe_latency(username, statement, elapsed);
+        if let Err(e) = self
+            .query_manager
+            .check_timeout(username, statement, elapsed)
+        {
+            return Some(TsExecuteStatementResp {
+                status: TsStatus {
+                    code: TSStatusCode::QueryTimeout.code(),
+                    message: Some(e.to_string().into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        if resp.status.code == TSStatusCode::SuccessStatus.code() {
+            if let Err(e) = self.query_manager.check_response_memory(&self.memory, resp) {
+                return Some(TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::QueryExecutionMemoryNotEnough.code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            self.query_manager
+                .paginate_response(session_id, username, statement, fetch_size, resp);
+        }
+        None
     }
 
     fn handle_execute_statement(&self, req: TsExecuteStatementReq) -> TsExecuteStatementResp {
@@ -1092,7 +1017,7 @@ impl ClientRpcServer {
         }
     }
 
-    fn handle_insert_tablet(&self, req: TsInsertTabletReq) -> TsStatus {
+    async fn handle_insert_tablet_async(&self, req: TsInsertTabletReq) -> TsStatus {
         let t0 = std::time::Instant::now();
         let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
@@ -1100,17 +1025,23 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
-        let is_tree = req.write_to_table != Some(true)
-            && (session.sql_dialect == SqlDialect::Tree || req.prefix_path.starts_with("root."));
-        let res = if is_tree {
-            execute_tree_insert_tablet(
-                &req,
-                &self.tree_schema,
-                &self.storage,
-                &self.tree_write_config,
-            )
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            rt.execute_thrift_insert_tablet(self, &req, &session).await
         } else {
-            handle_insert_tablet_rpc(&req, &session, &self.catalog, &self.storage)
+            let is_tree = req.write_to_table != Some(true)
+                && (session.sql_dialect == SqlDialect::Tree
+                    || req.prefix_path.starts_with("root."));
+            if is_tree {
+                execute_tree_insert_tablet(
+                    &req,
+                    &self.tree_schema,
+                    &self.storage,
+                    &self.tree_write_config,
+                )
+            } else {
+                handle_insert_tablet_rpc(&req, &session, &self.catalog, &self.storage)
+            }
         };
         self.write_latency.observe(t0.elapsed());
         match res {
@@ -1119,20 +1050,26 @@ impl ClientRpcServer {
         }
     }
 
-    fn handle_insert_tablets(&self, req: TsInsertTabletsReq) -> TsStatus {
+    async fn handle_insert_tablets_async(&self, req: TsInsertTabletsReq) -> TsStatus {
         let t0 = std::time::Instant::now();
-        if self.sessions.get_session(req.session_id).is_none() {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
-        }
-        let res = execute_tree_insert_tablets(
-            &req,
-            &self.tree_schema,
-            &self.storage,
-            &self.tree_write_config,
-        );
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            rt.execute_thrift_insert_tablets(self, &req, &session.username)
+                .await
+        } else {
+            execute_tree_insert_tablets(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
+        };
         self.write_latency.observe(t0.elapsed());
         match res {
             Ok(()) => ok_status(),
@@ -1140,20 +1077,49 @@ impl ClientRpcServer {
         }
     }
 
-    fn handle_insert_record(&self, req: TsInsertRecordReq) -> TsStatus {
+    async fn handle_insert_record_async(&self, req: TsInsertRecordReq) -> TsStatus {
         let t0 = std::time::Instant::now();
-        if self.sessions.get_session(req.session_id).is_none() {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
-        }
-        let res = execute_tree_insert_record(
-            &req,
-            &self.tree_schema,
-            &self.storage,
-            &self.tree_write_config,
-        );
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
+            match encode_thrift_msg(&req) {
+                Ok(bytes) => {
+                    rt.execute_thrift_write(
+                        "insertRecord",
+                        false,
+                        None,
+                        &session.username,
+                        &db,
+                        req.prefix_path.as_str(),
+                        req.timestamp,
+                        bytes,
+                        || {
+                            execute_tree_insert_record(
+                                &req,
+                                &self.tree_schema,
+                                &self.storage,
+                                &self.tree_write_config,
+                            )
+                        },
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            execute_tree_insert_record(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
+        };
         self.write_latency.observe(t0.elapsed());
         match res {
             Ok(()) => ok_status(),
@@ -1161,20 +1127,26 @@ impl ClientRpcServer {
         }
     }
 
-    fn handle_insert_records(&self, req: TsInsertRecordsReq) -> TsStatus {
+    async fn handle_insert_records_async(&self, req: TsInsertRecordsReq) -> TsStatus {
         let t0 = std::time::Instant::now();
-        if self.sessions.get_session(req.session_id).is_none() {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
-        }
-        let res = execute_tree_insert_records(
-            &req,
-            &self.tree_schema,
-            &self.storage,
-            &self.tree_write_config,
-        );
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            rt.execute_thrift_insert_records(self, &req, &session.username)
+                .await
+        } else {
+            execute_tree_insert_records(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
+        };
         self.write_latency.observe(t0.elapsed());
         match res {
             Ok(()) => ok_status(),
@@ -1182,76 +1154,186 @@ impl ClientRpcServer {
         }
     }
 
-    fn handle_insert_records_of_one_device(&self, req: TsInsertRecordsOfOneDeviceReq) -> TsStatus {
-        if self.sessions.get_session(req.session_id).is_none() {
+    async fn handle_insert_records_of_one_device_async(
+        &self,
+        req: TsInsertRecordsOfOneDeviceReq,
+    ) -> TsStatus {
+        let t0 = std::time::Instant::now();
+        let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
-        }
-        match execute_tree_insert_records_of_one_device(
-            &req,
-            &self.tree_schema,
-            &self.storage,
-            &self.tree_write_config,
-        ) {
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
+            let ts0 = req.timestamps.first().copied().unwrap_or(0);
+            match encode_thrift_msg(&req) {
+                Ok(bytes) => {
+                    rt.execute_thrift_write(
+                        "insertRecordsOfOneDevice",
+                        false,
+                        None,
+                        &session.username,
+                        &db,
+                        req.prefix_path.as_str(),
+                        ts0,
+                        bytes,
+                        || {
+                            execute_tree_insert_records_of_one_device(
+                                &req,
+                                &self.tree_schema,
+                                &self.storage,
+                                &self.tree_write_config,
+                            )
+                        },
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            execute_tree_insert_records_of_one_device(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
+        };
+        self.write_latency.observe(t0.elapsed());
+        match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }
     }
 
-    fn handle_insert_string_record(&self, req: TsInsertStringRecordReq) -> TsStatus {
-        if self.sessions.get_session(req.session_id).is_none() {
+    async fn handle_insert_string_record_async(&self, req: TsInsertStringRecordReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
+        let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
-        }
-        match execute_tree_insert_string_record(
-            &req,
-            &self.tree_schema,
-            &self.storage,
-            &self.tree_write_config,
-        ) {
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
+            match encode_thrift_msg(&req) {
+                Ok(bytes) => {
+                    rt.execute_thrift_write(
+                        "insertStringRecord",
+                        false,
+                        None,
+                        &session.username,
+                        &db,
+                        req.prefix_path.as_str(),
+                        req.timestamp,
+                        bytes,
+                        || {
+                            execute_tree_insert_string_record(
+                                &req,
+                                &self.tree_schema,
+                                &self.storage,
+                                &self.tree_write_config,
+                            )
+                        },
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            execute_tree_insert_string_record(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
+        };
+        self.write_latency.observe(t0.elapsed());
+        match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }
     }
 
-    fn handle_insert_string_records(&self, req: TsInsertStringRecordsReq) -> TsStatus {
-        if self.sessions.get_session(req.session_id).is_none() {
+    async fn handle_insert_string_records_async(&self, req: TsInsertStringRecordsReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
+        let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
-        }
-        match execute_tree_insert_string_records(
-            &req,
-            &self.tree_schema,
-            &self.storage,
-            &self.tree_write_config,
-        ) {
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            rt.execute_thrift_insert_string_records(self, &req, &session.username)
+                .await
+        } else {
+            execute_tree_insert_string_records(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
+        };
+        self.write_latency.observe(t0.elapsed());
+        match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }
     }
 
-    fn handle_insert_string_records_of_one_device(
+    async fn handle_insert_string_records_of_one_device_async(
         &self,
         req: TsInsertStringRecordsOfOneDeviceReq,
     ) -> TsStatus {
-        if self.sessions.get_session(req.session_id).is_none() {
+        let t0 = std::time::Instant::now();
+        let Some(session) = self.sessions.get_session(req.session_id) else {
             return err_status(
                 TSStatusCode::NotLogin,
                 format!("session {} is not logged in", req.session_id),
             );
-        }
-        match execute_tree_insert_string_records_of_one_device(
-            &req,
-            &self.tree_schema,
-            &self.storage,
-            &self.tree_write_config,
-        ) {
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
+            let ts0 = req.timestamps.first().copied().unwrap_or(0);
+            match encode_thrift_msg(&req) {
+                Ok(bytes) => {
+                    rt.execute_thrift_write(
+                        "insertStringRecordsOfOneDevice",
+                        false,
+                        None,
+                        &session.username,
+                        &db,
+                        req.prefix_path.as_str(),
+                        ts0,
+                        bytes,
+                        || {
+                            execute_tree_insert_string_records_of_one_device(
+                                &req,
+                                &self.tree_schema,
+                                &self.storage,
+                                &self.tree_write_config,
+                            )
+                        },
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            execute_tree_insert_string_records_of_one_device(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
+        };
+        self.write_latency.observe(t0.elapsed());
+        match res {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
         }
@@ -1301,60 +1383,6 @@ fn err_status(code: TSStatusCode, msg: String) -> TsStatus {
         message: Some(msg.into()),
         ..Default::default()
     }
-}
-
-async fn read_single_struct_arg_async<I: TAsyncInputProtocol, T: Message + Default>(
-    iprot: &mut I,
-) -> anyhow::Result<T> {
-    iprot.read_struct_begin().await?;
-    let mut val = T::default();
-    loop {
-        let field = iprot.read_field_begin().await?;
-        if field.field_type == TType::Stop {
-            break;
-        }
-        if field.id == Some(1) && field.field_type == TType::Struct {
-            val = T::decode_async(iprot).await?;
-        } else {
-            iprot.skip(field.field_type).await?;
-        }
-        iprot.read_field_end().await?;
-    }
-    iprot.read_struct_end().await?;
-    Ok(val)
-}
-
-async fn read_single_i64_arg_async<I: TAsyncInputProtocol>(iprot: &mut I) -> anyhow::Result<i64> {
-    iprot.read_struct_begin().await?;
-    let mut val = 0i64;
-    loop {
-        let field = iprot.read_field_begin().await?;
-        if field.field_type == TType::Stop {
-            break;
-        }
-        if field.id == Some(1) && field.field_type == TType::I64 {
-            val = iprot.read_i64().await?;
-        } else {
-            iprot.skip(field.field_type).await?;
-        }
-        iprot.read_field_end().await?;
-    }
-    iprot.read_struct_end().await?;
-    Ok(val)
-}
-
-async fn skip_args_struct_async<I: TAsyncInputProtocol>(iprot: &mut I) -> anyhow::Result<()> {
-    iprot.read_struct_begin().await?;
-    loop {
-        let field = iprot.read_field_begin().await?;
-        if field.field_type == TType::Stop {
-            break;
-        }
-        iprot.skip(field.field_type).await?;
-        iprot.read_field_end().await?;
-    }
-    iprot.read_struct_end().await?;
-    Ok(())
 }
 
 fn read_single_struct_arg<I: TInputProtocol, T: Message + Default>(
@@ -1482,4 +1510,515 @@ fn write_application_exception<O: TOutputProtocol>(
         id: None,
     };
     Ok(())
+}
+
+enum DecodedRpcCall {
+    OpenSession(TsOpenSessionReq),
+    CloseSession(TsCloseSessionReq),
+    RequestStatementId(i64),
+    GetTimeZone(i64),
+    SetTimeZone(TsSetTimeZoneReq),
+    GetProperties,
+    EmptyOk,
+    CloseOperation(TsCloseOperationReq),
+    FetchResults(TsFetchResultsReq),
+    ExecuteBatchStatement(TsExecuteBatchStatementReq),
+    FetchMetadata(TsFetchMetadataReq),
+    ExecuteStatement(TsExecuteStatementReq),
+    InsertTablet(TsInsertTabletReq),
+    InsertTablets(TsInsertTabletsReq),
+    InsertRecord(TsInsertRecordReq),
+    InsertRecords(TsInsertRecordsReq),
+    InsertRecordsOfOneDevice(TsInsertRecordsOfOneDeviceReq),
+    InsertStringRecord(TsInsertStringRecordReq),
+    InsertStringRecords(TsInsertStringRecordsReq),
+    InsertStringRecordsOfOneDevice(TsInsertStringRecordsOfOneDeviceReq),
+    Unknown(String),
+}
+
+enum RpcReply {
+    OpenSession(TsOpenSessionResp),
+    Status(TsStatus),
+    I64(i64),
+    GetTimeZone(TsGetTimeZoneResp),
+    ServerProperties(ServerProperties),
+    FetchResults(TsFetchResultsResp),
+    FetchMetadata(TsFetchMetadataResp),
+    ExecuteStatement(Box<TsExecuteStatementResp>),
+    AppException(String),
+}
+
+fn decode_rpc_call_sync<I: TInputProtocol>(
+    iprot: &mut I,
+) -> anyhow::Result<(String, i32, DecodedRpcCall)> {
+    let msg = iprot.read_message_begin()?;
+    let method = msg.name.to_string();
+    let seq_id = msg.sequence_number;
+    let call = match method.as_str() {
+        "openSession" => DecodedRpcCall::OpenSession(read_single_struct_arg(iprot)?),
+        "closeSession" => DecodedRpcCall::CloseSession(read_single_struct_arg(iprot)?),
+        "requestStatementId" => DecodedRpcCall::RequestStatementId(read_single_i64_arg(iprot)?),
+        "getTimeZone" => DecodedRpcCall::GetTimeZone(read_single_i64_arg(iprot)?),
+        "setTimeZone" => DecodedRpcCall::SetTimeZone(read_single_struct_arg(iprot)?),
+        "getProperties" => {
+            skip_args_struct(iprot)?;
+            DecodedRpcCall::GetProperties
+        }
+        "testConnectionEmptyRPC" | "cancelOperation" => {
+            skip_args_struct(iprot)?;
+            DecodedRpcCall::EmptyOk
+        }
+        "closeOperation" => DecodedRpcCall::CloseOperation(read_single_struct_arg(iprot)?),
+        "fetchResultsV2" | "fetchResults" => {
+            DecodedRpcCall::FetchResults(read_single_struct_arg(iprot)?)
+        }
+        "executeBatchStatement" => {
+            DecodedRpcCall::ExecuteBatchStatement(read_single_struct_arg(iprot)?)
+        }
+        "fetchMetadata" => DecodedRpcCall::FetchMetadata(read_single_struct_arg(iprot)?),
+        "executeStatementV2"
+        | "executeQueryStatementV2"
+        | "executeUpdateStatementV2"
+        | "executeStatement"
+        | "executeQueryStatement"
+        | "executeUpdateStatement" => {
+            DecodedRpcCall::ExecuteStatement(read_single_struct_arg(iprot)?)
+        }
+        "insertTablet" => DecodedRpcCall::InsertTablet(read_single_struct_arg(iprot)?),
+        "insertTablets" => DecodedRpcCall::InsertTablets(read_single_struct_arg(iprot)?),
+        "insertRecord" => DecodedRpcCall::InsertRecord(read_single_struct_arg(iprot)?),
+        "insertRecords" => DecodedRpcCall::InsertRecords(read_single_struct_arg(iprot)?),
+        "insertRecordsOfOneDevice" => {
+            DecodedRpcCall::InsertRecordsOfOneDevice(read_single_struct_arg(iprot)?)
+        }
+        "insertStringRecord" => DecodedRpcCall::InsertStringRecord(read_single_struct_arg(iprot)?),
+        "insertStringRecords" => {
+            DecodedRpcCall::InsertStringRecords(read_single_struct_arg(iprot)?)
+        }
+        "insertStringRecordsOfOneDevice" => {
+            DecodedRpcCall::InsertStringRecordsOfOneDevice(read_single_struct_arg(iprot)?)
+        }
+        other => {
+            skip_args_struct(iprot)?;
+            DecodedRpcCall::Unknown(other.to_string())
+        }
+    };
+    iprot.read_message_end()?;
+    Ok((method, seq_id, call))
+}
+
+fn encode_rpc_reply<O: TOutputProtocol>(
+    oprot: &mut O,
+    method: &str,
+    seq_id: i32,
+    reply: &RpcReply,
+) -> anyhow::Result<()> {
+    match reply {
+        RpcReply::OpenSession(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::Status(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::I64(v) => write_i64_reply(oprot, method, seq_id, *v),
+        RpcReply::GetTimeZone(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::ServerProperties(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::FetchResults(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::FetchMetadata(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::ExecuteStatement(r) => write_struct_reply(oprot, method, seq_id, r.as_ref()),
+        RpcReply::AppException(msg) => write_application_exception(oprot, method, seq_id, msg),
+    }
+}
+
+/// Spec-compliant Thrift Compact Protocol reader over [`Bytes`].
+///
+/// Works around an upstream `pilota 0.11.10` bug where `TCompactInputProtocol::read_struct_end`
+/// and `TAsyncCompactProtocol::read_struct_end` fail to pop `read_field_id_stack`, corrupting
+/// field-ID deltas for any field following a nested struct (e.g. `TsOpenSessionResp` and
+/// `TsExecuteStatementResp` fields after `status: TsStatus`).
+pub struct CompactInputProtocol<'a> {
+    buf: &'a mut Bytes,
+    last_field_id: i16,
+    field_id_stack: Vec<i16>,
+    pending_bool: Option<bool>,
+}
+
+impl<'a> CompactInputProtocol<'a> {
+    pub fn new(buf: &'a mut Bytes) -> Self {
+        Self {
+            buf,
+            last_field_id: 0,
+            field_id_stack: Vec::with_capacity(16),
+            pending_bool: None,
+        }
+    }
+
+    fn read_u8_checked(&mut self) -> Result<u8, ThriftException> {
+        if self.buf.is_empty() {
+            return Err(new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                "unexpected EOF in compact protocol",
+            ));
+        }
+        let b = self.buf[0];
+        let _ = self.buf.split_to(1);
+        Ok(b)
+    }
+
+    fn read_uvarint64(&mut self) -> Result<u64, ThriftException> {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.read_u8_checked()?;
+            result |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+        Err(new_protocol_exception(
+            ProtocolExceptionKind::InvalidData,
+            "varint overflow in compact protocol",
+        ))
+    }
+
+    fn read_uvarint32(&mut self) -> Result<u32, ThriftException> {
+        let v = self.read_uvarint64()?;
+        u32::try_from(v).map_err(|_| {
+            new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                "u32 varint overflow in compact protocol",
+            )
+        })
+    }
+
+    fn read_exact_bytes(&mut self, len: usize) -> Result<Bytes, ThriftException> {
+        if len > self.buf.len() {
+            return Err(new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                format!(
+                    "compact protocol length {len} exceeds remaining {}",
+                    self.buf.len()
+                ),
+            ));
+        }
+        Ok(self.buf.split_to(len))
+    }
+
+    fn compact_type_to_ttype(ct: u8) -> Result<TType, ThriftException> {
+        match ct {
+            0 => Ok(TType::Stop),
+            1 | 2 => Ok(TType::Bool),
+            3 => Ok(TType::I8),
+            4 => Ok(TType::I16),
+            5 => Ok(TType::I32),
+            6 => Ok(TType::I64),
+            7 => Ok(TType::Double),
+            8 => Ok(TType::Binary),
+            9 => Ok(TType::List),
+            10 => Ok(TType::Set),
+            11 => Ok(TType::Map),
+            12 => Ok(TType::Struct),
+            13 => Ok(TType::Uuid),
+            other => Err(new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                format!("unknown compact type {other}"),
+            )),
+        }
+    }
+
+    fn read_collection_header(&mut self) -> Result<(TType, usize), ThriftException> {
+        let header = self.read_u8_checked()?;
+        let size_nibble = (header & 0xF0) >> 4;
+        let elem_type = Self::compact_type_to_ttype(header & 0x0F)?;
+        let size = if size_nibble == 0x0F {
+            self.read_uvarint32()? as usize
+        } else {
+            size_nibble as usize
+        };
+        Ok((elem_type, size))
+    }
+}
+
+impl TLengthProtocol for CompactInputProtocol<'_> {
+    fn message_begin_len(&mut self, _identifier: &TMessageIdentifier) -> usize {
+        0
+    }
+    fn message_end_len(&mut self) -> usize {
+        0
+    }
+    fn struct_begin_len(&mut self, _identifier: &TStructIdentifier) -> usize {
+        0
+    }
+    fn struct_end_len(&mut self) -> usize {
+        0
+    }
+    fn field_begin_len(&mut self, _field_type: TType, _id: Option<i16>) -> usize {
+        0
+    }
+    fn field_end_len(&mut self) -> usize {
+        0
+    }
+    fn field_stop_len(&mut self) -> usize {
+        0
+    }
+    fn bool_len(&mut self, _b: bool) -> usize {
+        0
+    }
+    fn bytes_len(&mut self, _b: &[u8]) -> usize {
+        0
+    }
+    fn byte_len(&mut self, _b: u8) -> usize {
+        0
+    }
+    fn uuid_len(&mut self, _u: [u8; 16]) -> usize {
+        0
+    }
+    fn i8_len(&mut self, _i: i8) -> usize {
+        0
+    }
+    fn i16_len(&mut self, _i: i16) -> usize {
+        0
+    }
+    fn i32_len(&mut self, _i: i32) -> usize {
+        0
+    }
+    fn i64_len(&mut self, _i: i64) -> usize {
+        0
+    }
+    fn double_len(&mut self, _d: f64) -> usize {
+        0
+    }
+    fn string_len(&mut self, _s: &str) -> usize {
+        0
+    }
+    fn faststr_len(&mut self, _s: &FastStr) -> usize {
+        0
+    }
+    fn list_begin_len(&mut self, _identifier: TListIdentifier) -> usize {
+        0
+    }
+    fn list_end_len(&mut self) -> usize {
+        0
+    }
+    fn set_begin_len(&mut self, _identifier: TSetIdentifier) -> usize {
+        0
+    }
+    fn set_end_len(&mut self) -> usize {
+        0
+    }
+    fn map_begin_len(&mut self, _identifier: TMapIdentifier) -> usize {
+        0
+    }
+    fn map_end_len(&mut self) -> usize {
+        0
+    }
+    fn bytes_vec_len(&mut self, _b: &[u8]) -> usize {
+        0
+    }
+    fn zero_copy_len(&mut self) -> usize {
+        0
+    }
+    fn reset(&mut self) {}
+}
+
+impl TInputProtocol for CompactInputProtocol<'_> {
+    type Buf = Bytes;
+
+    fn read_message_begin(&mut self) -> Result<TMessageIdentifier, ThriftException> {
+        let proto_id = self.read_u8_checked()?;
+        if proto_id != 0x82 {
+            return Err(new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                format!("invalid compact protocol id 0x{proto_id:02x}"),
+            ));
+        }
+        let type_and_ver = self.read_u8_checked()?;
+        if (type_and_ver & 0x1F) != 1 {
+            return Err(new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                format!("unsupported compact version {}", type_and_ver & 0x1F),
+            ));
+        }
+        let msg_type = TMessageType::try_from(type_and_ver >> 5).map_err(|_| {
+            new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                format!("invalid compact message type {}", type_and_ver >> 5),
+            )
+        })?;
+        let seq = self.read_uvarint32()? as i32;
+        let name = self.read_faststr()?;
+        Ok(TMessageIdentifier::new(name, msg_type, seq))
+    }
+
+    fn read_message_end(&mut self) -> Result<(), ThriftException> {
+        Ok(())
+    }
+
+    fn read_struct_begin(&mut self) -> Result<Option<TStructIdentifier>, ThriftException> {
+        self.field_id_stack.push(self.last_field_id);
+        self.last_field_id = 0;
+        Ok(None)
+    }
+
+    fn read_struct_end(&mut self) -> Result<(), ThriftException> {
+        self.last_field_id = self.field_id_stack.pop().unwrap_or(0);
+        Ok(())
+    }
+
+    fn read_field_begin(&mut self) -> Result<TFieldIdentifier, ThriftException> {
+        let byte = self.read_u8_checked()?;
+        if byte == 0 {
+            return Ok(TFieldIdentifier::new::<Option<&'static str>, Option<i16>>(
+                None,
+                TType::Stop,
+                None,
+            ));
+        }
+        let delta = (byte & 0xF0) >> 4;
+        let ct = byte & 0x0F;
+        let ftype = match ct {
+            1 => {
+                self.pending_bool = Some(true);
+                TType::Bool
+            }
+            2 => {
+                self.pending_bool = Some(false);
+                TType::Bool
+            }
+            other => Self::compact_type_to_ttype(other)?,
+        };
+        if delta != 0 {
+            self.last_field_id = self.last_field_id.wrapping_add(delta as i16);
+        } else {
+            self.last_field_id = self.read_i16()?;
+        }
+        Ok(TFieldIdentifier::new::<Option<&'static str>, i16>(
+            None,
+            ftype,
+            self.last_field_id,
+        ))
+    }
+
+    fn read_field_end(&mut self) -> Result<(), ThriftException> {
+        Ok(())
+    }
+
+    fn read_bool(&mut self) -> Result<bool, ThriftException> {
+        if let Some(b) = self.pending_bool.take() {
+            return Ok(b);
+        }
+        match self.read_u8_checked()? {
+            1 => Ok(true),
+            0 | 2 => Ok(false),
+            other => Err(new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                format!("invalid compact bool byte {other}"),
+            )),
+        }
+    }
+
+    fn read_bytes(&mut self) -> Result<Bytes, ThriftException> {
+        let len = self.read_uvarint32()? as usize;
+        self.read_exact_bytes(len)
+    }
+
+    fn read_uuid(&mut self) -> Result<[u8; 16], ThriftException> {
+        let b = self.read_exact_bytes(16)?;
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&b);
+        Ok(out)
+    }
+
+    fn read_i8(&mut self) -> Result<i8, ThriftException> {
+        Ok(self.read_u8_checked()? as i8)
+    }
+
+    fn read_i16(&mut self) -> Result<i16, ThriftException> {
+        let u = self.read_uvarint32()?;
+        Ok(((u >> 1) as i16) ^ -((u & 1) as i16))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, ThriftException> {
+        let u = self.read_uvarint32()?;
+        Ok(((u >> 1) as i32) ^ -((u & 1) as i32))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, ThriftException> {
+        let u = self.read_uvarint64()?;
+        Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
+    }
+
+    fn read_double(&mut self) -> Result<f64, ThriftException> {
+        let b = self.read_exact_bytes(8)?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&b);
+        Ok(f64::from_le_bytes(arr))
+    }
+
+    fn read_string(&mut self) -> Result<String, ThriftException> {
+        let b = self.read_bytes()?;
+        String::from_utf8(b.to_vec()).map_err(|e| {
+            new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                format!("invalid UTF-8 string in compact protocol: {e}"),
+            )
+        })
+    }
+
+    fn read_faststr(&mut self) -> Result<FastStr, ThriftException> {
+        let s = self.read_string()?;
+        Ok(FastStr::from(s))
+    }
+
+    fn read_list_begin(&mut self) -> Result<TListIdentifier, ThriftException> {
+        let (element_type, size) = self.read_collection_header()?;
+        Ok(TListIdentifier { element_type, size })
+    }
+
+    fn read_list_end(&mut self) -> Result<(), ThriftException> {
+        Ok(())
+    }
+
+    fn read_set_begin(&mut self) -> Result<TSetIdentifier, ThriftException> {
+        let (element_type, size) = self.read_collection_header()?;
+        Ok(TSetIdentifier { element_type, size })
+    }
+
+    fn read_set_end(&mut self) -> Result<(), ThriftException> {
+        Ok(())
+    }
+
+    fn read_map_begin(&mut self) -> Result<TMapIdentifier, ThriftException> {
+        let size = self.read_uvarint32()? as usize;
+        if size == 0 {
+            return Ok(TMapIdentifier::new(TType::Stop, TType::Stop, 0));
+        }
+        let kv = self.read_u8_checked()?;
+        let key_type = Self::compact_type_to_ttype((kv & 0xF0) >> 4)?;
+        let val_type = Self::compact_type_to_ttype(kv & 0x0F)?;
+        Ok(TMapIdentifier::new(key_type, val_type, size))
+    }
+
+    fn read_map_end(&mut self) -> Result<(), ThriftException> {
+        Ok(())
+    }
+
+    fn read_byte(&mut self) -> Result<u8, ThriftException> {
+        self.read_u8_checked()
+    }
+
+    fn read_bytes_vec(&mut self) -> Result<Vec<u8>, ThriftException> {
+        Ok(self.read_bytes()?.to_vec())
+    }
+
+    fn get_bytes(&mut self, ptr: Option<*const u8>, len: usize) -> Result<Bytes, ThriftException> {
+        if ptr.is_some() {
+            return Err(new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                "zero-copy raw pointer reads are not supported",
+            ));
+        }
+        self.read_exact_bytes(len)
+    }
+
+    fn buf(&mut self) -> &mut Self::Buf {
+        self.buf
+    }
 }

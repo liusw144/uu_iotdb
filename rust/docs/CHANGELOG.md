@@ -4,6 +4,11 @@ All notable changes to **UU-IoTDB** are documented in this file.
 
 ## [Unreleased]
 
+### Cluster Full-Protocol Routing & Query / Compact Protocol Fixes (M1.1)
+- **Table Model & Thrift RPC Cluster Routing (`iotdb-datanode`)**: Extended `InternalRpcCommand` (`ForwardTableSql`, `ForwardThriftWrite`), `DataNodeInternalRpcServer` (local-only `spawn_blocking` dispatch preventing forwarding loops), `ClusterRuntime` (`execute_table_sql`, `execute_tree_statement_clustered`, `execute_thrift_write`, plus region-grouped `insertTablets` / `insertRecords` / `insertStringRecords`), `/rest/table/v1/*`, and Thrift Binary/Compact `ClientRpcServer` (`executeStatement*`, `executeBatchStatement`, and all 8 native `insert*` RPCs) for full cluster-wide DDL broadcast with hinted handoff, partitioned DML replication, and healthy-replica query failover. Verified via 3C3D end-to-end test `cluster_table_and_thrift_routing_tests.rs` (including live DN shutdown failover).
+- **Spec-Compliant Thrift Compact Input Protocol (`iotdb-datanode`)**: Added `CompactInputProtocol` implementing `TInputProtocol` with proper `field_id_stack` pop in `read_struct_end`, fixing an upstream `pilota 0.11.10` bug that corrupted field-ID deltas after nested structs (e.g., `TsOpenSessionResp` / `TsExecuteStatementResp` fields following `status`) under Thrift Compact wire framing.
+- **Table `COUNT(*)` Empty-Projection Fix (`iotdb-query`)**: Updated `IoTDBTableProvider::scan` to build `RecordBatch`es with `RecordBatchOptions::new().with_row_count(Some(chunk.len()))` so DataFusion empty-projection queries such as `SELECT COUNT(*) FROM <table>` succeed cleanly.
+
 ## [0.5.3] - 2026-12-23
 
 ### Multi-Process 3C3D Clustering & Chaos Resilience

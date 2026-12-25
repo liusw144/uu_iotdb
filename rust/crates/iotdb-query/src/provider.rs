@@ -9,7 +9,7 @@ use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int32Builder, Int64Builder,
     StringBuilder,
 };
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
@@ -315,7 +315,11 @@ impl TableProvider for IoTDBTableProvider {
                     let arr = build_arrow_column(spec, chunk, &tag_idx_map);
                     arrays.push(arr);
                 }
-                result.push(RecordBatch::try_new(Arc::clone(&proj_schema), arrays)?);
+                result.push(RecordBatch::try_new_with_options(
+                    Arc::clone(&proj_schema),
+                    arrays,
+                    &RecordBatchOptions::new().with_row_count(Some(chunk.len())),
+                )?);
             }
             result
         };
