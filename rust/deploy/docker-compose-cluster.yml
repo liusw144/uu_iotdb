@@ -151,6 +151,24 @@ services:
       timeout: 5s
       retries: 3
 
+  # Optional Apache IoTDB 2.0.12 Python AINode service (start with: `--profile ainode up -d`)
+  ainode:
+    image: apache/iotdb:2.0.12-ainode
+    container_name: uu-iotdb-ainode
+    profiles: ["ainode"]
+    restart: unless-stopped
+    environment:
+      - ain_seed_config_node=confignode-1:10710
+      - ain_rpc_address=ainode
+      - ain_rpc_port=10810
+      - ain_cluster_name=defaultCluster
+    ports:
+      - "10810:10810"
+    volumes:
+      - ainode_data:/iotdb/data
+    depends_on:
+      - confignode-1
+
 volumes:
   cn1_data:
   cn2_data:
@@ -158,3 +176,4 @@ volumes:
   dn1_data:
   dn2_data:
   dn3_data:
+  ainode_data:

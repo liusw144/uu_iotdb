@@ -10,8 +10,9 @@ use bytes::Bytes;
 use iotdb_common::{IoTDBError, Result, TSStatusCode, IOTDB_VERSION};
 use iotdb_plan_serde::{DeleteDataNode, WritePlanNode};
 use iotdb_query::{
-    execute_query_sql_with_tvf_config, explain_query_sql_with_options, IoTDBTableProvider,
-    QueryColumnCategory, QueryColumnSpec, QueryDeviceSpec, TvfExecConfig, TvfRegistry,
+    execute_query_sql_with_tvf_config, explain_query_sql_with_options, ForecastBackend,
+    IoTDBTableProvider, QueryColumnCategory, QueryColumnSpec, QueryDeviceSpec, TvfExecConfig,
+    TvfRegistry,
 };
 use iotdb_sql::{
     AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
@@ -77,6 +78,33 @@ pub fn execute_statement_with_auth(
     auth: Option<&Authorizer>,
     audit: Option<&AuditLogger>,
 ) -> TsExecuteStatementResp {
+    execute_statement_with_forecast_backend(
+        sql,
+        session_id,
+        statement_id,
+        sessions,
+        catalog,
+        storage,
+        auth,
+        audit,
+        None,
+    )
+}
+
+/// Execute a single Table-model SQL statement with RBAC enforcement, audit logging, and an
+/// optional [`ForecastBackend`] for Table `FORECAST(...)` TVF execution.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_statement_with_forecast_backend(
+    sql: &str,
+    session_id: i64,
+    statement_id: i64,
+    sessions: &SessionManager,
+    catalog: &Catalog,
+    storage: &StorageEngine,
+    auth: Option<&Authorizer>,
+    audit: Option<&AuditLogger>,
+    forecast_backend: Option<Arc<dyn ForecastBackend>>,
+) -> TsExecuteStatementResp {
     let Some(session) = sessions.get_session(session_id) else {
         return err_resp(
             TSStatusCode::NotLogin,
@@ -102,6 +130,7 @@ pub fn execute_statement_with_auth(
         auth,
         audit,
         is_table,
+        forecast_backend,
     ) {
         Ok(resp) => {
             if is_auth_stmt {
@@ -148,6 +177,7 @@ fn exec_ast(
     auth: Option<&Authorizer>,
     audit: Option<&AuditLogger>,
     is_table: bool,
+    forecast_backend: Option<Arc<dyn ForecastBackend>>,
 ) -> Result<TsExecuteStatementResp> {
     let user = session.username.as_str();
     match stmt {
@@ -838,6 +868,7 @@ fn exec_ast(
                 storage,
                 auth,
                 is_table,
+                forecast_backend,
             )
         }
         Statement::IoTDBAdmin { ref kind, .. } if kind == "SHOW_TIMEZONE" => build_query_resp(
@@ -860,6 +891,7 @@ fn exec_ast(
                 storage,
                 auth,
                 is_table,
+                forecast_backend,
             )
         }
         Statement::IoTDBAdmin { ref kind, ref raw } => {
@@ -918,6 +950,7 @@ fn exec_ast(
                 storage,
                 auth,
                 is_table,
+                forecast_backend,
             )
         }
         Statement::ShowQueries => {
@@ -1176,6 +1209,7 @@ fn data_type_name(dt: TSDataType) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_select_query(
     sql: &str,
     session: &ClientSession,
@@ -1184,6 +1218,7 @@ fn execute_select_query(
     storage: &StorageEngine,
     auth: Option<&Authorizer>,
     is_table: bool,
+    forecast_backend: Option<Arc<dyn ForecastBackend>>,
 ) -> Result<TsExecuteStatementResp> {
     let expanded_sql = expand_table_views_in_sql(sql, session.database.as_deref(), catalog)?;
     let providers = build_all_providers(session, catalog, storage, auth)?;
@@ -1196,10 +1231,13 @@ fn execute_select_query(
         .is_ok(),
         None => true,
     };
-    let tvf_config = TvfExecConfig::restricted(
+    let mut tvf_config = TvfExecConfig::restricted(
         vec![storage.datanode_dir().to_path_buf()],
         allow_read_tsfile,
     );
+    if let Some(fb) = forecast_backend {
+        tvf_config = tvf_config.with_forecast_backend(fb);
+    }
     let tvf_registry = TvfRegistry::with_builtins();
 
     let result_set = if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1321,6 +1359,7 @@ fn execute_explain_sql(
     storage: &StorageEngine,
     auth: Option<&Authorizer>,
     is_table: bool,
+    forecast_backend: Option<Arc<dyn ForecastBackend>>,
 ) -> Result<TsExecuteStatementResp> {
     let trimmed = raw_sql
         .trim_start_matches('\u{feff}')
@@ -1356,10 +1395,13 @@ fn execute_explain_sql(
         .is_ok(),
         None => true,
     };
-    let tvf_config = TvfExecConfig::restricted(
+    let mut tvf_config = TvfExecConfig::restricted(
         vec![storage.datanode_dir().to_path_buf()],
         allow_read_tsfile,
     );
+    if let Some(fb) = forecast_backend {
+        tvf_config = tvf_config.with_forecast_backend(fb);
+    }
     let tvf_registry = TvfRegistry::with_builtins();
     let lines = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| {

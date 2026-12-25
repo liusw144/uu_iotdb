@@ -429,7 +429,7 @@ fn read_arg<I: TInputProtocol, T: Message + Default>(iprot: &mut I) -> T {
         if f.field_type == TType::Stop {
             break;
         }
-        if f.id == Some(1) {
+        if matches!(f.id, Some(-1) | Some(1)) {
             v = T::decode(iprot).unwrap_or_default();
         } else {
             let _ = iprot.skip(f.field_type);

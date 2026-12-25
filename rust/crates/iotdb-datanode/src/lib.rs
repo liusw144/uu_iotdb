@@ -31,7 +31,9 @@ pub use ainode_client::{
     AINodeWireProtocol, NullPolicy, ThriftAINodeClient, MAX_AINODE_INPUT_POINTS,
 };
 pub use ainode_ops::{
-    try_execute_ainode_sql_async, try_execute_ainode_sql_sync, LocalAINodeRegistry,
+    try_execute_ainode_sql_async, try_execute_ainode_sql_sync,
+    try_execute_tree_inference_or_forecast_async, try_execute_tree_inference_or_forecast_sync,
+    DataNodeForecastBackend, LocalAINodeRegistry,
 };
 pub use auth::{
     md5_hex, Authorizer, PrivilegeSet, RoleRecord, SystemPrivilege, TablePrivilege, TableScope,
@@ -46,7 +48,9 @@ pub use cluster::{
     DataNodeInternalRpcClient, DataNodeInternalRpcServer, DataRegionConsensusManager,
     DistributedQueryResult, DistributedTcpExchange, InternalRpcCommand, InternalRpcResponse,
 };
-pub use executor::{execute_statement, execute_statement_with_auth};
+pub use executor::{
+    execute_statement, execute_statement_with_auth, execute_statement_with_forecast_backend,
+};
 pub use guard::{
     detect_cgroup_memory_limit, parse_cgroup_memory_limit, reload_runtime_configuration,
     resolve_effective_memory_budget_bytes, AuditEvent, AuditLogger, DiskSpaceProbe,

@@ -31,13 +31,51 @@ use tsfile::reader::{
 use crate::engine::rewrite_iotdb_query_sql;
 use crate::provider::{ts_data_type_tag, ts_data_type_to_arrow, IOTDB_TYPE_META_KEY};
 
-/// Runtime security and environment configuration passed to TVF handlers.
+/// Request passed by the built-in `FORECAST` TVF to the configured [`ForecastBackend`].
 #[derive(Debug, Clone)]
+pub struct ForecastTvfRequest {
+    pub model_id: String,
+    pub times: Vec<i64>,
+    /// Target series columns (column-major; each column has length `times.len()`).
+    pub columns: Vec<(TSDataType, Vec<Option<TsValue>>)>,
+    pub output_length: usize,
+    pub output_start_time: Option<i64>,
+    pub output_interval: Option<i64>,
+    pub options: BTreeMap<String, String>,
+}
+
+/// Predicted time-series curves returned by a [`ForecastBackend`].
+#[derive(Debug, Clone)]
+pub struct ForecastTvfResponse {
+    pub times: Vec<i64>,
+    /// Predicted `f64` values per target column (each length `times.len()`).
+    pub columns: Vec<Vec<Option<f64>>>,
+}
+
+/// Pluggable backend for Table `FORECAST(...)` TVF execution.
+pub trait ForecastBackend: Send + Sync {
+    fn forecast(&self, req: &ForecastTvfRequest) -> Result<ForecastTvfResponse>;
+}
+
+/// Runtime security and environment configuration passed to TVF handlers.
+#[derive(Clone)]
 pub struct TvfExecConfig {
     /// Directories forbidden for filesystem TVFs (e.g., DataNode active `data/` directory).
     pub forbidden_tsfile_dirs: Vec<PathBuf>,
     /// Whether the caller has admin (`SYSTEM` / `MAINTAIN`) privilege for `read_tsfile`.
     pub allow_read_tsfile: bool,
+    /// Optional pluggable backend for Table `FORECAST(...)` TVF (defaults to pure-Rust statistical fallback).
+    pub forecast_backend: Option<Arc<dyn ForecastBackend>>,
+}
+
+impl std::fmt::Debug for TvfExecConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TvfExecConfig")
+            .field("forbidden_tsfile_dirs", &self.forbidden_tsfile_dirs)
+            .field("allow_read_tsfile", &self.allow_read_tsfile)
+            .field("has_forecast_backend", &self.forecast_backend.is_some())
+            .finish()
+    }
 }
 
 impl Default for TvfExecConfig {
@@ -52,6 +90,7 @@ impl TvfExecConfig {
         Self {
             forbidden_tsfile_dirs: Vec::new(),
             allow_read_tsfile: true,
+            forecast_backend: None,
         }
     }
 
@@ -60,7 +99,14 @@ impl TvfExecConfig {
         Self {
             forbidden_tsfile_dirs,
             allow_read_tsfile,
+            forecast_backend: None,
         }
+    }
+
+    /// Attach a custom [`ForecastBackend`] (e.g. DataNode routing to live AINode Thrift RPC).
+    pub fn with_forecast_backend(mut self, backend: Arc<dyn ForecastBackend>) -> Self {
+        self.forecast_backend = Some(backend);
+        self
     }
 }
 
@@ -213,6 +259,32 @@ impl TvfArgs {
             )),
         }
     }
+
+    /// Extract an optional boolean argument.
+    pub fn get_bool(&self, names: &[&str], pos: Option<usize>) -> Result<Option<bool>> {
+        let Some(arg) = self.get(names, pos) else {
+            return Ok(None);
+        };
+        match arg {
+            TvfArg::Bool(b) => Ok(Some(*b)),
+            TvfArg::String(s) | TvfArg::Raw(s) => {
+                if s.eq_ignore_ascii_case("true") {
+                    Ok(Some(true))
+                } else if s.eq_ignore_ascii_case("false") {
+                    Ok(Some(false))
+                } else {
+                    Err(IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!("invalid boolean '{}' for '{}'", s, names[0]),
+                    ))
+                }
+            }
+            other => Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("expected boolean for '{}', got {other:?}", names[0]),
+            )),
+        }
+    }
 }
 
 /// Pluggable Table-Valued Function handler trait.
@@ -258,6 +330,7 @@ impl TvfRegistry {
         reg.register(Arc::new(SessionTvf));
         reg.register(Arc::new(CapacityTvf));
         reg.register(Arc::new(TrendMatchTvf));
+        reg.register(Arc::new(ForecastTvf));
         reg
     }
 
@@ -523,8 +596,8 @@ fn parse_tvf_arg_value(key: &str, raw: &str) -> Result<TvfArg> {
         return Ok(TvfArg::Bool(false));
     }
 
-    // Integer / Float literal (unless key is explicitly `data` / `input`)
-    if key != "data" && key != "input" {
+    // Integer / Float literal (unless key is explicitly `data` / `input` / `targets`)
+    if key != "data" && key != "input" && key != "targets" {
         if let Ok(v) = trimmed.parse::<i64>() {
             return Ok(TvfArg::Int(v));
         }
@@ -533,7 +606,7 @@ fn parse_tvf_arg_value(key: &str, raw: &str) -> Result<TvfArg> {
         }
     }
 
-    if key == "data" || key == "input" {
+    if key == "data" || key == "input" || key == "targets" {
         return parse_table_descriptor(trimmed);
     }
 
@@ -1691,6 +1764,509 @@ fn z_normalize(vals: &[f64]) -> (Vec<f64>, bool) {
     } else {
         (vals.iter().map(|v| (v - mean) / std).collect(), false)
     }
+}
+
+// ===========================================================================
+// 6. `FORECAST(...)` TVF (Apache IoTDB 2.0.12 ForecastTableFunction)
+// ===========================================================================
+
+const FORECAST_MAX_INPUT_LEN: usize = 2880;
+const FORECAST_DEFAULT_OUTPUT_LEN: usize = 96;
+
+struct ForecastTvf;
+
+#[async_trait]
+impl TvfHandler for ForecastTvf {
+    fn name(&self) -> &str {
+        "FORECAST"
+    }
+
+    async fn execute(
+        &self,
+        ctx: &SessionContext,
+        args: &TvfArgs,
+        registry: &TvfRegistry,
+        config: &TvfExecConfig,
+        temp_counter: &mut usize,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        let (source_sql, partition_by, _order_by) =
+            args.get_table(&["targets", "data", "input"], Some(0))?;
+        let model_id = args
+            .get_string(&["model_id", "model"], Some(1))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::SemanticError,
+                    "FORECAST requires non-empty 'MODEL_ID' parameter",
+                )
+            })?;
+        let output_length = args
+            .get_usize(&["output_length"], Some(2))?
+            .unwrap_or(FORECAST_DEFAULT_OUTPUT_LEN);
+        if output_length == 0 {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "FORECAST OUTPUT_LENGTH must be greater than 0",
+            ));
+        }
+        let output_start_time = args.get_i64(&["output_start_time"], None)?;
+        let output_interval = match args.get_duration_ms(&["output_interval"], None)? {
+            Some(v) if v < 0 => {
+                return Err(IoTDBError::status(
+                    TSStatusCode::SemanticError,
+                    format!("FORECAST OUTPUT_INTERVAL must be >= 0, got {v}"),
+                ));
+            }
+            Some(0) => None,
+            other => other,
+        };
+        let time_col_name = args
+            .get_string(&["timecol", "time_col"], None)
+            .unwrap_or_else(|| "time".to_string());
+        let preserve_input = args
+            .get_bool(&["preserve_input", "keep_input"], None)?
+            .unwrap_or(false);
+        let options_raw = args
+            .get_string(&["model_options", "options"], None)
+            .unwrap_or_default();
+        let options = parse_forecast_options(&options_raw);
+
+        let (schema, batches) =
+            execute_data_source(ctx, &source_sql, registry, config, temp_counter).await?;
+        let merged = concat_batches(&schema, &batches)?;
+
+        let time_idx = find_column_index(&schema, &time_col_name)?;
+        let part_indices = resolve_column_indices(&schema, &partition_by)?;
+        let mut excluded: BTreeSet<usize> = part_indices.iter().copied().collect();
+        excluded.insert(time_idx);
+
+        // Target columns = all columns except timecol and partition columns; must be numeric.
+        let mut target_indices = Vec::new();
+        let mut target_ts_types = Vec::new();
+        for (i, f) in schema.fields().iter().enumerate() {
+            if excluded.contains(&i) {
+                continue;
+            }
+            let ts_dt = arrow_to_forecast_ts_type(f.data_type()).ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::SemanticError,
+                    format!(
+                        "FORECAST target column '{}' has unsupported type {:?} (only INT32, INT64, FLOAT, DOUBLE allowed)",
+                        f.name(),
+                        f.data_type()
+                    ),
+                )
+            })?;
+            target_indices.push(i);
+            target_ts_types.push(ts_dt);
+        }
+        if target_indices.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "FORECAST TARGETS must contain at least one numeric target column",
+            ));
+        }
+
+        // Build output schema: [partition_cols..., timecol, target_cols..., optional is_input].
+        let mut out_fields: Vec<Field> = Vec::new();
+        for &pi in &part_indices {
+            out_fields.push(schema.field(pi).clone());
+        }
+        out_fields.push(
+            Field::new(
+                schema.field(time_idx).name(),
+                ts_data_type_to_arrow(TSDataType::Timestamp),
+                false,
+            )
+            .with_metadata(HashMap::from([(
+                IOTDB_TYPE_META_KEY.to_string(),
+                ts_data_type_tag(TSDataType::Timestamp).to_string(),
+            )])),
+        );
+        for (&ti, &dt) in target_indices.iter().zip(target_ts_types.iter()) {
+            out_fields.push(
+                Field::new(schema.field(ti).name(), ts_data_type_to_arrow(dt), true).with_metadata(
+                    HashMap::from([(
+                        IOTDB_TYPE_META_KEY.to_string(),
+                        ts_data_type_tag(dt).to_string(),
+                    )]),
+                ),
+            );
+        }
+        if preserve_input {
+            out_fields.push(
+                Field::new("is_input", DataType::Boolean, false).with_metadata(HashMap::from([(
+                    IOTDB_TYPE_META_KEY.to_string(),
+                    ts_data_type_tag(TSDataType::Boolean).to_string(),
+                )])),
+            );
+        }
+        let out_schema = Arc::new(Schema::new(out_fields));
+
+        if merged.num_rows() == 0 {
+            return Ok((out_schema.clone(), vec![RecordBatch::new_empty(out_schema)]));
+        }
+
+        let times = extract_timestamps(merged.column(time_idx).as_ref())?;
+        let partitions = group_rows_by_partition(&merged, &part_indices);
+
+        // Per-output-column accumulators across all partitions.
+        let mut out_part_row_refs: Vec<usize> = Vec::new();
+        let mut out_times: Vec<i64> = Vec::new();
+        let mut out_targets: Vec<Vec<Option<TsValue>>> = vec![Vec::new(); target_indices.len()];
+        let mut out_is_input: Vec<bool> = Vec::new();
+
+        let fallback_backend = DefaultStatForecastBackend;
+        let backend: &dyn ForecastBackend = config
+            .forecast_backend
+            .as_deref()
+            .unwrap_or(&fallback_backend);
+
+        for mut row_indices in partitions.into_values() {
+            row_indices.retain(|&ri| times[ri].is_some());
+            if row_indices.is_empty() {
+                continue;
+            }
+            row_indices.sort_by_key(|&ri| (times[ri].unwrap(), ri));
+            let rep_row = row_indices[0];
+
+            // Extract full partition series for preserve_input, and tail(2880) for inference.
+            let full_times: Vec<i64> = row_indices.iter().map(|&ri| times[ri].unwrap()).collect();
+            let full_cols: Vec<Vec<Option<TsValue>>> = target_indices
+                .iter()
+                .zip(target_ts_types.iter())
+                .map(|(&ci, &dt)| {
+                    extract_ts_numeric_values(merged.column(ci).as_ref(), dt, &row_indices)
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let tail_start = full_times.len().saturating_sub(FORECAST_MAX_INPUT_LEN);
+            let req = ForecastTvfRequest {
+                model_id: model_id.clone(),
+                times: full_times[tail_start..].to_vec(),
+                columns: target_ts_types
+                    .iter()
+                    .copied()
+                    .zip(full_cols.iter().map(|c| c[tail_start..].to_vec()))
+                    .collect(),
+                output_length,
+                output_start_time,
+                output_interval,
+                options: options.clone(),
+            };
+
+            let pred = backend.forecast(&req)?;
+
+            if preserve_input {
+                for i in 0..full_times.len() {
+                    out_part_row_refs.push(rep_row);
+                    out_times.push(full_times[i]);
+                    for (ci, col) in full_cols.iter().enumerate() {
+                        out_targets[ci].push(col[i].clone());
+                    }
+                    out_is_input.push(true);
+                }
+            }
+
+            let pred_rows = pred.times.len();
+            for i in 0..pred_rows {
+                out_part_row_refs.push(rep_row);
+                out_times.push(pred.times[i]);
+                for (ci, &dt) in target_ts_types.iter().enumerate() {
+                    let v = pred
+                        .columns
+                        .get(ci)
+                        .and_then(|c| c.get(i))
+                        .copied()
+                        .flatten()
+                        .map(|f| cast_f64_to_ts_value(f, dt));
+                    out_targets[ci].push(v);
+                }
+                if preserve_input {
+                    out_is_input.push(false);
+                }
+            }
+        }
+
+        // Assemble Arrow RecordBatch.
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(out_schema.fields().len());
+        for &pi in &part_indices {
+            arrays.push(take_array(merged.column(pi).as_ref(), &out_part_row_refs)?);
+        }
+        arrays.push(Arc::new(Int64Array::from(out_times)));
+        for (vals, &dt) in out_targets.into_iter().zip(target_ts_types.iter()) {
+            arrays.push(build_numeric_arrow_array(dt, &vals));
+        }
+        if preserve_input {
+            let mut b = BooleanBuilder::with_capacity(out_is_input.len());
+            for v in out_is_input {
+                b.append_value(v);
+            }
+            arrays.push(Arc::new(b.finish()));
+        }
+
+        let batch = RecordBatch::try_new(Arc::clone(&out_schema), arrays).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("FORECAST TVF failed to build output batch: {e}"),
+            )
+        })?;
+        Ok((out_schema, vec![batch]))
+    }
+}
+
+fn parse_forecast_options(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in raw.split(',') {
+        let p = pair.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            let kk = k.trim();
+            let vv = v.trim();
+            if !kk.is_empty() {
+                map.insert(kk.to_string(), vv.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn arrow_to_forecast_ts_type(dt: &DataType) -> Option<TSDataType> {
+    match dt {
+        DataType::Int32 => Some(TSDataType::Int32),
+        DataType::Int64 => Some(TSDataType::Int64),
+        DataType::Float32 => Some(TSDataType::Float),
+        DataType::Float64 => Some(TSDataType::Double),
+        _ => None,
+    }
+}
+
+fn extract_ts_numeric_values(
+    col: &dyn Array,
+    dt: TSDataType,
+    row_indices: &[usize],
+) -> Result<Vec<Option<TsValue>>> {
+    let mut out = Vec::with_capacity(row_indices.len());
+    match dt {
+        TSDataType::Int32 => {
+            let a = col.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
+                IoTDBError::status(TSStatusCode::InternalServerError, "expected Int32Array")
+            })?;
+            for &ri in row_indices {
+                out.push((!a.is_null(ri)).then(|| TsValue::Int32(a.value(ri))));
+            }
+        }
+        TSDataType::Int64 => {
+            let a = col.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
+                IoTDBError::status(TSStatusCode::InternalServerError, "expected Int64Array")
+            })?;
+            for &ri in row_indices {
+                out.push((!a.is_null(ri)).then(|| TsValue::Int64(a.value(ri))));
+            }
+        }
+        TSDataType::Float => {
+            let a = col.as_any().downcast_ref::<Float32Array>().ok_or_else(|| {
+                IoTDBError::status(TSStatusCode::InternalServerError, "expected Float32Array")
+            })?;
+            for &ri in row_indices {
+                out.push((!a.is_null(ri)).then(|| TsValue::Float(a.value(ri))));
+            }
+        }
+        TSDataType::Double => {
+            let a = col.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
+                IoTDBError::status(TSStatusCode::InternalServerError, "expected Float64Array")
+            })?;
+            for &ri in row_indices {
+                out.push((!a.is_null(ri)).then(|| TsValue::Double(a.value(ri))));
+            }
+        }
+        other => {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                format!("unsupported FORECAST target type {other:?}"),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn cast_f64_to_ts_value(v: f64, dt: TSDataType) -> TsValue {
+    match dt {
+        TSDataType::Int32 => TsValue::Int32(v.round() as i32),
+        TSDataType::Int64 => TsValue::Int64(v.round() as i64),
+        TSDataType::Float => TsValue::Float(v as f32),
+        _ => TsValue::Double(v),
+    }
+}
+
+fn build_numeric_arrow_array(dt: TSDataType, vals: &[Option<TsValue>]) -> ArrayRef {
+    match dt {
+        TSDataType::Int32 => {
+            let mut b = Int32Builder::with_capacity(vals.len());
+            for v in vals {
+                match v {
+                    Some(TsValue::Int32(x)) => b.append_value(*x),
+                    _ => b.append_null(),
+                }
+            }
+            Arc::new(b.finish())
+        }
+        TSDataType::Int64 => {
+            let mut b = Int64Builder::with_capacity(vals.len());
+            for v in vals {
+                match v {
+                    Some(TsValue::Int64(x)) => b.append_value(*x),
+                    _ => b.append_null(),
+                }
+            }
+            Arc::new(b.finish())
+        }
+        TSDataType::Float => {
+            let mut b = Float32Builder::with_capacity(vals.len());
+            for v in vals {
+                match v {
+                    Some(TsValue::Float(x)) => b.append_value(*x),
+                    _ => b.append_null(),
+                }
+            }
+            Arc::new(b.finish())
+        }
+        _ => {
+            let mut b = Float64Builder::with_capacity(vals.len());
+            for v in vals {
+                match v {
+                    Some(TsValue::Double(x)) => b.append_value(*x),
+                    Some(TsValue::Float(x)) => b.append_value(f64::from(*x)),
+                    Some(TsValue::Int32(x)) => b.append_value(f64::from(*x)),
+                    Some(TsValue::Int64(x)) => b.append_value(*x as f64),
+                    _ => b.append_null(),
+                }
+            }
+            Arc::new(b.finish())
+        }
+    }
+}
+
+/// Built-in zero-dependency pure-Rust statistical forecast backend used when no external
+/// [`ForecastBackend`] is injected on [`TvfExecConfig`].
+struct DefaultStatForecastBackend;
+
+impl ForecastBackend for DefaultStatForecastBackend {
+    fn forecast(&self, req: &ForecastTvfRequest) -> Result<ForecastTvfResponse> {
+        if req.times.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "FORECAST input cannot be empty",
+            ));
+        }
+        let interval = match req.output_interval {
+            Some(iv) if iv > 0 => iv,
+            _ if req.times.len() > 1 => {
+                let span = i128::from(*req.times.last().unwrap()) - i128::from(req.times[0]);
+                let iv = (span / ((req.times.len() - 1) as i128)).max(1);
+                iv as i64
+            }
+            _ => 1,
+        };
+        let start_time = req
+            .output_start_time
+            .unwrap_or_else(|| req.times.last().unwrap().saturating_add(interval));
+        let mut pred_times = Vec::with_capacity(req.output_length);
+        for i in 0..req.output_length {
+            pred_times.push(start_time.saturating_add((i as i64).saturating_mul(interval)));
+        }
+
+        let mid = req.model_id.to_ascii_lowercase();
+        let mut pred_cols = Vec::with_capacity(req.columns.len());
+        for (_, vals) in &req.columns {
+            let nums: Vec<f64> = vals
+                .iter()
+                .filter_map(|v| match v {
+                    Some(TsValue::Int32(x)) => Some(f64::from(*x)),
+                    Some(TsValue::Int64(x)) => Some(*x as f64),
+                    Some(TsValue::Float(x)) => Some(f64::from(*x)),
+                    Some(TsValue::Double(x)) => Some(*x),
+                    _ => None,
+                })
+                .collect();
+            if nums.is_empty() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    "FORECAST input series is entirely NULL",
+                ));
+            }
+            let preds = if mid.contains("linear") || mid == "ols" {
+                stat_ols_linear(&nums, req.output_length)
+            } else if mid == "naive_forecaster" || mid.contains("naive") {
+                let p = req
+                    .options
+                    .get("season_length")
+                    .or_else(|| req.options.get("period"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let tail_start = nums.len().saturating_sub(p);
+                let pat = &nums[tail_start..];
+                (0..req.output_length).map(|i| pat[i % pat.len()]).collect()
+            } else {
+                let alpha = req
+                    .options
+                    .get("alpha")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.4)
+                    .clamp(0.01, 0.99);
+                let beta = req
+                    .options
+                    .get("beta")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.2)
+                    .clamp(0.0, 0.99);
+                stat_holt_double_exp(&nums, req.output_length, alpha, beta)
+            };
+            pred_cols.push(preds.into_iter().map(Some).collect());
+        }
+
+        Ok(ForecastTvfResponse {
+            times: pred_times,
+            columns: pred_cols,
+        })
+    }
+}
+
+fn stat_ols_linear(vals: &[f64], out_len: usize) -> Vec<f64> {
+    let n = vals.len();
+    if n == 1 {
+        return vec![vals[0]; out_len];
+    }
+    let nf = n as f64;
+    let sum_x = (n as f64 - 1.0) * nf / 2.0;
+    let sum_x2 = (n as f64 - 1.0) * nf * (2.0 * nf - 1.0) / 6.0;
+    let sum_y: f64 = vals.iter().sum();
+    let sum_xy: f64 = vals.iter().enumerate().map(|(i, &y)| i as f64 * y).sum();
+    let denom = nf * sum_x2 - sum_x * sum_x;
+    let slope = if denom.abs() < 1e-12 {
+        0.0
+    } else {
+        (nf * sum_xy - sum_x * sum_y) / denom
+    };
+    let intercept = (sum_y - slope * sum_x) / nf;
+    (0..out_len)
+        .map(|h| intercept + slope * (n + h) as f64)
+        .collect()
+}
+
+fn stat_holt_double_exp(vals: &[f64], out_len: usize, alpha: f64, beta: f64) -> Vec<f64> {
+    if vals.len() == 1 {
+        return vec![vals[0]; out_len];
+    }
+    let mut level = vals[0];
+    let mut trend = vals[1] - vals[0];
+    for &y in &vals[1..] {
+        let prev = level;
+        level = alpha * y + (1.0 - alpha) * (level + trend);
+        trend = beta * (level - prev) + (1.0 - beta) * trend;
+    }
+    (1..=out_len).map(|h| level + (h as f64) * trend).collect()
 }
 
 // ===========================================================================

@@ -400,7 +400,7 @@ pub fn probe_ai_heartbeat_sync(host: &str, port: u16, timeout: Duration) -> bool
         if oprot
             .write_struct_begin(&TStructIdentifier { name: "args" })
             .is_err()
-            || oprot.write_field_begin(TType::Struct, 1).is_err()
+            || oprot.write_field_begin(TType::Struct, -1).is_err()
             || req.encode(&mut oprot).is_err()
             || oprot.write_field_end().is_err()
             || oprot.write_field_stop().is_err()
@@ -489,7 +489,7 @@ fn read_struct_arg<I: TInputProtocol, T: Message + Default>(iprot: &mut I) -> an
         if f.field_type == TType::Stop {
             break;
         }
-        if f.id == Some(1) {
+        if matches!(f.id, Some(-1) | Some(1)) {
             val = T::decode(iprot)?;
         } else {
             iprot.skip(f.field_type)?;
@@ -508,7 +508,7 @@ fn read_i32_arg<I: TInputProtocol>(iprot: &mut I) -> anyhow::Result<i32> {
         if f.field_type == TType::Stop {
             break;
         }
-        if f.id == Some(1) {
+        if matches!(f.id, Some(-1) | Some(1)) {
             val = iprot.read_i32()?;
         } else {
             iprot.skip(f.field_type)?;

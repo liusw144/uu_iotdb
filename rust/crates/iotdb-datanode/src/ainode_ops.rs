@@ -17,7 +17,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use iotdb_common::{
@@ -28,24 +30,33 @@ use iotdb_confignode::{
     AINodeInfo, ConfigControlClient, ConfigControlRequest, ConfigControlResponse, NodeStatus,
     RegisteredModelInfo,
 };
-use iotdb_plugin_host::AINodeManager;
+use iotdb_plugin_host::{
+    AINodeBackend, AINodeManager, BuiltinForecastBackend, ForecastTimeCalculator, InferenceRequest,
+    ModelCategory, ModelMeta, ModelStatus,
+};
+use iotdb_query::{parse_duration_ms, ForecastBackend, ForecastTvfRequest, ForecastTvfResponse};
 use iotdb_sql::{parse_ainode_statement, AINodeStatement};
 use iotdb_thrift::ainode::{
-    TDeleteModelReq, TLoadModelReq, TRegisterModelReq, TShowLoadedModelsReq, TShowModelsReq,
-    TUnloadModelReq,
+    TDeleteModelReq, TForecastReq, TLoadModelReq, TRegisterModelReq, TShowLoadedModelsReq,
+    TShowModelsReq, TUnloadModelReq,
 };
 use iotdb_thrift::client::TsExecuteStatementResp;
 use iotdb_thrift::common::TsStatus;
-use iotdb_thrift::pilota::FastStr;
+use iotdb_thrift::pilota::{AHashMap, FastStr};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
-use crate::ainode_client::ThriftAINodeClient;
+use crate::ainode_client::{
+    pack_ainode_input_tsblock, unpack_ainode_forecast_tsblocks, NullPolicy, ThriftAINodeClient,
+};
 use crate::auth::{Authorizer, SystemPrivilege};
+use crate::metrics::LatencyHistogram;
 use crate::rpc::ClientRpcServer;
+use crate::session::ClientSession;
+use crate::tree_executor::execute_tree_statement;
 use crate::tsblock::{TsBlock, TsColumn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1033,4 +1044,1004 @@ fn build_dataset_resp(
         table_model: Some(is_table),
         ..Default::default()
     })
+}
+
+// ===========================================================================
+// M4.4: DataNodeForecastBackend + Tree `CALL INFERENCE` & `SELECT forecast(...)`
+// ===========================================================================
+
+/// DataNode [`ForecastBackend`] bridging Table `FORECAST(...)` TVF and Tree `CALL INFERENCE` /
+/// `SELECT forecast(...)` to either a live remote AINode (`ThriftAINodeClient::forecast`) or
+/// the zero-dependency pure-Rust [`BuiltinForecastBackend`], updating Prometheus metrics.
+pub struct DataNodeForecastBackend {
+    endpoint: Option<String>,
+    local_ainode: Arc<LocalAINodeRegistry>,
+    inference_total: Arc<AtomicU64>,
+    inference_latency: Arc<LatencyHistogram>,
+}
+
+impl DataNodeForecastBackend {
+    pub fn from_server(server: &ClientRpcServer) -> Self {
+        Self {
+            endpoint: server.effective_ainode_endpoint(),
+            local_ainode: Arc::clone(&server.local_ainode),
+            inference_total: Arc::clone(&server.ainode_inference_total),
+            inference_latency: Arc::clone(&server.ainode_inference_latency),
+        }
+    }
+}
+
+impl ForecastBackend for DataNodeForecastBackend {
+    fn forecast(&self, req: &ForecastTvfRequest) -> Result<ForecastTvfResponse> {
+        let started = Instant::now();
+        let res = execute_forecast_with_handles(self.endpoint.as_deref(), &self.local_ainode, req);
+        self.inference_total.fetch_add(1, Ordering::Relaxed);
+        self.inference_latency.observe(started.elapsed());
+        res
+    }
+}
+
+/// Executes a [`ForecastTvfRequest`] against either a live remote AINode (when registered in
+/// cluster or configured via `--ainode-endpoint`) or the built-in pure-Rust statistical engine.
+pub fn execute_forecast_request(
+    server: &ClientRpcServer,
+    req: &ForecastTvfRequest,
+) -> Result<ForecastTvfResponse> {
+    let ep = server.effective_ainode_endpoint();
+    execute_forecast_with_handles(ep.as_deref(), &server.local_ainode, req)
+}
+
+fn execute_forecast_with_handles(
+    endpoint: Option<&str>,
+    local_ainode: &LocalAINodeRegistry,
+    req: &ForecastTvfRequest,
+) -> Result<ForecastTvfResponse> {
+    if req.times.is_empty() || req.columns.is_empty() {
+        return Err(IoTDBError::status(
+            TSStatusCode::SemanticError,
+            "FORECAST input series cannot be empty",
+        ));
+    }
+
+    if let Some(ep) = endpoint {
+        let ts_cols: Vec<TsColumn> = req
+            .columns
+            .iter()
+            .map(|(dt, vals)| TsColumn::new(*dt, vals.clone()))
+            .collect();
+        let (input_bytes, eff_times) =
+            pack_ainode_input_tsblock(&req.times, &ts_cols, NullPolicy::ForwardFill)?;
+
+        let mut opts_map: AHashMap<FastStr, FastStr> = AHashMap::default();
+        for (k, v) in &req.options {
+            opts_map.insert(FastStr::from(k.clone()), FastStr::from(v.clone()));
+        }
+
+        let client = ThriftAINodeClient::from_endpoint(ep);
+        let thrift_resp = client.forecast(&TForecastReq {
+            model_id: FastStr::from(req.model_id.clone()),
+            input_data: Bytes::from(input_bytes),
+            output_length: req.output_length as i32,
+            options: if opts_map.is_empty() {
+                None
+            } else {
+                Some(opts_map)
+            },
+            ..Default::default()
+        })?;
+        ensure_thrift_ok(&thrift_resp.status)?;
+
+        let raw_blocks = thrift_resp.forecast_result.unwrap_or_default();
+        let blocks = unpack_ainode_forecast_tsblocks(
+            &raw_blocks,
+            &eff_times,
+            req.output_start_time,
+            req.output_interval,
+        )?;
+        let mut pred_times = Vec::new();
+        let mut pred_cols: Vec<Vec<Option<f64>>> = vec![Vec::new(); req.columns.len()];
+        for blk in blocks {
+            pred_times.extend_from_slice(&blk.times);
+            for (ci, out_col) in pred_cols.iter_mut().enumerate() {
+                if let Some(col) = blk.columns.get(ci) {
+                    for v in &col.values {
+                        let f = match v {
+                            Some(TsValue::Double(x)) => Some(*x),
+                            Some(TsValue::Float(x)) => Some(f64::from(*x)),
+                            Some(TsValue::Int32(x)) => Some(f64::from(*x)),
+                            Some(TsValue::Int64(x)) => Some(*x as f64),
+                            _ => None,
+                        };
+                        out_col.push(f);
+                    }
+                }
+            }
+        }
+        return Ok(ForecastTvfResponse {
+            times: pred_times,
+            columns: pred_cols,
+        });
+    }
+
+    // Zero-dependency standalone pure-Rust statistical forecast fallback (`iotdb-plugin-host`).
+    let pred_times = ForecastTimeCalculator::generate_forecast_timestamps(
+        &req.times,
+        req.output_length,
+        req.output_start_time,
+        req.output_interval,
+    )?;
+
+    let model_meta = resolve_local_model_meta(local_ainode, &req.model_id);
+    let backend = BuiltinForecastBackend;
+    let mut pred_cols = Vec::with_capacity(req.columns.len());
+    for (_, col_vals) in &req.columns {
+        let mut series = Vec::with_capacity(req.times.len());
+        let mut last_valid: Option<f64> = None;
+        for (i, v) in col_vals.iter().enumerate() {
+            let num = match v {
+                Some(TsValue::Double(x)) => Some(*x),
+                Some(TsValue::Float(x)) => Some(f64::from(*x)),
+                Some(TsValue::Int32(x)) => Some(f64::from(*x)),
+                Some(TsValue::Int64(x)) => Some(*x as f64),
+                _ => last_valid,
+            };
+            if let Some(x) = num {
+                last_valid = Some(x);
+                series.push((req.times[i], x));
+            }
+        }
+        if series.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                "FORECAST input series contains no numeric values",
+            ));
+        }
+        let inf_req = InferenceRequest {
+            model_id: req.model_id.clone(),
+            input_series: series,
+            output_length: req.output_length,
+            options: req.options.clone(),
+        };
+        let inf_res = backend.infer(&model_meta, &inf_req)?;
+        pred_cols.push(
+            inf_res
+                .predictions
+                .into_iter()
+                .map(|(_, y)| Some(y))
+                .collect(),
+        );
+    }
+
+    Ok(ForecastTvfResponse {
+        times: pred_times,
+        columns: pred_cols,
+    })
+}
+
+fn resolve_local_model_meta(local_ainode: &LocalAINodeRegistry, model_id: &str) -> ModelMeta {
+    let models = local_ainode.show_models(Some(model_id));
+    if let Some((mid, mtype, cat, _)) = models.into_iter().next() {
+        ModelMeta {
+            model_id: mid,
+            category: if cat == "BUILTIN" {
+                ModelCategory::Builtin
+            } else {
+                ModelCategory::UserDefined
+            },
+            model_type: mtype,
+            uri: None,
+            status: ModelStatus::Active,
+            attributes: BTreeMap::new(),
+        }
+    } else {
+        ModelMeta {
+            model_id: model_id.to_string(),
+            category: ModelCategory::Builtin,
+            model_type: model_id.to_ascii_uppercase(),
+            uri: None,
+            status: ModelStatus::Active,
+            attributes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InferenceWindow {
+    All,
+    Tail(usize),
+    Head(usize),
+}
+
+#[derive(Debug, Clone)]
+struct ParsedCallInference {
+    model_id: String,
+    select_sql: String,
+    window: InferenceWindow,
+    generate_time: bool,
+    output_length: usize,
+    output_interval: Option<i64>,
+    options: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedTreeForecast {
+    target_exprs: Vec<String>,
+    from_tail: String,
+    limit: Option<usize>,
+    model_id: String,
+    output_length: usize,
+    output_start_time: Option<i64>,
+    output_interval: Option<i64>,
+    preserve_input: bool,
+    options: BTreeMap<String, String>,
+}
+
+/// Async entry point for Tree `CALL INFERENCE(...)` and Tree `SELECT forecast(...)` queries.
+/// Returns `None` if `raw_sql` is neither form.
+pub async fn try_execute_tree_inference_or_forecast_async(
+    server: &Arc<ClientRpcServer>,
+    raw_sql: &str,
+    session: &ClientSession,
+) -> Option<TsExecuteStatementResp> {
+    if let Some(parsed_res) = try_parse_call_inference(raw_sql) {
+        let parsed = match parsed_res {
+            Ok(p) => p,
+            Err(e) => return Some(err_resp(e.status_code(), e.to_string())),
+        };
+        let resp = execute_call_inference_async(server, &parsed, session).await;
+        return Some(match resp {
+            Ok(r) => r,
+            Err(e) => err_resp(e.status_code(), e.to_string()),
+        });
+    }
+    if let Some(parsed_res) = try_parse_tree_select_forecast(raw_sql) {
+        let parsed = match parsed_res {
+            Ok(p) => p,
+            Err(e) => return Some(err_resp(e.status_code(), e.to_string())),
+        };
+        let resp = execute_tree_select_forecast_async(server, &parsed, session).await;
+        return Some(match resp {
+            Ok(r) => r,
+            Err(e) => err_resp(e.status_code(), e.to_string()),
+        });
+    }
+    None
+}
+
+/// Synchronous entry point for Tree `CALL INFERENCE(...)` and Tree `SELECT forecast(...)`
+/// used by `ClientRpcServer::handle_execute_statement` in standalone mode.
+pub fn try_execute_tree_inference_or_forecast_sync(
+    server: &ClientRpcServer,
+    raw_sql: &str,
+    session: &ClientSession,
+) -> Option<TsExecuteStatementResp> {
+    if let Some(parsed_res) = try_parse_call_inference(raw_sql) {
+        let parsed = match parsed_res {
+            Ok(p) => p,
+            Err(e) => return Some(err_resp(e.status_code(), e.to_string())),
+        };
+        let resp = execute_call_inference_sync(server, &parsed, session);
+        return Some(match resp {
+            Ok(r) => r,
+            Err(e) => err_resp(e.status_code(), e.to_string()),
+        });
+    }
+    if let Some(parsed_res) = try_parse_tree_select_forecast(raw_sql) {
+        let parsed = match parsed_res {
+            Ok(p) => p,
+            Err(e) => return Some(err_resp(e.status_code(), e.to_string())),
+        };
+        let resp = execute_tree_select_forecast_sync(server, &parsed, session);
+        return Some(match resp {
+            Ok(r) => r,
+            Err(e) => err_resp(e.status_code(), e.to_string()),
+        });
+    }
+    None
+}
+
+async fn run_inner_tree_query_async(
+    server: &Arc<ClientRpcServer>,
+    inner_sql: &str,
+    session: &ClientSession,
+) -> Result<(Vec<String>, Vec<TsBlock>)> {
+    let cluster_rt = server.cluster.read().clone();
+    if let Some(rt) = cluster_rt {
+        let r = rt
+            .execute_tree_query(server, inner_sql, &session.username)
+            .await;
+        if r.code != TSStatusCode::SuccessStatus.code() {
+            return Err(IoTDBError::status(
+                TSStatusCode::from_code(r.code).unwrap_or(TSStatusCode::ExecuteStatementError),
+                r.message,
+            ));
+        }
+        let mut blocks = Vec::with_capacity(r.tsblock_frames.len());
+        for raw in r.tsblock_frames {
+            blocks.push(TsBlock::deserialize_from_bytes(&raw)?);
+        }
+        return Ok((r.columns, blocks));
+    }
+    run_inner_tree_query_sync(server, inner_sql, session)
+}
+
+fn run_inner_tree_query_sync(
+    server: &ClientRpcServer,
+    inner_sql: &str,
+    session: &ClientSession,
+) -> Result<(Vec<String>, Vec<TsBlock>)> {
+    let resp = execute_tree_statement(
+        inner_sql,
+        session,
+        &server.auth,
+        &server.tree_schema,
+        &server.storage,
+        &server.tree_write_config,
+        &server.tree_last_cache,
+    );
+    if resp.status.code != TSStatusCode::SuccessStatus.code() {
+        return Err(IoTDBError::status(
+            TSStatusCode::from_code(resp.status.code)
+                .unwrap_or(TSStatusCode::ExecuteStatementError),
+            resp.status
+                .message
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "inner Tree query failed".to_string()),
+        ));
+    }
+    let cols: Vec<String> = resp
+        .columns
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect();
+    let mut blocks = Vec::new();
+    for raw in resp.query_result.unwrap_or_default() {
+        blocks.push(TsBlock::deserialize_from_bytes(raw.as_ref())?);
+    }
+    Ok((cols, blocks))
+}
+
+type MergedSeries = (Vec<i64>, Vec<(TSDataType, Vec<Option<TsValue>>)>);
+
+fn extract_merged_series(blocks: Vec<TsBlock>, window: &InferenceWindow) -> Result<MergedSeries> {
+    let mut times: Vec<i64> = Vec::new();
+    let mut cols: Vec<(TSDataType, Vec<Option<TsValue>>)> = Vec::new();
+    for blk in blocks {
+        if blk.position_count() == 0 {
+            continue;
+        }
+        if cols.is_empty() {
+            for c in &blk.columns {
+                cols.push((c.data_type, Vec::new()));
+            }
+        }
+        times.extend_from_slice(&blk.times);
+        for (ci, c) in blk.columns.into_iter().enumerate() {
+            if let Some((_, dst)) = cols.get_mut(ci) {
+                dst.extend(c.values);
+            }
+        }
+    }
+    if times.is_empty() || cols.is_empty() {
+        return Err(IoTDBError::status(
+            TSStatusCode::SemanticError,
+            "input query for inference/forecast returned 0 rows",
+        ));
+    }
+    let n = times.len();
+    let (start, end) = match *window {
+        InferenceWindow::All => (0, n),
+        InferenceWindow::Tail(k) => (n.saturating_sub(k), n),
+        InferenceWindow::Head(k) => (0, n.min(k)),
+    };
+    let sliced_times = times[start..end].to_vec();
+    let sliced_cols: Vec<(TSDataType, Vec<Option<TsValue>>)> = cols
+        .into_iter()
+        .map(|(dt, vals)| (dt, vals[start..end].to_vec()))
+        .collect();
+    Ok((sliced_times, sliced_cols))
+}
+
+async fn execute_call_inference_async(
+    server: &Arc<ClientRpcServer>,
+    parsed: &ParsedCallInference,
+    session: &ClientSession,
+) -> Result<TsExecuteStatementResp> {
+    let (_in_cols, blocks) =
+        run_inner_tree_query_async(server, &parsed.select_sql, session).await?;
+    let (times, cols) = extract_merged_series(blocks, &parsed.window)?;
+    let req = ForecastTvfRequest {
+        model_id: parsed.model_id.clone(),
+        times,
+        columns: cols,
+        output_length: parsed.output_length,
+        output_start_time: None,
+        output_interval: parsed.output_interval,
+        options: parsed.options.clone(),
+    };
+    let backend = DataNodeForecastBackend::from_server(server);
+    let pred = tokio::task::spawn_blocking(move || backend.forecast(&req))
+        .await
+        .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))??;
+    build_call_inference_resp(pred, parsed.generate_time)
+}
+
+fn execute_call_inference_sync(
+    server: &ClientRpcServer,
+    parsed: &ParsedCallInference,
+    session: &ClientSession,
+) -> Result<TsExecuteStatementResp> {
+    let (_in_cols, blocks) = run_inner_tree_query_sync(server, &parsed.select_sql, session)?;
+    let (times, cols) = extract_merged_series(blocks, &parsed.window)?;
+    let req = ForecastTvfRequest {
+        model_id: parsed.model_id.clone(),
+        times,
+        columns: cols,
+        output_length: parsed.output_length,
+        output_start_time: None,
+        output_interval: parsed.output_interval,
+        options: parsed.options.clone(),
+    };
+    let started = Instant::now();
+    let pred = execute_forecast_request(server, &req);
+    server
+        .ainode_inference_total
+        .fetch_add(1, Ordering::Relaxed);
+    server.ainode_inference_latency.observe(started.elapsed());
+    build_call_inference_resp(pred?, parsed.generate_time)
+}
+
+fn build_call_inference_resp(
+    pred: ForecastTvfResponse,
+    generate_time: bool,
+) -> Result<TsExecuteStatementResp> {
+    let n_rows = pred.times.len();
+    let n_cols = pred.columns.len();
+    let col_names: Vec<FastStr> = (0..n_cols)
+        .map(|i| FastStr::from(format!("output{i}")))
+        .collect();
+    let type_names: Vec<FastStr> = vec![FastStr::from(TSDataType::Double.as_java_name()); n_cols];
+    let ts_cols: Vec<TsColumn> = pred
+        .columns
+        .into_iter()
+        .map(|vals| {
+            TsColumn::new(
+                TSDataType::Double,
+                vals.into_iter().map(|v| v.map(TsValue::Double)).collect(),
+            )
+        })
+        .collect();
+    let out_times = if generate_time {
+        pred.times
+    } else {
+        (0..n_rows as i64).collect()
+    };
+    let blk = TsBlock::new(out_times, ts_cols)?;
+    Ok(TsExecuteStatementResp {
+        status: TsStatus {
+            code: TSStatusCode::SuccessStatus.code(),
+            ..Default::default()
+        },
+        query_id: Some(1),
+        columns: Some(col_names),
+        data_type_list: Some(type_names),
+        ignore_time_stamp: Some(!generate_time),
+        query_result: Some(vec![Bytes::from(blk.serialize_to_bytes()?)]),
+        more_data: Some(false),
+        table_model: Some(false),
+        ..Default::default()
+    })
+}
+
+async fn execute_tree_select_forecast_async(
+    server: &Arc<ClientRpcServer>,
+    parsed: &ParsedTreeForecast,
+    session: &ClientSession,
+) -> Result<TsExecuteStatementResp> {
+    let inner_sql = format!(
+        "SELECT {} FROM {}",
+        parsed.target_exprs.join(", "),
+        parsed.from_tail
+    );
+    let (in_col_names, blocks) = run_inner_tree_query_async(server, &inner_sql, session).await?;
+    let (times, cols) = extract_merged_series(blocks, &InferenceWindow::All)?;
+    let req = ForecastTvfRequest {
+        model_id: parsed.model_id.clone(),
+        times: times.clone(),
+        columns: cols.clone(),
+        output_length: parsed.output_length,
+        output_start_time: parsed.output_start_time,
+        output_interval: parsed.output_interval,
+        options: parsed.options.clone(),
+    };
+    let backend = DataNodeForecastBackend::from_server(server);
+    let pred = tokio::task::spawn_blocking(move || backend.forecast(&req))
+        .await
+        .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))??;
+    build_tree_forecast_resp(&in_col_names, &times, &cols, pred, parsed)
+}
+
+fn execute_tree_select_forecast_sync(
+    server: &ClientRpcServer,
+    parsed: &ParsedTreeForecast,
+    session: &ClientSession,
+) -> Result<TsExecuteStatementResp> {
+    let inner_sql = format!(
+        "SELECT {} FROM {}",
+        parsed.target_exprs.join(", "),
+        parsed.from_tail
+    );
+    let (in_col_names, blocks) = run_inner_tree_query_sync(server, &inner_sql, session)?;
+    let (times, cols) = extract_merged_series(blocks, &InferenceWindow::All)?;
+    let req = ForecastTvfRequest {
+        model_id: parsed.model_id.clone(),
+        times: times.clone(),
+        columns: cols.clone(),
+        output_length: parsed.output_length,
+        output_start_time: parsed.output_start_time,
+        output_interval: parsed.output_interval,
+        options: parsed.options.clone(),
+    };
+    let started = Instant::now();
+    let pred = execute_forecast_request(server, &req);
+    server
+        .ainode_inference_total
+        .fetch_add(1, Ordering::Relaxed);
+    server.ainode_inference_latency.observe(started.elapsed());
+    build_tree_forecast_resp(&in_col_names, &times, &cols, pred?, parsed)
+}
+
+fn build_tree_forecast_resp(
+    in_col_names: &[String],
+    in_times: &[i64],
+    in_cols: &[(TSDataType, Vec<Option<TsValue>>)],
+    pred: ForecastTvfResponse,
+    parsed: &ParsedTreeForecast,
+) -> Result<TsExecuteStatementResp> {
+    let n_cols = pred.columns.len();
+    let mut out_times = Vec::new();
+    let mut out_cols: Vec<Vec<Option<TsValue>>> = vec![Vec::new(); n_cols];
+
+    if parsed.preserve_input {
+        out_times.extend_from_slice(in_times);
+        for (ci, (_, vals)) in in_cols.iter().enumerate() {
+            if let Some(dst) = out_cols.get_mut(ci) {
+                for v in vals {
+                    let f = match v {
+                        Some(TsValue::Double(x)) => Some(TsValue::Double(*x)),
+                        Some(TsValue::Float(x)) => Some(TsValue::Double(f64::from(*x))),
+                        Some(TsValue::Int32(x)) => Some(TsValue::Double(f64::from(*x))),
+                        Some(TsValue::Int64(x)) => Some(TsValue::Double(*x as f64)),
+                        _ => None,
+                    };
+                    dst.push(f);
+                }
+            }
+        }
+    }
+
+    out_times.extend_from_slice(&pred.times);
+    for (ci, col) in pred.columns.into_iter().enumerate() {
+        if let Some(dst) = out_cols.get_mut(ci) {
+            for v in col {
+                dst.push(v.map(TsValue::Double));
+            }
+        }
+    }
+
+    if let Some(lim) = parsed.limit {
+        out_times.truncate(lim);
+        for col in &mut out_cols {
+            col.truncate(lim);
+        }
+    }
+
+    let col_names: Vec<FastStr> = (0..n_cols)
+        .map(|i| {
+            let base = in_col_names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("s{i}"));
+            FastStr::from(format!("forecast({base})"))
+        })
+        .collect();
+    let type_names: Vec<FastStr> = vec![FastStr::from(TSDataType::Double.as_java_name()); n_cols];
+    let ts_cols: Vec<TsColumn> = out_cols
+        .into_iter()
+        .map(|vals| TsColumn::new(TSDataType::Double, vals))
+        .collect();
+    let blk = TsBlock::new(out_times, ts_cols)?;
+    Ok(TsExecuteStatementResp {
+        status: TsStatus {
+            code: TSStatusCode::SuccessStatus.code(),
+            ..Default::default()
+        },
+        query_id: Some(1),
+        columns: Some(col_names),
+        data_type_list: Some(type_names),
+        ignore_time_stamp: Some(false),
+        query_result: Some(vec![Bytes::from(blk.serialize_to_bytes()?)]),
+        more_data: Some(false),
+        table_model: Some(false),
+        ..Default::default()
+    })
+}
+
+/// Parses `CALL INFERENCE(<model_id>, "<select_sql>" [, window=tail(N)|head(N)|count(N)] [, generateTime=true|false] [, outputLength=N] [, outputInterval=<ms>] [, options='...'])`.
+fn try_parse_call_inference(raw_sql: &str) -> Option<Result<ParsedCallInference>> {
+    let trimmed = raw_sql
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let up = trimmed.to_ascii_uppercase();
+    if !up.starts_with("CALL ") {
+        return None;
+    }
+    let rest = trimmed[4..].trim_start();
+    if !rest.to_ascii_uppercase().starts_with("INFERENCE") {
+        return None;
+    }
+    let after_kw = rest[9..].trim_start();
+    if !after_kw.starts_with('(') || !after_kw.ends_with(')') {
+        return Some(Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            "expected `CALL INFERENCE(<model_id>, \"<select_sql>\" [, ...])`",
+        )));
+    }
+    let inner = &after_kw[1..after_kw.len() - 1];
+    let parts = split_top_level_args(inner);
+    if parts.len() < 2 {
+        return Some(Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            "CALL INFERENCE requires at least `<model_id>` and `<select_sql>`",
+        )));
+    }
+    let model_id = unquote_ident_or_str(parts[0].trim());
+    let select_sql = unquote_ident_or_str(parts[1].trim());
+    if model_id.is_empty() || select_sql.is_empty() {
+        return Some(Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            "CALL INFERENCE model_id and select_sql cannot be empty",
+        )));
+    }
+
+    let mut window = InferenceWindow::All;
+    let mut generate_time = false;
+    let mut output_length = 96usize;
+    let mut output_interval = None;
+    let mut options = BTreeMap::new();
+
+    for opt in &parts[2..] {
+        let Some((k, v)) = opt.split_once('=') else {
+            return Some(Err(IoTDBError::status(
+                TSStatusCode::SqlParseError,
+                format!("invalid CALL INFERENCE option '{opt}', expected key=value"),
+            )));
+        };
+        let key = unquote_ident_or_str(k.trim()).to_ascii_lowercase();
+        let val = v.trim();
+        let val_unq = unquote_ident_or_str(val);
+        match key.as_str() {
+            "window" => {
+                let vu = val_unq.to_ascii_lowercase();
+                if let Some(n_str) = vu.strip_prefix("tail(").and_then(|s| s.strip_suffix(')')) {
+                    let n = match n_str.trim().parse::<usize>() {
+                        Ok(v) if v > 0 => v,
+                        _ => {
+                            return Some(Err(IoTDBError::status(
+                                TSStatusCode::IllegalParameter,
+                                format!("invalid tail window '{val}'"),
+                            )));
+                        }
+                    };
+                    window = InferenceWindow::Tail(n);
+                } else if let Some(n_str) = vu
+                    .strip_prefix("head(")
+                    .or_else(|| vu.strip_prefix("count("))
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    let n = match n_str.trim().parse::<usize>() {
+                        Ok(v) if v > 0 => v,
+                        _ => {
+                            return Some(Err(IoTDBError::status(
+                                TSStatusCode::IllegalParameter,
+                                format!("invalid head/count window '{val}'"),
+                            )));
+                        }
+                    };
+                    window = InferenceWindow::Head(n);
+                } else {
+                    return Some(Err(IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!("unsupported CALL INFERENCE window '{val}' (use tail(N)/head(N)/count(N))"),
+                    )));
+                }
+            }
+            "generatetime" | "generate_time" => {
+                generate_time = val_unq.eq_ignore_ascii_case("true");
+            }
+            "outputlength" | "output_length" => match val_unq.parse::<usize>() {
+                Ok(n) if n > 0 => output_length = n,
+                _ => {
+                    return Some(Err(IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!("invalid outputLength '{val}'"),
+                    )));
+                }
+            },
+            "outputinterval" | "output_interval" => match parse_duration_ms(&val_unq) {
+                Ok(ms) if ms > 0 => output_interval = Some(ms),
+                _ => {
+                    return Some(Err(IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!("invalid outputInterval '{val}'"),
+                    )));
+                }
+            },
+            "options" | "model_options" => {
+                for pair in val_unq.split(',') {
+                    if let Some((pk, pv)) = pair.split_once('=') {
+                        if !pk.trim().is_empty() {
+                            options.insert(pk.trim().to_string(), pv.trim().to_string());
+                        }
+                    }
+                }
+            }
+            "timeout" => {}
+            other => {
+                options.insert(other.to_string(), val_unq);
+            }
+        }
+    }
+
+    Some(Ok(ParsedCallInference {
+        model_id,
+        select_sql,
+        window,
+        generate_time,
+        output_length,
+        output_interval,
+        options,
+    }))
+}
+
+/// Parses Tree `SELECT forecast(s1 [, s2, ...], 'MODEL_ID'='...', ...) FROM <path> [WHERE ...] [ORDER BY ...] [LIMIT N]`.
+fn try_parse_tree_select_forecast(raw_sql: &str) -> Option<Result<ParsedTreeForecast>> {
+    let trimmed = raw_sql
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let up = trimmed.to_ascii_uppercase();
+    if !up.starts_with("SELECT ") {
+        return None;
+    }
+    let after_sel = trimmed[7..].trim_start();
+    if !after_sel.to_ascii_uppercase().starts_with("FORECAST") {
+        return None;
+    }
+    let after_fn = after_sel[8..].trim_start();
+    if !after_fn.starts_with('(') {
+        return None;
+    }
+    let close_idx = find_matching_paren_idx(after_fn)?;
+    let args_inner = &after_fn[1..close_idx];
+    let rest = after_fn[close_idx + 1..].trim();
+
+    // Locate `FROM ` after optional `AS alias`.
+    let rest_up = rest.to_ascii_uppercase();
+    let from_pos = if rest_up.starts_with("FROM ") {
+        0
+    } else if let Some(idx) = rest_up.find(" FROM ") {
+        idx + 1
+    } else {
+        return Some(Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            "SELECT forecast(...) requires a FROM clause",
+        )));
+    };
+    let mut from_tail = rest[from_pos + 5..].trim().to_string();
+
+    // Extract optional trailing `LIMIT N` so the inner query still fetches full history for forecast.
+    let mut limit = None;
+    let ft_up = from_tail.to_ascii_uppercase();
+    if let Some(lim_pos) = ft_up.rfind(" LIMIT ") {
+        let lim_str = from_tail[lim_pos + 7..].trim();
+        if let Ok(n) = lim_str.parse::<usize>() {
+            limit = Some(n);
+            from_tail = from_tail[..lim_pos].trim().to_string();
+        }
+    }
+
+    let args = split_top_level_args(args_inner);
+    let mut target_exprs = Vec::new();
+    let mut model_id: Option<String> = None;
+    let mut output_length = 96usize;
+    let mut output_start_time = None;
+    let mut output_interval = None;
+    let mut preserve_input = false;
+    let mut options = BTreeMap::new();
+
+    for arg in args {
+        let a = arg.trim();
+        if a.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = split_top_level_eq(a) {
+            let key = unquote_ident_or_str(k.trim()).to_ascii_uppercase();
+            let val = unquote_ident_or_str(v.trim());
+            match key.as_str() {
+                "MODEL_ID" => model_id = Some(val),
+                "OUTPUT_LENGTH" => match val.parse::<usize>() {
+                    Ok(n) if n > 0 => output_length = n,
+                    _ => {
+                        return Some(Err(IoTDBError::status(
+                            TSStatusCode::IllegalParameter,
+                            format!("invalid OUTPUT_LENGTH '{val}'"),
+                        )));
+                    }
+                },
+                "OUTPUT_START_TIME" => match val.parse::<i64>() {
+                    Ok(t) => output_start_time = Some(t),
+                    Err(_) => {
+                        return Some(Err(IoTDBError::status(
+                            TSStatusCode::IllegalParameter,
+                            format!("invalid OUTPUT_START_TIME '{val}'"),
+                        )));
+                    }
+                },
+                "OUTPUT_INTERVAL" => match parse_duration_ms(&val) {
+                    Ok(ms) if ms > 0 => output_interval = Some(ms),
+                    _ => {
+                        return Some(Err(IoTDBError::status(
+                            TSStatusCode::IllegalParameter,
+                            format!("invalid OUTPUT_INTERVAL '{val}'"),
+                        )));
+                    }
+                },
+                "PRESERVE_INPUT" | "KEEP_INPUT" => {
+                    preserve_input = val.eq_ignore_ascii_case("true");
+                }
+                "MODEL_OPTIONS" | "OPTIONS" => {
+                    for pair in val.split(',') {
+                        if let Some((pk, pv)) = pair.split_once('=') {
+                            if !pk.trim().is_empty() {
+                                options.insert(pk.trim().to_string(), pv.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    options.insert(key.to_ascii_lowercase(), val);
+                }
+            }
+        } else {
+            target_exprs.push(a.to_string());
+        }
+    }
+
+    if target_exprs.is_empty() {
+        return Some(Err(IoTDBError::status(
+            TSStatusCode::SemanticError,
+            "SELECT forecast(...) requires at least one target measurement column",
+        )));
+    }
+    let Some(model_id) = model_id.filter(|s| !s.is_empty()) else {
+        return Some(Err(IoTDBError::status(
+            TSStatusCode::SemanticError,
+            "SELECT forecast(...) requires `'MODEL_ID'='...'` parameter",
+        )));
+    };
+
+    Some(Ok(ParsedTreeForecast {
+        target_exprs,
+        from_tail,
+        limit,
+        model_id,
+        output_length,
+        output_start_time,
+        output_interval,
+        preserve_input,
+        options,
+    }))
+}
+
+fn find_matching_paren_idx(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            continue;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(s[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        out.push(s[start..].to_string());
+    }
+    out
+}
+
+fn split_top_level_eq(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            continue;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => return Some((&s[..i], &s[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unquote_ident_or_str(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('`') && t.ends_with('`')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
 }

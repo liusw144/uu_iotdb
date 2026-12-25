@@ -18,11 +18,12 @@ use tsfile::reader::TsValue;
 
 use crate::ainode_ops::{
     try_execute_ainode_sql_async, try_execute_standalone_show_cluster_with_ainode,
+    try_execute_tree_inference_or_forecast_async,
 };
 use crate::auth::TablePrivilege;
 use crate::catalog::normalize_ident;
 use crate::cluster::execute_tree_insert_tablet_local;
-use crate::executor::execute_statement_with_auth;
+use crate::executor::execute_statement_with_forecast_backend;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::tree_executor::execute_tree_statement;
@@ -611,6 +612,44 @@ impl RestServer {
                 iso_time,
             );
         }
+        let tree_sess = ClientSession {
+            session_id: 0,
+            username: username.to_string(),
+            zone_id: zone_id.to_string(),
+            database: None,
+            sql_dialect: SqlDialect::Tree,
+            statement_ids: Default::default(),
+        };
+        if let Some(resp) =
+            try_execute_tree_inference_or_forecast_async(&self.server, sql, &tree_sess).await
+        {
+            let msg = resp
+                .status
+                .message
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "OK".to_string());
+            let cols: Vec<String> = resp
+                .columns
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.to_string())
+                .collect();
+            let frames: Vec<Vec<u8>> = resp
+                .query_result
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.to_vec())
+                .collect();
+            return Self::render_tree_frames_resp(
+                resp.status.code,
+                &msg,
+                cols,
+                resp.ignore_time_stamp.unwrap_or(false),
+                frames,
+                offset_secs,
+                iso_time,
+            );
+        }
         let cluster_rt = self.server.cluster.read().clone();
         if let Some(rt) = cluster_rt {
             if !sql
@@ -1158,7 +1197,7 @@ impl RestServer {
                         SqlDialect::Table,
                         req.database.clone(),
                     );
-                    let r = execute_statement_with_auth(
+                    let r = execute_statement_with_forecast_backend(
                         &req.sql,
                         session_id,
                         1,
@@ -1167,6 +1206,7 @@ impl RestServer {
                         &self.server.storage,
                         Some(&self.server.auth),
                         Some(&self.server.audit),
+                        Some(self.server.forecast_backend()),
                     );
                     let _ = self.server.sessions.close_session(session_id);
                     r
@@ -1193,7 +1233,7 @@ impl RestServer {
                     .sessions
                     .request_statement_id(session_id)
                     .unwrap_or(1);
-                let resp = execute_statement_with_auth(
+                let resp = execute_statement_with_forecast_backend(
                     &req.sql,
                     session_id,
                     stmt_id,
@@ -1202,6 +1242,7 @@ impl RestServer {
                     &self.server.storage,
                     Some(&self.server.auth),
                     Some(&self.server.audit),
+                    Some(self.server.forecast_backend()),
                 );
                 let _ = self.server.sessions.close_session(session_id);
                 resp

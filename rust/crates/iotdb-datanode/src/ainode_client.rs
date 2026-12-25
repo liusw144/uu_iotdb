@@ -474,13 +474,15 @@ impl ThriftAINodeClient {
         seq: i32,
         req: &Req,
     ) -> Result<Bytes> {
+        // Upstream `ainode.thrift` declares all single-argument RPCs without explicit field IDs
+        // (e.g. `forecast(TForecastReq req)`), so Apache Thrift assigns wire field ID `-1`.
         let mut buf = BytesMut::new();
         match self.config.protocol {
             AINodeWireProtocol::Binary => {
                 let mut oprot = TBinaryProtocol::new(&mut buf, true);
                 write_call_header(&mut oprot, method, seq)?;
                 oprot
-                    .write_field_begin(TType::Struct, 1)
+                    .write_field_begin(TType::Struct, -1)
                     .map_err(thrift_err)?;
                 req.encode(&mut oprot).map_err(thrift_err)?;
                 oprot.write_field_end().map_err(thrift_err)?;
@@ -492,7 +494,7 @@ impl ThriftAINodeClient {
                 let mut oprot = TCompactOutputProtocol::new(&mut buf, true);
                 write_call_header(&mut oprot, method, seq)?;
                 oprot
-                    .write_field_begin(TType::Struct, 1)
+                    .write_field_begin(TType::Struct, -1)
                     .map_err(thrift_err)?;
                 req.encode(&mut oprot).map_err(thrift_err)?;
                 oprot.write_field_end().map_err(thrift_err)?;

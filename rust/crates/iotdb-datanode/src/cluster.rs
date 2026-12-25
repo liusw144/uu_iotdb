@@ -47,7 +47,7 @@ use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
 use crate::auth::SystemPrivilege;
-use crate::executor::execute_statement_with_auth;
+use crate::executor::execute_statement_with_forecast_backend;
 use crate::prepared::bind_prepared_sql;
 use crate::region_migrate::{
     cleanup_migrated_region_local, load_region_snapshot_local, parse_cluster_ops_sql,
@@ -878,7 +878,7 @@ fn execute_local_internal_command(
                 database,
             );
             let stmt_id = server.sessions.request_statement_id(sid).unwrap_or(1);
-            let resp = execute_statement_with_auth(
+            let resp = execute_statement_with_forecast_backend(
                 &sql,
                 sid,
                 stmt_id,
@@ -887,6 +887,7 @@ fn execute_local_internal_command(
                 &server.storage,
                 Some(&server.auth),
                 Some(&server.audit),
+                Some(server.forecast_backend()),
             );
             let _ = server.sessions.close_session(sid);
             InternalRpcResponse::from_ts_execute_resp(resp)
@@ -4296,7 +4297,7 @@ impl ClusterRuntime {
         let sql_owned = sql.to_string();
         let user_owned = username.to_string();
         tokio::task::spawn_blocking(move || match caller_session_id {
-            Some(sid) => execute_statement_with_auth(
+            Some(sid) => execute_statement_with_forecast_backend(
                 &sql_owned,
                 sid,
                 stmt_id,
@@ -4305,6 +4306,7 @@ impl ClusterRuntime {
                 &srv.storage,
                 Some(&srv.auth),
                 Some(&srv.audit),
+                Some(srv.forecast_backend()),
             ),
             None => {
                 let sid = srv.sessions.create_authenticated_session(
@@ -4314,7 +4316,7 @@ impl ClusterRuntime {
                     session_db,
                 );
                 let sid_stmt = srv.sessions.request_statement_id(sid).unwrap_or(stmt_id);
-                let resp = execute_statement_with_auth(
+                let resp = execute_statement_with_forecast_backend(
                     &sql_owned,
                     sid,
                     sid_stmt,
@@ -4323,6 +4325,7 @@ impl ClusterRuntime {
                     &srv.storage,
                     Some(&srv.auth),
                     Some(&srv.audit),
+                    Some(srv.forecast_backend()),
                 );
                 let _ = srv.sessions.close_session(sid);
                 resp

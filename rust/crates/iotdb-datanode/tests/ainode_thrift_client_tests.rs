@@ -168,7 +168,7 @@ fn read_arg_struct<I: TInputProtocol, Req: Message + Default>(iprot: &mut I) -> 
         if f.field_type == TType::Stop {
             break;
         }
-        if f.id == Some(1) {
+        if f.id == Some(-1) {
             req = Req::decode(iprot).unwrap();
         } else {
             iprot.skip(f.field_type).unwrap();

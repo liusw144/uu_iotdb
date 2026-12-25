@@ -36,6 +36,6 @@ pub use tree::operators::{
 };
 pub use tree::planner::{execute_tree_query_sql, MapTreeDataSource, TreeDataSource, TreeQueryPlan};
 pub use tvf::{
-    parse_duration_ms, resolve_and_rewrite_tvfs, TvfArg, TvfArgs, TvfExecConfig, TvfHandler,
-    TvfRegistry,
+    parse_duration_ms, resolve_and_rewrite_tvfs, ForecastBackend, ForecastTvfRequest,
+    ForecastTvfResponse, TvfArg, TvfArgs, TvfExecConfig, TvfHandler, TvfRegistry,
 };

@@ -206,7 +206,7 @@ fn spawn_mock_ainode_heartbeat_server(
                         if f.field_type == TType::Stop {
                             break;
                         }
-                        if f.id == Some(1) {
+                        if matches!(f.id, Some(-1) | Some(1)) {
                             if let Ok(req) = TaiHeartbeatReq::decode(&mut iprot) {
                                 ts = req.heartbeat_timestamp;
                             }

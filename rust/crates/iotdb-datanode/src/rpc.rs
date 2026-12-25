@@ -45,12 +45,13 @@ use tracing::{debug, info, warn};
 
 use crate::ainode_ops::{
     try_execute_ainode_sql_async, try_execute_ainode_sql_sync,
-    try_execute_standalone_show_cluster_with_ainode, LocalAINodeRegistry,
+    try_execute_standalone_show_cluster_with_ainode, try_execute_tree_inference_or_forecast_async,
+    try_execute_tree_inference_or_forecast_sync, DataNodeForecastBackend, LocalAINodeRegistry,
 };
 use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege, TreePrivilege};
 use crate::catalog::{normalize_ident, Catalog};
 use crate::cluster::{encode_thrift_msg, ClusterRuntime};
-use crate::executor::execute_statement_with_auth;
+use crate::executor::execute_statement_with_forecast_backend;
 use crate::guard::{
     reload_runtime_configuration, AuditLogger, DiskWatermarkMonitor, MemoryManager,
 };
@@ -197,6 +198,12 @@ impl ClientRpcServer {
     /// Configures an explicit standalone `--ainode-endpoint <host:port>` for direct AINode RPCs.
     pub fn set_ainode_endpoint(&self, endpoint: Option<String>) {
         *self.ainode_endpoint.write() = endpoint;
+    }
+
+    /// Builds a [`iotdb_query::ForecastBackend`] bound to this DataNode's active AINode endpoint
+    /// (or pure-Rust statistical fallback) and Prometheus inference metrics.
+    pub fn forecast_backend(&self) -> Arc<dyn iotdb_query::ForecastBackend> {
+        Arc::new(DataNodeForecastBackend::from_server(self))
     }
 
     /// Resolves the active AINode endpoint (explicit `--ainode-endpoint` if set, otherwise the
@@ -858,6 +865,25 @@ impl ClientRpcServer {
                 .unwrap_or(sc_resp);
         }
 
+        if let Some(ref sess) = session {
+            if sess.sql_dialect == SqlDialect::Tree {
+                if let Some(mut inf_resp) =
+                    try_execute_tree_inference_or_forecast_async(self, &req.statement, sess).await
+                {
+                    return self
+                        .finalize_execute_statement_resp(
+                            req.session_id,
+                            &username,
+                            &req.statement,
+                            req.fetch_size,
+                            started,
+                            &mut inf_resp,
+                        )
+                        .unwrap_or(inf_resp);
+                }
+            }
+        }
+
         let cluster_rt = self.cluster.read().clone();
         let mut resp = if let Some(rt) = cluster_rt {
             if let Some(ref sess) = session {
@@ -889,7 +915,7 @@ impl ClientRpcServer {
                     .await
                 }
             } else {
-                execute_statement_with_auth(
+                execute_statement_with_forecast_backend(
                     &req.statement,
                     req.session_id,
                     req.statement_id,
@@ -898,6 +924,7 @@ impl ClientRpcServer {
                     &self.storage,
                     Some(&self.auth),
                     Some(&self.audit),
+                    Some(self.forecast_backend()),
                 )
             }
         } else {
@@ -1054,15 +1081,21 @@ impl ClientRpcServer {
 
         let mut resp = if let Some(ref sess) = session {
             if sess.sql_dialect == SqlDialect::Tree {
-                let r = execute_tree_statement(
-                    &req.statement,
-                    sess,
-                    &self.auth,
-                    &self.tree_schema,
-                    &self.storage,
-                    &self.tree_write_config,
-                    &self.tree_last_cache,
-                );
+                let r = if let Some(inf_resp) =
+                    try_execute_tree_inference_or_forecast_sync(self, &req.statement, sess)
+                {
+                    inf_resp
+                } else {
+                    execute_tree_statement(
+                        &req.statement,
+                        sess,
+                        &self.auth,
+                        &self.tree_schema,
+                        &self.storage,
+                        &self.tree_write_config,
+                        &self.tree_last_cache,
+                    )
+                };
                 if upper.starts_with("SET SYSTEM")
                     || upper.starts_with("FLUSH")
                     || upper.starts_with("CREATE USER")
@@ -1076,7 +1109,7 @@ impl ClientRpcServer {
                 }
                 r
             } else {
-                execute_statement_with_auth(
+                execute_statement_with_forecast_backend(
                     &req.statement,
                     req.session_id,
                     req.statement_id,
@@ -1085,10 +1118,11 @@ impl ClientRpcServer {
                     &self.storage,
                     Some(&self.auth),
                     Some(&self.audit),
+                    Some(self.forecast_backend()),
                 )
             }
         } else {
-            execute_statement_with_auth(
+            execute_statement_with_forecast_backend(
                 &req.statement,
                 req.session_id,
                 req.statement_id,
@@ -1097,6 +1131,7 @@ impl ClientRpcServer {
                 &self.storage,
                 Some(&self.auth),
                 Some(&self.audit),
+                Some(self.forecast_backend()),
             )
         };
 
