@@ -286,6 +286,25 @@ impl SubscriptionBroker {
         Ok(events)
     }
 
+    /// Returns the highest persisted `commit_index` across all topic logs and consumer group
+    /// committed offsets, so a restarted DataNode can assign strictly monotonic indices.
+    pub fn max_commit_index(&self) -> u64 {
+        let guard = self.state.read();
+        let log_max = guard
+            .topic_logs
+            .values()
+            .flat_map(|log| log.iter().map(PipeEvent::commit_index))
+            .max()
+            .unwrap_or(0);
+        let group_max = guard
+            .groups
+            .values()
+            .flat_map(|g| g.committed_offsets.values().copied())
+            .max()
+            .unwrap_or(0);
+        log_max.max(group_max)
+    }
+
     /// Commits consumption progress for `group_id` on `topic_name`.
     pub fn commit(&self, group_id: &str, topic_name: &str, commit_index: u64) -> Result<()> {
         let mut guard = self.state.write();

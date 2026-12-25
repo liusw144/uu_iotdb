@@ -27,6 +27,7 @@ use crate::executor::execute_statement_with_forecast_backend;
 use crate::pipe_runtime::try_execute_pipe_sql;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
+use crate::subscription_runtime::try_execute_subscription_sql;
 use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::execute_tree_ddl_or_insert_sql;
 use crate::tsblock::TsBlock;
@@ -457,6 +458,7 @@ impl RestServer {
             .or_else(|| {
                 try_execute_pipe_sql(&self.server, Some(&self.server), &req.sql, username, false)
             })
+            .or_else(|| try_execute_subscription_sql(&self.server, &req.sql, username, false))
         {
             let msg = resp
                 .status
@@ -563,6 +565,7 @@ impl RestServer {
             .or_else(|| {
                 try_execute_pipe_sql(&self.server, Some(&self.server), sql, username, false)
             })
+            .or_else(|| try_execute_subscription_sql(&self.server, sql, username, false))
         {
             let msg = resp
                 .status
@@ -1188,6 +1191,7 @@ impl RestServer {
             ai_resp
         } else if let Some(pipe_resp) =
             try_execute_pipe_sql(&self.server, Some(&self.server), &req.sql, username, true)
+                .or_else(|| try_execute_subscription_sql(&self.server, &req.sql, username, true))
         {
             pipe_resp
         } else if let Some(sc_resp) =

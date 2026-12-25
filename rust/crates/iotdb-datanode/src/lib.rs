@@ -20,6 +20,7 @@ pub mod rest;
 pub mod rpc;
 pub mod session;
 pub mod storage_engine;
+pub mod subscription_runtime;
 pub mod template_view;
 pub mod tls;
 pub mod tree_executor;
@@ -83,6 +84,11 @@ pub use session::{
     MAX_PREPARED_STATEMENTS_PER_SESSION,
 };
 pub use storage_engine::{DiskUsageEntry, SpaceQuotaRule, StorageEngine};
+pub use subscription_runtime::{
+    handle_pipe_subscribe, parse_subscription_sql, try_execute_subscription_sql,
+    PipeSubscribeRequestType, SubscribeCommitBody, SubscribeHandshakeBody, SubscribePollBody,
+    SubscribeTopicsBody, SubscriptionDeliveryEnvelope, SubscriptionRuntime, SubscriptionSqlCommand,
+};
 pub use tls::{build_tls_acceptor, build_tls_connector, TlsServerConfig};
 pub use tree_executor::execute_tree_statement;
 pub use tree_write::{

@@ -135,6 +135,7 @@ pub struct HubWriteEvent {
 /// Lock-free-checked realtime write event hub shared by Pipe collectors and Subscriptions.
 pub struct PipeEventHub {
     active_listeners: AtomicU64,
+    subscription_listeners: AtomicU64,
     next_commit_index: AtomicU64,
     inner: Mutex<HubRing>,
 }
@@ -155,6 +156,7 @@ impl PipeEventHub {
     pub fn new() -> Self {
         Self {
             active_listeners: AtomicU64::new(0),
+            subscription_listeners: AtomicU64::new(0),
             next_commit_index: AtomicU64::new(1),
             inner: Mutex::new(HubRing::default()),
         }
@@ -164,9 +166,14 @@ impl PipeEventHub {
         self.active_listeners.store(count, Ordering::Relaxed);
     }
 
+    pub fn set_subscription_listener_count(&self, count: u64) {
+        self.subscription_listeners.store(count, Ordering::Relaxed);
+    }
+
     #[inline]
     pub fn has_listeners(&self) -> bool {
         self.active_listeners.load(Ordering::Relaxed) > 0
+            || self.subscription_listeners.load(Ordering::Relaxed) > 0
     }
 
     pub fn latest_commit_index(&self) -> u64 {

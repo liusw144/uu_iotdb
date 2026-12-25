@@ -13,16 +13,17 @@ use iotdb_common::{PartialPath, TSStatusCode, IOTDB_VERSION};
 use iotdb_query::TreeLastCache;
 use iotdb_schema::{decode_client_serialized_template, MeasurementSpec, SchemaRegion};
 use iotdb_thrift::client::{
-    ServerProperties, TCreateTimeseriesUsingSchemaTemplateReq, TPipeTransferReq, TPipeTransferResp,
-    TSyncTransportMetaInfo, TsAggregationQueryReq, TsAppendSchemaTemplateReq,
-    TsBackupConfigurationResp, TsCloseOperationReq, TsCloseSessionReq, TsConnectionInfo,
-    TsConnectionInfoResp, TsConnectionType, TsCreateAlignedTimeseriesReq,
-    TsCreateMultiTimeseriesReq, TsCreateSchemaTemplateReq, TsCreateTimeseriesReq,
-    TsDeallocatePreparedReq, TsDeleteDataReq, TsDropSchemaTemplateReq, TsExecuteBatchStatementReq,
-    TsExecutePreparedReq, TsExecuteStatementReq, TsExecuteStatementResp,
-    TsFastLastDataQueryForOneDeviceReq, TsFastLastDataQueryForOnePrefixPathReq, TsFetchMetadataReq,
-    TsFetchMetadataResp, TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp,
-    TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
+    ServerProperties, TCreateTimeseriesUsingSchemaTemplateReq, TPipeSubscribeReq,
+    TPipeSubscribeResp, TPipeTransferReq, TPipeTransferResp, TSyncTransportMetaInfo,
+    TsAggregationQueryReq, TsAppendSchemaTemplateReq, TsBackupConfigurationResp,
+    TsCloseOperationReq, TsCloseSessionReq, TsConnectionInfo, TsConnectionInfoResp,
+    TsConnectionType, TsCreateAlignedTimeseriesReq, TsCreateMultiTimeseriesReq,
+    TsCreateSchemaTemplateReq, TsCreateTimeseriesReq, TsDeallocatePreparedReq, TsDeleteDataReq,
+    TsDropSchemaTemplateReq, TsExecuteBatchStatementReq, TsExecutePreparedReq,
+    TsExecuteStatementReq, TsExecuteStatementResp, TsFastLastDataQueryForOneDeviceReq,
+    TsFastLastDataQueryForOnePrefixPathReq, TsFetchMetadataReq, TsFetchMetadataResp,
+    TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp, TsInsertRecordReq,
+    TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
     TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
     TsInsertTabletsReq, TsLastDataQueryReq, TsOpenSessionReq, TsOpenSessionResp, TsPrepareReq,
     TsPrepareResp, TsProtocolVersion, TsPruneSchemaTemplateReq, TsQueryTemplateReq,
@@ -65,6 +66,9 @@ use crate::prepared::{bind_prepared_sql, decode_prepared_parameters, prepare_sql
 use crate::query_manager::QueryManager;
 use crate::session::{ClientSession, SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
+use crate::subscription_runtime::{
+    handle_pipe_subscribe, try_execute_subscription_sql, SubscriptionRuntime,
+};
 use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::{
     execute_tree_create_aligned_timeseries, execute_tree_create_multi_timeseries,
@@ -109,6 +113,7 @@ pub struct ClientRpcServer {
     pub ainode_endpoint: RwLock<Option<String>>,
     pub local_ainode: Arc<LocalAINodeRegistry>,
     pub pipe_runtime: Arc<PipeRuntime>,
+    pub subscription_runtime: Arc<SubscriptionRuntime>,
     pub active_connections: Arc<AtomicU64>,
     pub cluster: RwLock<Option<Arc<ClusterRuntime>>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
@@ -173,6 +178,10 @@ impl ClientRpcServer {
             root,
             Arc::clone(&storage.pipe_hub),
         )?);
+        let subscription_runtime = Arc::new(SubscriptionRuntime::open_with_hub(
+            root,
+            Arc::clone(&storage.pipe_hub),
+        )?);
         let tree_schema = SchemaRegion::open(root.join("system").join("schema").join("tree"))?;
         let auth = Arc::new(Authorizer::open(root.join("system").join("users"))?);
         let audit = AuditLogger::open(root.join("system").join("audit.log"))?;
@@ -199,6 +208,7 @@ impl ClientRpcServer {
             ainode_endpoint: RwLock::new(None),
             local_ainode: Arc::new(LocalAINodeRegistry::open(root)),
             pipe_runtime,
+            subscription_runtime,
             active_connections: Arc::new(AtomicU64::new(0)),
             cluster: RwLock::new(None),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
@@ -564,6 +574,9 @@ impl ClientRpcServer {
             DecodedRpcCall::SendFile { meta, buff } => {
                 RpcReply::Status(handle_send_file(self, meta, buff))
             }
+            DecodedRpcCall::PipeSubscribe(req) => {
+                RpcReply::PipeSubscribe(handle_pipe_subscribe(self, req))
+            }
             DecodedRpcCall::Unknown(name) => {
                 warn!("unimplemented RPC method: {name}");
                 RpcReply::AppException(format!("Unknown or unimplemented method: {name}"))
@@ -875,7 +888,9 @@ impl ClientRpcServer {
             &req.statement,
             &username,
             is_table_dialect,
-        ) {
+        )
+        .or_else(|| try_execute_subscription_sql(self, &req.statement, &username, is_table_dialect))
+        {
             return self
                 .finalize_execute_statement_resp(
                     req.session_id,
@@ -1070,7 +1085,9 @@ impl ClientRpcServer {
                 .unwrap_or(ai_resp);
         }
         if let Some(mut pipe_resp) =
-            try_execute_pipe_sql(self, None, &req.statement, &username, is_table_dialect)
+            try_execute_pipe_sql(self, None, &req.statement, &username, is_table_dialect).or_else(
+                || try_execute_subscription_sql(self, &req.statement, &username, is_table_dialect),
+            )
         {
             return self
                 .finalize_execute_statement_resp(
@@ -3003,6 +3020,7 @@ enum DecodedRpcCall {
         meta: TSyncTransportMetaInfo,
         buff: Bytes,
     },
+    PipeSubscribe(TPipeSubscribeReq),
     Unknown(String),
 }
 
@@ -3020,6 +3038,7 @@ enum RpcReply {
     Prepare(TsPrepareResp),
     QueryTemplate(TsQueryTemplateResp),
     PipeTransfer(TPipeTransferResp),
+    PipeSubscribe(TPipeSubscribeResp),
     AppException(String),
 }
 
@@ -3163,6 +3182,7 @@ fn decode_rpc_call_sync<I: TInputProtocol>(
             let (meta, buff) = read_send_file_args(iprot)?;
             DecodedRpcCall::SendFile { meta, buff }
         }
+        "pipeSubscribe" => DecodedRpcCall::PipeSubscribe(read_pipe_subscribe_arg(iprot)?),
         other => {
             skip_args_struct(iprot)?;
             DecodedRpcCall::Unknown(other.to_string())
@@ -3234,6 +3254,25 @@ fn read_send_file_args<I: TInputProtocol>(
     Ok((meta, buff))
 }
 
+fn read_pipe_subscribe_arg<I: TInputProtocol>(iprot: &mut I) -> anyhow::Result<TPipeSubscribeReq> {
+    iprot.read_struct_begin()?;
+    let mut val = TPipeSubscribeReq::default();
+    loop {
+        let f = iprot.read_field_begin()?;
+        if f.field_type == TType::Stop {
+            break;
+        }
+        if matches!(f.id, Some(-1) | Some(1)) {
+            val = TPipeSubscribeReq::decode(iprot)?;
+        } else {
+            iprot.skip(f.field_type)?;
+        }
+        iprot.read_field_end()?;
+    }
+    iprot.read_struct_end()?;
+    Ok(val)
+}
+
 fn encode_rpc_reply<O: TOutputProtocol>(
     oprot: &mut O,
     method: &str,
@@ -3254,6 +3293,7 @@ fn encode_rpc_reply<O: TOutputProtocol>(
         RpcReply::Prepare(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::QueryTemplate(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::PipeTransfer(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::PipeSubscribe(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::AppException(msg) => write_application_exception(oprot, method, seq_id, msg),
     }
 }
