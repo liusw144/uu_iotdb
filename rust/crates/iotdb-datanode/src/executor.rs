@@ -35,6 +35,7 @@ use crate::catalog::{
     normalize_ident, Catalog, ColumnCategory, ColumnSchema, TableMeta, INFORMATION_SCHEMA_DB,
 };
 use crate::guard::AuditLogger;
+use crate::prepared::{bind_prepared_sql, prepare_sql_template};
 use crate::session::{ClientSession, SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tsblock::{TsBlock, TsColumn};
@@ -97,6 +98,7 @@ pub fn execute_statement_with_auth(
         catalog,
         storage,
         auth,
+        audit,
         is_table,
     ) {
         Ok(resp) => {
@@ -142,6 +144,7 @@ fn exec_ast(
     catalog: &Catalog,
     storage: &StorageEngine,
     auth: Option<&Authorizer>,
+    audit: Option<&AuditLogger>,
     is_table: bool,
 ) -> Result<TsExecuteStatementResp> {
     let user = session.username.as_str();
@@ -154,6 +157,42 @@ fn exec_ast(
                 )
             })?;
             execute_table_auth_stmt(auth_stmt, session, statement_id, authorizer, is_table)
+        }
+        Statement::Prepare { name, sql } => {
+            let param_count = prepare_sql_template(&sql)?;
+            sessions.register_prepared_statement(session.session_id, &name, sql, param_count)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        Statement::ExecutePrepared { name, parameters } => {
+            let entry = sessions.get_prepared_statement(session.session_id, &name)?;
+            let bound_sql = bind_prepared_sql(&entry.sql, &parameters)?;
+            Ok(execute_statement_with_auth(
+                &bound_sql,
+                session.session_id,
+                statement_id,
+                sessions,
+                catalog,
+                storage,
+                auth,
+                audit,
+            ))
+        }
+        Statement::ExecuteImmediate { sql, parameters } => {
+            let bound_sql = bind_prepared_sql(&sql, &parameters)?;
+            Ok(execute_statement_with_auth(
+                &bound_sql,
+                session.session_id,
+                statement_id,
+                sessions,
+                catalog,
+                storage,
+                auth,
+                audit,
+            ))
+        }
+        Statement::DeallocatePrepare { name } => {
+            sessions.deallocate_prepared_statement(session.session_id, &name)?;
+            Ok(ok_ddl_resp(is_table))
         }
         Statement::ShowVersion => build_query_resp(
             statement_id,

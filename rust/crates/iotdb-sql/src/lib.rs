@@ -8,7 +8,8 @@ pub mod tree;
 
 pub use ast::{
     AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
-    AuthHolderType, ColumnDefinition, QualifiedName, Statement, TableAuthStatement,
+    AuthHolderType, ColumnDefinition, PreparedLiteral, QualifiedName, Statement,
+    TableAuthStatement,
 };
 pub use parser::{parse_sql, IoTDBDialect};
 pub use tree::{

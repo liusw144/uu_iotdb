@@ -152,10 +152,36 @@ pub enum TableAuthStatement {
     },
 }
 
+/// Typed parameter literal supplied to `EXECUTE <name> USING ...` or `EXECUTE IMMEDIATE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreparedLiteral {
+    Null,
+    Bool(bool),
+    Int64(i64),
+    Float64(f64),
+    String(String),
+    Blob(Vec<u8>),
+}
+
 /// Top-level IoTDB 2.0.12 table-model SQL AST.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     Auth(TableAuthStatement),
+    Prepare {
+        name: String,
+        sql: String,
+    },
+    ExecutePrepared {
+        name: String,
+        parameters: Vec<PreparedLiteral>,
+    },
+    ExecuteImmediate {
+        sql: String,
+        parameters: Vec<PreparedLiteral>,
+    },
+    DeallocatePrepare {
+        name: String,
+    },
     CreateDB {
         name: String,
         if_not_exists: bool,

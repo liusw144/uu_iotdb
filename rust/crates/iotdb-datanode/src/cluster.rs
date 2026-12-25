@@ -41,6 +41,7 @@ use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
 use crate::executor::execute_statement_with_auth;
+use crate::prepared::bind_prepared_sql;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::storage_engine::StorageEngine;
@@ -2223,6 +2224,69 @@ impl ClusterRuntime {
         };
 
         match &stmt {
+            Statement::ExecutePrepared { name, parameters } => {
+                if let Some(sid) = caller_session_id {
+                    match server
+                        .sessions
+                        .get_prepared_statement(sid, name)
+                        .and_then(|e| bind_prepared_sql(&e.sql, parameters))
+                    {
+                        Ok(bound_sql) => {
+                            Box::pin(self.execute_table_sql(
+                                server,
+                                &bound_sql,
+                                username,
+                                session_db,
+                                caller_session_id,
+                                stmt_id,
+                            ))
+                            .await
+                        }
+                        Err(e) => TsExecuteStatementResp {
+                            status: TsStatus {
+                                code: e.status_code().code(),
+                                message: Some(e.to_string().into()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    }
+                } else {
+                    Self::execute_local_table_sql(
+                        server,
+                        sql,
+                        username,
+                        session_db,
+                        caller_session_id,
+                        stmt_id,
+                    )
+                    .await
+                }
+            }
+            Statement::ExecuteImmediate {
+                sql: inner_sql,
+                parameters,
+            } => match bind_prepared_sql(inner_sql, parameters) {
+                Ok(bound_sql) => {
+                    Box::pin(self.execute_table_sql(
+                        server,
+                        &bound_sql,
+                        username,
+                        session_db,
+                        caller_session_id,
+                        stmt_id,
+                    ))
+                    .await
+                }
+                Err(e) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: e.status_code().code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
             // Mutating RBAC SQL: apply locally and broadcast across all peer DataNodes.
             Statement::Auth(
                 TableAuthStatement::CreateUser { .. }

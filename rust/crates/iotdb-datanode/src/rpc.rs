@@ -16,13 +16,14 @@ use iotdb_thrift::client::{
     ServerProperties, TsAggregationQueryReq, TsBackupConfigurationResp, TsCloseOperationReq,
     TsCloseSessionReq, TsConnectionInfo, TsConnectionInfoResp, TsConnectionType,
     TsCreateAlignedTimeseriesReq, TsCreateMultiTimeseriesReq, TsCreateTimeseriesReq,
-    TsDeleteDataReq, TsExecuteBatchStatementReq, TsExecuteStatementReq, TsExecuteStatementResp,
-    TsFastLastDataQueryForOneDeviceReq, TsFastLastDataQueryForOnePrefixPathReq, TsFetchMetadataReq,
-    TsFetchMetadataResp, TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp,
-    TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
+    TsDeallocatePreparedReq, TsDeleteDataReq, TsExecuteBatchStatementReq, TsExecutePreparedReq,
+    TsExecuteStatementReq, TsExecuteStatementResp, TsFastLastDataQueryForOneDeviceReq,
+    TsFastLastDataQueryForOnePrefixPathReq, TsFetchMetadataReq, TsFetchMetadataResp,
+    TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp, TsInsertRecordReq,
+    TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
     TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
-    TsInsertTabletsReq, TsLastDataQueryReq, TsOpenSessionReq, TsOpenSessionResp, TsProtocolVersion,
-    TsRawDataQueryReq, TsSetTimeZoneReq,
+    TsInsertTabletsReq, TsLastDataQueryReq, TsOpenSessionReq, TsOpenSessionResp, TsPrepareReq,
+    TsPrepareResp, TsProtocolVersion, TsRawDataQueryReq, TsSetTimeZoneReq,
 };
 use iotdb_thrift::common::{TAggregationType, TsStatus};
 use iotdb_thrift::pilota::thrift::binary::TBinaryProtocol;
@@ -45,6 +46,7 @@ use crate::cluster::{encode_thrift_msg, ClusterRuntime};
 use crate::executor::execute_statement_with_auth;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
 use crate::metrics::LatencyHistogram;
+use crate::prepared::{bind_prepared_sql, decode_prepared_parameters, prepare_sql_template};
 use crate::query_manager::QueryManager;
 use crate::session::{ClientSession, SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
@@ -440,6 +442,15 @@ impl ClientRpcServer {
             }
             DecodedRpcCall::GetBackupConfiguration => {
                 RpcReply::BackupConfiguration(self.handle_get_backup_configuration())
+            }
+            DecodedRpcCall::PrepareStatement(req) => {
+                RpcReply::Prepare(self.handle_prepare_statement(req))
+            }
+            DecodedRpcCall::ExecutePreparedStatement(req) => RpcReply::ExecuteStatement(Box::new(
+                self.handle_execute_prepared_statement_async(req).await,
+            )),
+            DecodedRpcCall::DeallocatePreparedStatement(req) => {
+                RpcReply::Status(self.handle_deallocate_prepared_statement(req))
             }
             DecodedRpcCall::Unknown(name) => {
                 warn!("unimplemented RPC method: {name}");
@@ -1928,6 +1939,90 @@ impl ClientRpcServer {
         }
     }
 
+    fn handle_prepare_statement(&self, req: TsPrepareReq) -> TsPrepareResp {
+        if self.sessions.get_session(req.session_id).is_none() {
+            return TsPrepareResp {
+                status: err_status(
+                    TSStatusCode::NotLogin,
+                    format!("session {} is not logged in", req.session_id),
+                ),
+                parameter_count: None,
+            };
+        }
+        let sql = req.sql.to_string();
+        let name = req.statement_name.to_string();
+        match prepare_sql_template(&sql).and_then(|count| {
+            self.sessions
+                .register_prepared_statement(req.session_id, &name, sql, count)
+                .map(|()| count)
+        }) {
+            Ok(count) => TsPrepareResp {
+                status: ok_status(),
+                parameter_count: Some(count as i32),
+            },
+            Err(e) => TsPrepareResp {
+                status: err_status(e.status_code(), e.to_string()),
+                parameter_count: None,
+            },
+        }
+    }
+
+    async fn handle_execute_prepared_statement_async(
+        self: &Arc<Self>,
+        req: TsExecutePreparedReq,
+    ) -> TsExecuteStatementResp {
+        let entry = match self
+            .sessions
+            .get_prepared_statement(req.session_id, req.statement_name.as_str())
+        {
+            Ok(e) => e,
+            Err(e) => {
+                return TsExecuteStatementResp {
+                    status: err_status(e.status_code(), e.to_string()),
+                    ..Default::default()
+                };
+            }
+        };
+        let params = match decode_prepared_parameters(req.parameters.as_ref()) {
+            Ok(p) => p,
+            Err(e) => {
+                return TsExecuteStatementResp {
+                    status: err_status(e.status_code(), e.to_string()),
+                    ..Default::default()
+                };
+            }
+        };
+        let bound_sql = match bind_prepared_sql(&entry.sql, &params) {
+            Ok(s) => s,
+            Err(e) => {
+                return TsExecuteStatementResp {
+                    status: err_status(e.status_code(), e.to_string()),
+                    ..Default::default()
+                };
+            }
+        };
+        self.handle_execute_statement_async(TsExecuteStatementReq {
+            session_id: req.session_id,
+            statement: bound_sql.into(),
+            statement_id: req.statement_id,
+            fetch_size: req.fetch_size,
+            timeout: req.timeout,
+            enable_redirect_query: None,
+            jdbc_query: None,
+        })
+        .await
+    }
+
+    fn handle_deallocate_prepared_statement(&self, req: TsDeallocatePreparedReq) -> TsStatus {
+        match self
+            .sessions
+            .deallocate_prepared_statement(req.session_id, req.statement_name.as_str())
+        {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
     fn handle_get_backup_configuration(&self) -> TsBackupConfigurationResp {
         TsBackupConfigurationResp {
             status: ok_status(),
@@ -2232,6 +2327,9 @@ enum DecodedRpcCall {
     ExecuteAggregationQuery(TsAggregationQueryReq),
     FetchAllConnectionsInfo,
     GetBackupConfiguration,
+    PrepareStatement(TsPrepareReq),
+    ExecutePreparedStatement(TsExecutePreparedReq),
+    DeallocatePreparedStatement(TsDeallocatePreparedReq),
     Unknown(String),
 }
 
@@ -2246,6 +2344,7 @@ enum RpcReply {
     ExecuteStatement(Box<TsExecuteStatementResp>),
     ConnectionInfo(TsConnectionInfoResp),
     BackupConfiguration(TsBackupConfigurationResp),
+    Prepare(TsPrepareResp),
     AppException(String),
 }
 
@@ -2356,6 +2455,13 @@ fn decode_rpc_call_sync<I: TInputProtocol>(
             skip_args_struct(iprot)?;
             DecodedRpcCall::GetBackupConfiguration
         }
+        "prepareStatement" => DecodedRpcCall::PrepareStatement(read_single_struct_arg(iprot)?),
+        "executePreparedStatement" => {
+            DecodedRpcCall::ExecutePreparedStatement(read_single_struct_arg(iprot)?)
+        }
+        "deallocatePreparedStatement" => {
+            DecodedRpcCall::DeallocatePreparedStatement(read_single_struct_arg(iprot)?)
+        }
         other => {
             skip_args_struct(iprot)?;
             DecodedRpcCall::Unknown(other.to_string())
@@ -2382,6 +2488,7 @@ fn encode_rpc_reply<O: TOutputProtocol>(
         RpcReply::ExecuteStatement(r) => write_struct_reply(oprot, method, seq_id, r.as_ref()),
         RpcReply::ConnectionInfo(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::BackupConfiguration(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::Prepare(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::AppException(msg) => write_application_exception(oprot, method, seq_id, msg),
     }
 }

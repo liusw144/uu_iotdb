@@ -35,6 +35,17 @@ impl SqlDialect {
     }
 }
 
+/// Maximum number of prepared statements retained per client session to prevent memory abuse.
+pub const MAX_PREPARED_STATEMENTS_PER_SESSION: usize = 256;
+
+/// Stored server-side prepared statement metadata scoped to a single [`ClientSession`].
+#[derive(Debug, Clone)]
+pub struct PreparedStmtEntry {
+    pub name: String,
+    pub sql: String,
+    pub parameter_count: usize,
+}
+
 /// Active client session state (`ClientSession.java`).
 #[derive(Debug, Clone)]
 pub struct ClientSession {
@@ -51,6 +62,7 @@ pub struct SessionManager {
     next_session_id: AtomicI64,
     next_statement_id: AtomicI64,
     sessions: RwLock<HashMap<i64, ClientSession>>,
+    prepared_statements: RwLock<HashMap<i64, HashMap<String, PreparedStmtEntry>>>,
     auth: Option<Arc<Authorizer>>,
 }
 
@@ -66,6 +78,7 @@ impl SessionManager {
             next_session_id: AtomicI64::new(1),
             next_statement_id: AtomicI64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            prepared_statements: RwLock::new(HashMap::new()),
             auth: None,
         }
     }
@@ -77,6 +90,7 @@ impl SessionManager {
             next_session_id: AtomicI64::new(1),
             next_statement_id: AtomicI64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            prepared_statements: RwLock::new(HashMap::new()),
             auth: Some(auth),
         }
     }
@@ -131,6 +145,7 @@ impl SessionManager {
 
     pub fn close_session(&self, session_id: i64) -> Result<()> {
         self.sessions.write().remove(&session_id);
+        self.prepared_statements.write().remove(&session_id);
         Ok(())
     }
 
@@ -192,5 +207,107 @@ impl SessionManager {
 
     pub fn list_sessions(&self) -> Vec<ClientSession> {
         self.sessions.read().values().cloned().collect()
+    }
+
+    /// Registers a prepared statement under `session_id` (enforcing uniqueness and per-session quota).
+    pub fn register_prepared_statement(
+        &self,
+        session_id: i64,
+        name: &str,
+        sql: String,
+        parameter_count: usize,
+    ) -> Result<()> {
+        if !self.sessions.read().contains_key(&session_id) {
+            return Err(IoTDBError::status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not logged in"),
+            ));
+        }
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                "prepared statement name cannot be empty",
+            ));
+        }
+        let mut all = self.prepared_statements.write();
+        let map = all.entry(session_id).or_default();
+        if map.contains_key(&key) {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                format!("Prepared statement '{name}' already exists"),
+            ));
+        }
+        if map.len() >= MAX_PREPARED_STATEMENTS_PER_SESSION {
+            return Err(IoTDBError::status(
+                TSStatusCode::MppMemoryNotEnough,
+                format!(
+                    "Session {session_id} exceeded max prepared statements limit ({MAX_PREPARED_STATEMENTS_PER_SESSION})"
+                ),
+            ));
+        }
+        map.insert(
+            key,
+            PreparedStmtEntry {
+                name: name.to_string(),
+                sql,
+                parameter_count,
+            },
+        );
+        Ok(())
+    }
+
+    /// Looks up a prepared statement previously registered on `session_id`.
+    pub fn get_prepared_statement(&self, session_id: i64, name: &str) -> Result<PreparedStmtEntry> {
+        if !self.sessions.read().contains_key(&session_id) {
+            return Err(IoTDBError::status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not logged in"),
+            ));
+        }
+        let key = name.trim().to_ascii_lowercase();
+        self.prepared_statements
+            .read()
+            .get(&session_id)
+            .and_then(|m| m.get(&key))
+            .cloned()
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::SemanticError,
+                    format!("Prepared statement '{name}' does not exist"),
+                )
+            })
+    }
+
+    /// Removes a prepared statement from `session_id`.
+    pub fn deallocate_prepared_statement(&self, session_id: i64, name: &str) -> Result<()> {
+        if !self.sessions.read().contains_key(&session_id) {
+            return Err(IoTDBError::status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not logged in"),
+            ));
+        }
+        let key = name.trim().to_ascii_lowercase();
+        let removed = self
+            .prepared_statements
+            .write()
+            .get_mut(&session_id)
+            .and_then(|m| m.remove(&key));
+        if removed.is_none() {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                format!("Prepared statement '{name}' does not exist"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the number of prepared statements currently held by `session_id`.
+    pub fn prepared_statement_count(&self, session_id: i64) -> usize {
+        self.prepared_statements
+            .read()
+            .get(&session_id)
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 }

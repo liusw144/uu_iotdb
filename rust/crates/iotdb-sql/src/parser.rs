@@ -13,7 +13,8 @@ use tsfile::enums::TSDataType;
 
 use crate::ast::{
     AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
-    AuthHolderType, ColumnDefinition, QualifiedName, Statement, TableAuthStatement,
+    AuthHolderType, ColumnDefinition, PreparedLiteral, QualifiedName, Statement,
+    TableAuthStatement,
 };
 
 /// Custom `sqlparser-rs` dialect for Apache IoTDB 2.0.12 table-model SQL.
@@ -113,6 +114,9 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
             kind: "COMMENT".into(),
             raw: trimmed.to_string(),
         }),
+        (Some("PREPARE"), _) => parse_prepare(&tokens, trimmed),
+        (Some("EXECUTE"), _) => parse_execute_prepared(&tokens),
+        (Some("DEALLOCATE"), _) => parse_deallocate_prepare(&tokens),
         _ => {
             if let Some(auth_stmt) = try_parse_table_auth(&tokens) {
                 return Ok(Statement::Auth(auth_stmt));
@@ -120,6 +124,223 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
             parse_with_sqlparser_or_iotdb_admin(&tokens, trimmed)
         }
     }
+}
+
+fn parse_prepare(tokens: &[Token], trimmed: &str) -> Result<Statement> {
+    if tokens.len() < 4 || !tokens[2].is_kw("FROM") {
+        return Err(syntax_err("expected: PREPARE <statement_name> FROM <sql>"));
+    }
+    let name = tokens[1]
+        .as_ident()
+        .ok_or_else(|| syntax_err("expected prepared statement name after PREPARE"))?
+        .to_string();
+    // Locate the first `FROM` keyword after `PREPARE <name>` in the original SQL string.
+    let upper = trimmed.to_ascii_uppercase();
+    let after_prepare = upper
+        .find("PREPARE")
+        .map(|i| i + "PREPARE".len())
+        .unwrap_or(0);
+    let rest_after_prepare = &trimmed[after_prepare..];
+    let rest_upper = rest_after_prepare.to_ascii_uppercase();
+    // Skip whitespace + statement name (possibly quoted).
+    let mut idx = 0usize;
+    let bytes = rest_after_prepare.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    if idx < bytes.len() && (bytes[idx] == b'"' || bytes[idx] == b'`') {
+        let q = bytes[idx];
+        idx += 1;
+        while idx < bytes.len() {
+            if bytes[idx] == q {
+                idx += 1;
+                if idx < bytes.len() && bytes[idx] == q {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    } else {
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+    }
+    let from_rel = rest_upper[idx..]
+        .find("FROM")
+        .ok_or_else(|| syntax_err("PREPARE missing FROM clause"))?;
+    let sql_body = rest_after_prepare[idx + from_rel + "FROM".len()..].trim();
+    if sql_body.is_empty() {
+        return Err(syntax_err("PREPARE missing SQL body after FROM"));
+    }
+    Ok(Statement::Prepare {
+        name,
+        sql: sql_body.to_string(),
+    })
+}
+
+fn parse_execute_prepared(tokens: &[Token]) -> Result<Statement> {
+    if tokens.len() < 2 {
+        return Err(syntax_err("expected: EXECUTE <statement_name> [USING ...]"));
+    }
+    if tokens[1].is_kw("IMMEDIATE") {
+        let Some(Token::SingleQuoted(sql)) = tokens.get(2) else {
+            return Err(syntax_err(
+                "expected single-quoted SQL string after EXECUTE IMMEDIATE",
+            ));
+        };
+        let params = if tokens.len() == 3 {
+            Vec::new()
+        } else if tokens.get(3).is_some_and(|t| t.is_kw("USING")) {
+            parse_prepared_using_list(&tokens[4..])?
+        } else {
+            return Err(syntax_err(
+                "expected USING <expr, ...> after EXECUTE IMMEDIATE '<sql>'",
+            ));
+        };
+        return Ok(Statement::ExecuteImmediate {
+            sql: sql.clone(),
+            parameters: params,
+        });
+    }
+
+    let name = tokens[1]
+        .as_ident()
+        .ok_or_else(|| syntax_err("expected statement name after EXECUTE"))?
+        .to_string();
+    let params = if tokens.len() == 2 {
+        Vec::new()
+    } else if tokens[2].is_kw("USING") {
+        parse_prepared_using_list(&tokens[3..])?
+    } else {
+        return Err(syntax_err(
+            "expected USING <expr, ...> after EXECUTE <statement_name>",
+        ));
+    };
+    Ok(Statement::ExecutePrepared {
+        name,
+        parameters: params,
+    })
+}
+
+fn parse_prepared_using_list(tokens: &[Token]) -> Result<Vec<PreparedLiteral>> {
+    if tokens.is_empty() {
+        return Err(syntax_err("expected at least one literal after USING"));
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos >= tokens.len() {
+            return Err(syntax_err("unexpected end of USING parameter list"));
+        }
+        let lit = parse_single_prepared_literal(tokens, &mut pos)?;
+        out.push(lit);
+        if pos >= tokens.len() {
+            break;
+        }
+        if tokens[pos] != Token::Comma {
+            return Err(syntax_err("expected ',' between USING parameters"));
+        }
+        pos += 1;
+    }
+    Ok(out)
+}
+
+fn parse_single_prepared_literal(tokens: &[Token], pos: &mut usize) -> Result<PreparedLiteral> {
+    let tok = tokens
+        .get(*pos)
+        .ok_or_else(|| syntax_err("expected literal in USING list"))?;
+    match tok {
+        Token::Word(w) if w.eq_ignore_ascii_case("NULL") => {
+            *pos += 1;
+            Ok(PreparedLiteral::Null)
+        }
+        Token::Word(w) if w.eq_ignore_ascii_case("TRUE") => {
+            *pos += 1;
+            Ok(PreparedLiteral::Bool(true))
+        }
+        Token::Word(w) if w.eq_ignore_ascii_case("FALSE") => {
+            *pos += 1;
+            Ok(PreparedLiteral::Bool(false))
+        }
+        Token::Word(w)
+            if w.eq_ignore_ascii_case("X")
+                && matches!(tokens.get(*pos + 1), Some(Token::SingleQuoted(_))) =>
+        {
+            if let Some(Token::SingleQuoted(hex)) = tokens.get(*pos + 1) {
+                let bytes = decode_hex_literal(hex)?;
+                *pos += 2;
+                Ok(PreparedLiteral::Blob(bytes))
+            } else {
+                Err(syntax_err("invalid hex literal in USING list"))
+            }
+        }
+        Token::SingleQuoted(s) => {
+            *pos += 1;
+            Ok(PreparedLiteral::String(s.clone()))
+        }
+        Token::Number(n) => {
+            *pos += 1;
+            parse_number_literal(n, false)
+        }
+        Token::Minus => {
+            *pos += 1;
+            let Some(Token::Number(n)) = tokens.get(*pos) else {
+                return Err(syntax_err("expected number after '-' in USING list"));
+            };
+            *pos += 1;
+            parse_number_literal(n, true)
+        }
+        other => Err(syntax_err(format!(
+            "unsupported literal {other:?} in EXECUTE USING list"
+        ))),
+    }
+}
+
+fn parse_number_literal(raw: &str, neg: bool) -> Result<PreparedLiteral> {
+    let s = if neg {
+        format!("-{raw}")
+    } else {
+        raw.to_string()
+    };
+    if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+        let v = s
+            .parse::<f64>()
+            .map_err(|_| syntax_err(format!("invalid float literal '{s}'")))?;
+        Ok(PreparedLiteral::Float64(v))
+    } else {
+        let v = s
+            .parse::<i64>()
+            .map_err(|_| syntax_err(format!("invalid integer literal '{s}'")))?;
+        Ok(PreparedLiteral::Int64(v))
+    }
+}
+
+fn decode_hex_literal(hex: &str) -> Result<Vec<u8>> {
+    let trimmed = hex.trim();
+    if trimmed.len() % 2 != 0 {
+        return Err(syntax_err("hex literal must have even length"));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for i in (0..trimmed.len()).step_by(2) {
+        let byte = u8::from_str_radix(&trimmed[i..i + 2], 16)
+            .map_err(|_| syntax_err(format!("invalid hex literal '{hex}'")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn parse_deallocate_prepare(tokens: &[Token]) -> Result<Statement> {
+    if tokens.len() != 3 || !tokens[1].is_kw("PREPARE") {
+        return Err(syntax_err("expected: DEALLOCATE PREPARE <statement_name>"));
+    }
+    let name = tokens[2]
+        .as_ident()
+        .ok_or_else(|| syntax_err("expected statement name after DEALLOCATE PREPARE"))?
+        .to_string();
+    Ok(Statement::DeallocatePrepare { name })
 }
 
 fn token_as_string_or_ident(tok: &Token) -> Option<String> {

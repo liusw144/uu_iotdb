@@ -9,6 +9,7 @@ pub mod guard;
 pub mod load_export;
 pub mod metrics;
 pub mod mqtt;
+pub mod prepared;
 pub mod query_manager;
 pub mod rest;
 pub mod rpc;
@@ -42,10 +43,16 @@ pub use load_export::{
 };
 pub use metrics::{LatencyHistogram, MetricsRegistry, LATENCY_BUCKET_BOUNDS_SECS};
 pub use mqtt::{JsonPayloadFormatter, MqttBrokerServer, MqttMessage, PayloadFormatter};
+pub use prepared::{
+    bind_prepared_sql, decode_prepared_parameters, encode_prepared_parameters, prepare_sql_template,
+};
 pub use query_manager::{ActiveQueryInfo, QueryManager};
 pub use rest::RestServer;
 pub use rpc::{ClientRpcServer, CompactInputProtocol};
-pub use session::{ClientSession, SessionManager, SqlDialect};
+pub use session::{
+    ClientSession, PreparedStmtEntry, SessionManager, SqlDialect,
+    MAX_PREPARED_STATEMENTS_PER_SESSION,
+};
 pub use storage_engine::StorageEngine;
 pub use tls::{build_tls_acceptor, build_tls_connector, TlsServerConfig};
 pub use tree_executor::execute_tree_statement;
