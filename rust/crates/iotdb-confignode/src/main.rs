@@ -10,7 +10,8 @@ use anyhow::Result;
 use clap::Parser;
 use iotdb_confignode::{
     spawn_confignode_background_tasks, ConfigControlServer, ConfigNodeLocation,
-    ConfigNodeStateMachine, NodeManager, PartitionManager, DEFAULT_SERIES_PARTITION_SLOT_NUM,
+    ConfigNodeStateMachine, NodeManager, NoopDataNodeSyncHook, PartitionManager, ProcedureExecutor,
+    DEFAULT_SERIES_PARTITION_SLOT_NUM,
 };
 use iotdb_consensus::{ConsensusGroupId, RaftNode, StateMachine, TcpRaftServer, TcpRaftTransport};
 use tokio::net::TcpListener;
@@ -158,6 +159,14 @@ async fn main() -> Result<()> {
         Arc::clone(&pm),
         control_peers,
     ));
+    let proc_exec = Arc::new(ProcedureExecutor::open(
+        args.data_dir.join("cn_proc.redb"),
+        Arc::clone(&raft),
+        Arc::clone(&sm),
+        Arc::clone(&pm),
+        Arc::new(NoopDataNodeSyncHook),
+    )?);
+    control_srv.attach_procedure_executor(proc_exec);
 
     let raft_addr = format!("{}:{}", args.host, args.consensus_port);
     let raft_listener = TcpListener::bind(&raft_addr).await?;

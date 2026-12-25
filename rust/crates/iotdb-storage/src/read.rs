@@ -389,6 +389,8 @@ pub enum SeriesAggOp {
     MaxValue,
     FirstValue,
     LastValue,
+    MinTime,
+    MaxTime,
 }
 
 /// Result of a storage-level single-series aggregation, including observability counters
@@ -1284,6 +1286,22 @@ impl SeriesAggAccumulator {
                 }
                 true
             }
+            SeriesAggOp::MinTime => {
+                self.count += cnt as u64;
+                let st = stats.start_time();
+                if self.first.as_ref().is_none_or(|(cur_t, _)| st < *cur_t) {
+                    self.first = Some((st, TsValue::Int64(st)));
+                }
+                true
+            }
+            SeriesAggOp::MaxTime => {
+                self.count += cnt as u64;
+                let et = stats.end_time();
+                if self.last.as_ref().is_none_or(|(cur_t, _)| et > *cur_t) {
+                    self.last = Some((et, TsValue::Int64(et)));
+                }
+                true
+            }
         }
     }
 
@@ -1344,6 +1362,8 @@ impl SeriesAggAccumulator {
             SeriesAggOp::MaxValue => self.max,
             SeriesAggOp::FirstValue => self.first.map(|(_, v)| v),
             SeriesAggOp::LastValue => self.last.map(|(_, v)| v),
+            SeriesAggOp::MinTime => self.first.map(|(t, _)| TsValue::Int64(t)),
+            SeriesAggOp::MaxTime => self.last.map(|(t, _)| TsValue::Int64(t)),
         }
     }
 }

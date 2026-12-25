@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
-use iotdb_consensus::{ConsensusGroupType, RaftNode};
+use iotdb_consensus::{ConsensusGroupType, RaftNode, RaftRole};
 use parking_lot::Mutex;
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ const PROC_TABLE: TableDefinition<u64, &str> = TableDefinition::new("procedures"
 const PROC_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("proc_meta");
 const NS_DATABASES: &str = "databases";
 const NS_TABLES: &str = "tables";
+const NS_PROCEDURES: &str = "procedures";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcedureState {
@@ -157,7 +158,8 @@ impl ProcedureExecutor {
         })
     }
 
-    /// Persist a procedure record directly (useful for recovery tests and internal checkpoints).
+    /// Persist a procedure record to local `cn_proc.redb` and replicate to ConfigNode Raft
+    /// metadata so a newly elected Leader can resume incomplete procedures after Leader failover.
     pub fn persist_record(&self, rec: &ProcedureRecord) -> Result<()> {
         let json = serde_json::to_string(rec).map_err(json_err)?;
         let txn = self.db.begin_write().map_err(redb_err)?;
@@ -166,20 +168,93 @@ impl ProcedureExecutor {
             pt.insert(rec.proc_id, json.as_str()).map_err(redb_err)?;
         }
         txn.commit().map_err(redb_err)?;
+        self.advance_next_proc_id_at_least(rec.proc_id + 1)?;
+        self.sync_record_to_raft(rec, &json);
+        Ok(())
+    }
+
+    fn sync_record_to_raft(&self, rec: &ProcedureRecord, json: &str) {
+        if self.raft.role() != RaftRole::Leader {
+            return;
+        }
+        if let Ok(req) = encode_command(&ClusterCommand::PutMeta {
+            namespace: NS_PROCEDURES.into(),
+            key: rec.proc_id.to_string(),
+            value: json.to_string(),
+        }) {
+            let _ = self.raft.propose(req);
+        }
+    }
+
+    fn advance_next_proc_id_at_least(&self, min_next: u64) -> Result<()> {
+        let mut guard = self.next_proc_id.lock();
+        if *guard < min_next {
+            *guard = min_next;
+            let txn = self.db.begin_write().map_err(redb_err)?;
+            {
+                let mut mt = txn.open_table(PROC_META_TABLE).map_err(redb_err)?;
+                mt.insert("next_proc_id", *guard).map_err(redb_err)?;
+            }
+            txn.commit().map_err(redb_err)?;
+        }
         Ok(())
     }
 
     pub fn get_record(&self, proc_id: u64) -> Result<Option<ProcedureRecord>> {
-        let rtxn = self.db.begin_read().map_err(redb_err)?;
-        let pt = rtxn.open_table(PROC_TABLE).map_err(redb_err)?;
-        match pt.get(proc_id).map_err(redb_err)? {
-            Some(v) => Ok(Some(serde_json::from_str(v.value()).map_err(json_err)?)),
-            None => Ok(None),
+        let local = {
+            let rtxn = self.db.begin_read().map_err(redb_err)?;
+            let pt = rtxn.open_table(PROC_TABLE).map_err(redb_err)?;
+            match pt.get(proc_id).map_err(redb_err)? {
+                Some(v) => {
+                    Some(serde_json::from_str::<ProcedureRecord>(v.value()).map_err(json_err)?)
+                }
+                None => None,
+            }
+        };
+        let replicated = self
+            .sm
+            .get_meta(NS_PROCEDURES, &proc_id.to_string())
+            .and_then(|v| serde_json::from_str::<ProcedureRecord>(&v).ok());
+        Ok(merge_procedure_record(local, replicated))
+    }
+
+    /// Lists all known procedure records (merging local `cn_proc.redb` and Raft-replicated records).
+    pub fn list_records(&self) -> Result<Vec<ProcedureRecord>> {
+        let mut merged: std::collections::BTreeMap<u64, ProcedureRecord> =
+            std::collections::BTreeMap::new();
+        {
+            let rtxn = self.db.begin_read().map_err(redb_err)?;
+            let pt = rtxn.open_table(PROC_TABLE).map_err(redb_err)?;
+            for item in pt.iter().map_err(redb_err)? {
+                let (_, val) = item.map_err(redb_err)?;
+                let rec: ProcedureRecord = serde_json::from_str(val.value()).map_err(json_err)?;
+                merged.insert(rec.proc_id, rec);
+            }
         }
+        for (_, val) in self.sm.list_meta(NS_PROCEDURES) {
+            if let Ok(rec) = serde_json::from_str::<ProcedureRecord>(&val) {
+                let existing = merged.remove(&rec.proc_id);
+                if let Some(best) = merge_procedure_record(existing, Some(rec)) {
+                    merged.insert(best.proc_id, best);
+                }
+            }
+        }
+        Ok(merged.into_values().collect())
     }
 
     /// Submit a new procedure and drive its state machine to completion (or rollback on error).
     pub fn submit_and_run(&self, kind: ProcedureKind) -> Result<ProcedureRecord> {
+        // Ensure next_proc_id stays strictly above any Raft-replicated procedure from prior Leaders.
+        let max_replicated = self
+            .sm
+            .list_meta(NS_PROCEDURES)
+            .keys()
+            .filter_map(|k| k.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        if max_replicated > 0 {
+            self.advance_next_proc_id_at_least(max_replicated + 1)?;
+        }
         let proc_id = {
             let mut guard = self.next_proc_id.lock();
             let id = *guard;
@@ -202,23 +277,22 @@ impl ProcedureExecutor {
         self.drive(rec)
     }
 
-    /// Recover and resume all incomplete (`Initializing`/`Runnable`) procedures after a restart.
+    /// Recover and resume all incomplete (`Initializing`/`Runnable`) procedures from both local
+    /// `cn_proc.redb` and Raft-replicated metadata after a restart or ConfigNode Leader switchover.
     pub fn recover(&self) -> Result<Vec<ProcedureRecord>> {
-        let mut pending = Vec::new();
-        {
-            let rtxn = self.db.begin_read().map_err(redb_err)?;
-            let pt = rtxn.open_table(PROC_TABLE).map_err(redb_err)?;
-            for item in pt.iter().map_err(redb_err)? {
-                let (_, val) = item.map_err(redb_err)?;
-                let rec: ProcedureRecord = serde_json::from_str(val.value()).map_err(json_err)?;
-                if matches!(
-                    rec.state,
-                    ProcedureState::Initializing | ProcedureState::Runnable
-                ) {
-                    pending.push(rec);
-                }
-            }
+        let all = self.list_records()?;
+        if let Some(max_id) = all.iter().map(|r| r.proc_id).max() {
+            self.advance_next_proc_id_at_least(max_id + 1)?;
         }
+        let pending: Vec<ProcedureRecord> = all
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    ProcedureState::Initializing | ProcedureState::Runnable
+                )
+            })
+            .collect();
         let mut finished = Vec::with_capacity(pending.len());
         for rec in pending {
             finished.push(self.drive(rec)?);
@@ -278,17 +352,32 @@ impl ProcedureExecutor {
                         Ok(false)
                     }
                     CreateDbStep::AllocateRegions => {
-                        if !self.sm.running_data_nodes().is_empty() {
-                            let _ = self.partition_mgr.allocate_region_group(
-                                &db,
-                                ConsensusGroupType::SchemaRegion,
-                                *schema_rf,
-                            )?;
-                            let _ = self.partition_mgr.allocate_region_group(
-                                &db,
-                                ConsensusGroupType::DataRegion,
-                                *data_rf,
-                            )?;
+                        let running = self.sm.running_data_nodes().len();
+                        if running > 0 {
+                            let eff_schema_rf = (*schema_rf).max(1).min(running);
+                            let eff_data_rf = (*data_rf).max(1).min(running);
+                            if self
+                                .partition_mgr
+                                .list_regions(&db, ConsensusGroupType::SchemaRegion)
+                                .is_empty()
+                            {
+                                let _ = self.partition_mgr.allocate_region_group(
+                                    &db,
+                                    ConsensusGroupType::SchemaRegion,
+                                    eff_schema_rf,
+                                )?;
+                            }
+                            if self
+                                .partition_mgr
+                                .list_regions(&db, ConsensusGroupType::DataRegion)
+                                .is_empty()
+                            {
+                                let _ = self.partition_mgr.allocate_region_group(
+                                    &db,
+                                    ConsensusGroupType::DataRegion,
+                                    eff_data_rf,
+                                )?;
+                            }
                         }
                         *step = CreateDbStep::Done;
                         Ok(true)
@@ -416,6 +505,31 @@ impl ProcedureExecutor {
             _ => {}
         }
         Ok(())
+    }
+}
+
+fn is_terminal_state(state: ProcedureState) -> bool {
+    matches!(
+        state,
+        ProcedureState::Success | ProcedureState::RolledBack | ProcedureState::Failed
+    )
+}
+
+fn merge_procedure_record(
+    local: Option<ProcedureRecord>,
+    replicated: Option<ProcedureRecord>,
+) -> Option<ProcedureRecord> {
+    match (local, replicated) {
+        (Some(l), Some(r)) => {
+            if is_terminal_state(r.state) && !is_terminal_state(l.state) {
+                Some(r)
+            } else {
+                Some(l)
+            }
+        }
+        (Some(l), None) => Some(l),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
     }
 }
 

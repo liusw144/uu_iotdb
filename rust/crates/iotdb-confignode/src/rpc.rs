@@ -15,6 +15,7 @@ use tracing::{debug, info, warn};
 
 use crate::node_manager::NodeManager;
 use crate::partition::{PartitionManager, RegionReplicaSet};
+use crate::procedure::{ProcedureExecutor, ProcedureKind, ProcedureRecord};
 use crate::state_machine::{
     encode_command, ClusterCommand, ConfigNodeInfo, ConfigNodeLocation, ConfigNodeStateMachine,
     DataNodeInfo, DataNodeLocation, NodeStatus,
@@ -75,6 +76,13 @@ pub enum ConfigControlRequest {
         #[serde(default)]
         metadata_only: bool,
     },
+    SubmitProcedure {
+        kind: ProcedureKind,
+    },
+    GetProcedure {
+        proc_id: u64,
+    },
+    ListProcedures,
 }
 
 /// Responses returned by [`ConfigControlServer`].
@@ -97,6 +105,8 @@ pub enum ConfigControlResponse {
         region: RegionReplicaSet,
     },
     Overview(ClusterOverview),
+    Procedure(ProcedureRecord),
+    Procedures(Vec<ProcedureRecord>),
     NotLeader {
         leader_id: Option<i32>,
         leader_control_addr: Option<String>,
@@ -123,6 +133,7 @@ pub struct ConfigControlServer {
     pub node_manager: Arc<NodeManager>,
     pub partition_manager: Arc<PartitionManager>,
     pub control_peers: Arc<BTreeMap<i32, String>>,
+    procedure_executor: RwLock<Option<Arc<ProcedureExecutor>>>,
     /// Lock serializing write proposals so concurrent DataNode allocations don't race IDs.
     write_lock: tokio::sync::Mutex<()>,
 }
@@ -143,8 +154,19 @@ impl ConfigControlServer {
             node_manager,
             partition_manager,
             control_peers: Arc::new(control_peers),
+            procedure_executor: RwLock::new(None),
             write_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Attaches a persistent [`ProcedureExecutor`] (`cn_proc.redb`) for two-phase distributed DDL
+    /// and automatic recovery on Leader election / switchover.
+    pub fn attach_procedure_executor(&self, exec: Arc<ProcedureExecutor>) {
+        *self.procedure_executor.write() = Some(exec);
+    }
+
+    pub fn procedure_executor(&self) -> Option<Arc<ProcedureExecutor>> {
+        self.procedure_executor.read().clone()
     }
 
     fn leader_control_addr(&self) -> Option<String> {
@@ -489,6 +511,89 @@ impl ConfigControlServer {
                     },
                 }
             }
+            ConfigControlRequest::SubmitProcedure { kind } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let Some(exec) = self.procedure_executor() else {
+                    return ConfigControlResponse::Error {
+                        code: TSStatusCode::UnsupportedOperation.code(),
+                        message: "ProcedureExecutor is not attached to ConfigControlServer"
+                            .to_string(),
+                    };
+                };
+                let _guard = self.write_lock.lock().await;
+                let res = tokio::task::spawn_blocking(move || exec.submit_and_run(kind)).await;
+                match res {
+                    Ok(Ok(rec)) => ConfigControlResponse::Procedure(rec),
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::GetProcedure { proc_id } => {
+                if self.raft.role() != RaftRole::Leader && self.leader_control_addr().is_some() {
+                    return self.not_leader_resp();
+                }
+                let Some(exec) = self.procedure_executor() else {
+                    return ConfigControlResponse::Error {
+                        code: TSStatusCode::UnsupportedOperation.code(),
+                        message: "ProcedureExecutor is not attached to ConfigControlServer"
+                            .to_string(),
+                    };
+                };
+                let res = tokio::task::spawn_blocking(move || exec.get_record(proc_id)).await;
+                match res {
+                    Ok(Ok(Some(rec))) => ConfigControlResponse::Procedure(rec),
+                    Ok(Ok(None)) => ConfigControlResponse::Error {
+                        code: TSStatusCode::IllegalParameter.code(),
+                        message: format!("procedure {proc_id} not found"),
+                    },
+                    Ok(Err(e)) => ConfigControlResponse::Error {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::ListProcedures => {
+                if self.raft.role() != RaftRole::Leader && self.leader_control_addr().is_some() {
+                    return self.not_leader_resp();
+                }
+                let Some(exec) = self.procedure_executor() else {
+                    return ConfigControlResponse::Error {
+                        code: TSStatusCode::UnsupportedOperation.code(),
+                        message: "ProcedureExecutor is not attached to ConfigControlServer"
+                            .to_string(),
+                    };
+                };
+                let res = tokio::task::spawn_blocking(move || exec.list_records()).await;
+                match res {
+                    Ok(Ok(recs)) => ConfigControlResponse::Procedures(recs),
+                    Ok(Err(e)) => ConfigControlResponse::Error {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
     }
 
@@ -805,12 +910,42 @@ pub fn spawn_confignode_background_tasks(
                         if term != last_seeded_term {
                             last_seeded_term = term;
                             let _guard = srv.write_lock.lock().await;
+                            // Raft §5.4.2 new-term barrier: commit one entry in the new term so
+                            // all log entries from prior terms (including in-flight Procedures)
+                            // are committed and applied to `sm` before running recovery.
+                            if let Ok(barrier_cmd) = encode_command(&ClusterCommand::PutMeta {
+                                namespace: "_raft_leader".into(),
+                                key: "term".into(),
+                                value: format!("{term}:{node_id}"),
+                            }) {
+                                let raft_barrier = Arc::clone(&srv.raft);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    raft_barrier.propose(barrier_cmd)
+                                })
+                                .await;
+                            }
                             let sm_cns: Vec<i32> = srv.sm.list_config_nodes().into_iter().map(|c| c.location.node_id).collect();
                             for cn in &configured_cns {
                                 if !sm_cns.contains(&cn.node_id) {
                                     let nm = Arc::clone(&srv.node_manager);
                                     let loc = cn.clone();
                                     let _ = tokio::task::spawn_blocking(move || nm.register_config_node(loc, now_epoch_ms())).await;
+                                }
+                            }
+                            if let Some(exec) = srv.procedure_executor() {
+                                match tokio::task::spawn_blocking(move || exec.recover()).await {
+                                    Ok(Ok(recovered)) if !recovered.is_empty() => {
+                                        info!(
+                                            node_id,
+                                            term,
+                                            count = recovered.len(),
+                                            "Recovered incomplete ConfigNode procedures after Leader election"
+                                        );
+                                    }
+                                    Ok(Err(e)) => {
+                                        warn!(node_id, term, "Procedure recovery error: {e}");
+                                    }
+                                    _ => {}
                                 }
                             }
                         }

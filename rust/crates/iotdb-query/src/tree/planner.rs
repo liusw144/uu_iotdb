@@ -45,6 +45,8 @@ pub enum AggFunc {
     MaxValue,
     FirstValue,
     LastValue,
+    MinTime,
+    MaxTime,
 }
 
 impl AggFunc {
@@ -57,6 +59,8 @@ impl AggFunc {
             "max_value" | "max" => Some(Self::MaxValue),
             "first_value" => Some(Self::FirstValue),
             "last_value" => Some(Self::LastValue),
+            "min_time" => Some(Self::MinTime),
+            "max_time" => Some(Self::MaxTime),
             _ => None,
         }
     }
@@ -70,12 +74,14 @@ impl AggFunc {
             Self::MaxValue => "max_value",
             Self::FirstValue => "first_value",
             Self::LastValue => "last_value",
+            Self::MinTime => "min_time",
+            Self::MaxTime => "max_time",
         }
     }
 
     pub fn result_type(&self, input: TSDataType) -> TSDataType {
         match self {
-            Self::Count => TSDataType::Int64,
+            Self::Count | Self::MinTime | Self::MaxTime => TSDataType::Int64,
             Self::Sum | Self::Avg => TSDataType::Double,
             Self::MinValue | Self::MaxValue | Self::FirstValue | Self::LastValue => input,
         }
@@ -90,6 +96,8 @@ impl AggFunc {
             Self::MaxValue => SeriesAggOp::MaxValue,
             Self::FirstValue => SeriesAggOp::FirstValue,
             Self::LastValue => SeriesAggOp::LastValue,
+            Self::MinTime => SeriesAggOp::MinTime,
+            Self::MaxTime => SeriesAggOp::MaxTime,
         }
     }
 }
@@ -610,6 +618,8 @@ pub fn compute_agg(agg: &AggFunc, pts: &[(i64, TsValue)]) -> Option<TsValue> {
             .map(|(_, v)| v.clone()),
         AggFunc::FirstValue => pts.iter().min_by_key(|(t, _)| *t).map(|(_, v)| v.clone()),
         AggFunc::LastValue => pts.iter().max_by_key(|(t, _)| *t).map(|(_, v)| v.clone()),
+        AggFunc::MinTime => pts.iter().map(|(t, _)| *t).min().map(TsValue::Int64),
+        AggFunc::MaxTime => pts.iter().map(|(t, _)| *t).max().map(TsValue::Int64),
     }
 }
 

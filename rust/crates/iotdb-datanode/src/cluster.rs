@@ -13,8 +13,8 @@ use bytes::{Bytes, BytesMut};
 use iotdb_common::{IoTDBError, Result, TSStatusCode, TimePartitionCalculator, IOTDB_VERSION};
 use iotdb_confignode::{
     ClusterOverview, ConfigControlClient, ConfigControlRequest, ConfigControlResponse,
-    DataNodeLocation, DataNodeSyncHook, NodeStatus, PartitionManager, RegionReplicaSet,
-    SeriesPartitionExecutor,
+    CreateDbStep, CreateTableStep, DataNodeLocation, DataNodeSyncHook, DropDbStep, DropTableStep,
+    NodeStatus, PartitionManager, ProcedureKind, RegionReplicaSet, SeriesPartitionExecutor,
 };
 use iotdb_consensus::{
     ConsensusGroupId, ConsensusGroupType, ConsensusRequest, ConsensusResponse, IoTConsensusNode,
@@ -1702,56 +1702,295 @@ pub struct DistributedQueryResult {
     pub columns: Vec<String>,
     pub data_types: Vec<String>,
     pub block: TsBlock,
+    /// Total response payload bytes received across all shards (columns + data_types + TsBlocks).
+    pub wire_bytes_transferred: usize,
+    /// `true` when the query executed via two-phase partial aggregation pushdown instead of raw
+    /// point pull.
+    pub used_two_phase_agg: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TwoPhaseAggKind {
+    Count,
+    Sum,
+    Avg,
+    MinValue,
+    MaxValue,
+    FirstValue,
+    LastValue,
+    MinTime,
+    MaxTime,
+}
+
+impl TwoPhaseAggKind {
+    fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "count" => Some(Self::Count),
+            "sum" => Some(Self::Sum),
+            "avg" => Some(Self::Avg),
+            "min_value" | "min" => Some(Self::MinValue),
+            "max_value" | "max" => Some(Self::MaxValue),
+            "first_value" => Some(Self::FirstValue),
+            "last_value" => Some(Self::LastValue),
+            "min_time" => Some(Self::MinTime),
+            "max_time" => Some(Self::MaxTime),
+            _ => None,
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Sum => "sum",
+            Self::Avg => "avg",
+            Self::MinValue => "min_value",
+            Self::MaxValue => "max_value",
+            Self::FirstValue => "first_value",
+            Self::LastValue => "last_value",
+            Self::MinTime => "min_time",
+            Self::MaxTime => "max_time",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TwoPhaseAggItem {
+    kind: TwoPhaseAggKind,
+    arg_expr: String,
+    alias: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TwoPhaseAggPlan {
+    items: Vec<TwoPhaseAggItem>,
+    partial_sql: String,
+}
+
+fn parse_single_agg_call(expr: &str) -> Option<(TwoPhaseAggKind, String)> {
+    let trimmed = expr.trim();
+    let open = trimmed.find('(')?;
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let fn_name = trimmed[..open].trim();
+    let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+    if inner.is_empty() || inner.contains('(') || inner.contains(')') || inner.contains(',') {
+        return None;
+    }
+    let kind = TwoPhaseAggKind::parse(fn_name)?;
+    Some((kind, inner.to_string()))
+}
+
+fn plan_two_phase_tree_aggregation(sql: &str) -> Option<TwoPhaseAggPlan> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let Ok(TreeStatement::Select(sel)) = parse_tree_sql(trimmed) else {
+        return None;
+    };
+    if sel.is_last
+        || sel.group_by.is_some()
+        || sel.having.is_some()
+        || sel.fill.is_some()
+        || sel.align_by_device
+        || sel.into_clause.is_some()
+        || sel.select_items.is_empty()
+    {
+        return None;
+    }
+
+    let mut items = Vec::with_capacity(sel.select_items.len());
+    let mut partial_exprs: Vec<String> = Vec::new();
+    let mut seen_partial: BTreeSet<String> = BTreeSet::new();
+
+    let mut push_partial = |func: &str, arg: &str| {
+        let expr = format!("{func}({arg})");
+        let key = expr.to_ascii_lowercase();
+        if seen_partial.insert(key) {
+            partial_exprs.push(expr);
+        }
+    };
+
+    for si in &sel.select_items {
+        let (kind, arg_expr) = parse_single_agg_call(&si.expr)?;
+        match kind {
+            TwoPhaseAggKind::Count => push_partial("COUNT", &arg_expr),
+            TwoPhaseAggKind::Sum => push_partial("SUM", &arg_expr),
+            TwoPhaseAggKind::Avg => {
+                push_partial("SUM", &arg_expr);
+                push_partial("COUNT", &arg_expr);
+            }
+            TwoPhaseAggKind::MinValue => push_partial("MIN_VALUE", &arg_expr),
+            TwoPhaseAggKind::MaxValue => push_partial("MAX_VALUE", &arg_expr),
+            TwoPhaseAggKind::FirstValue => {
+                push_partial("MIN_TIME", &arg_expr);
+                push_partial("FIRST_VALUE", &arg_expr);
+            }
+            TwoPhaseAggKind::LastValue => {
+                push_partial("MAX_TIME", &arg_expr);
+                push_partial("LAST_VALUE", &arg_expr);
+            }
+            TwoPhaseAggKind::MinTime => push_partial("MIN_TIME", &arg_expr),
+            TwoPhaseAggKind::MaxTime => push_partial("MAX_TIME", &arg_expr),
+        }
+        items.push(TwoPhaseAggItem {
+            kind,
+            arg_expr,
+            alias: si.alias.clone(),
+        });
+    }
+
+    let mut partial_sql = format!(
+        "SELECT {} FROM {}",
+        partial_exprs.join(", "),
+        sel.from_paths.join(", ")
+    );
+    if let Some(ref w) = sel.where_clause {
+        partial_sql.push_str(" WHERE ");
+        partial_sql.push_str(w);
+    }
+
+    Some(TwoPhaseAggPlan { items, partial_sql })
+}
+
+fn response_wire_bytes(resp: &InternalRpcResponse) -> usize {
+    let frames: usize = resp.tsblock_frames.iter().map(Vec::len).sum();
+    let cols: usize = resp.columns.iter().map(String::len).sum();
+    let dts: usize = resp.data_types.iter().map(String::len).sum();
+    frames + cols + dts
+}
+
+fn ts_value_as_f64(v: &TsValue) -> Option<f64> {
+    match v {
+        TsValue::Int32(i) | TsValue::Date(i) => Some(*i as f64),
+        TsValue::Int64(i) | TsValue::Timestamp(i) => Some(*i as f64),
+        TsValue::Float(f) => Some(*f as f64),
+        TsValue::Double(d) => Some(*d),
+        _ => None,
+    }
+}
+
+fn cmp_ts_values_global(a: &TsValue, b: &TsValue) -> std::cmp::Ordering {
+    match (a, b) {
+        (TsValue::Boolean(x), TsValue::Boolean(y)) => x.cmp(y),
+        (TsValue::Text(x), TsValue::Text(y))
+        | (TsValue::String(x), TsValue::String(y))
+        | (TsValue::Blob(x), TsValue::Blob(y)) => x.cmp(y),
+        _ => match (ts_value_as_f64(a), ts_value_as_f64(b)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            _ => format!("{a:?}").cmp(&format!("{b:?}")),
+        },
+    }
+}
+
+fn parse_partial_col_header(col: &str) -> Option<(String, String)> {
+    let open = col.find('(')?;
+    if !col.ends_with(')') {
+        return None;
+    }
+    let func = col[..open].trim().to_ascii_lowercase();
+    let path = col[open + 1..col.len() - 1].trim().to_string();
+    if func.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some((func, path))
+}
+
+fn arg_matches_series_path(arg: &str, full_path: &str) -> bool {
+    let a = arg.trim();
+    if a == "*" || a == "**" {
+        return true;
+    }
+    if full_path.eq_ignore_ascii_case(a) {
+        return true;
+    }
+    if let Some(suffix) = full_path.strip_suffix(a) {
+        if suffix.ends_with('.') {
+            return true;
+        }
+    }
+    // Wildcard suffix such as `d1.*`
+    if let Some(prefix) = a.strip_suffix(".*") {
+        return full_path.contains(prefix);
+    }
+    false
+}
+
+#[derive(Default)]
+struct SeriesGlobalAgg {
+    count: Option<i64>,
+    sum: Option<f64>,
+    min_val: Option<(TSDataType, TsValue)>,
+    max_val: Option<(TSDataType, TsValue)>,
+    min_time: Option<i64>,
+    max_time: Option<i64>,
+    first_val: Option<(i64, TSDataType, TsValue)>,
+    last_val: Option<(i64, TSDataType, TsValue)>,
+    sample_type: Option<TSDataType>,
 }
 
 /// Parallel TCP MPP Exchange coordinator: fans out a SQL query fragment to all target
-/// shard DataNodes over real TCP (`DataNodeInternalRpcClient`), deserializes returned
-/// `TsBlock` frames, and merges rows across shards in ascending timestamp order.
+/// shard DataNodes over real TCP (`DataNodeInternalRpcClient`), automatically pushing down
+/// two-phase partial aggregations (`COUNT / SUM / AVG / MIN_VALUE / MAX_VALUE / FIRST_VALUE /
+/// LAST_VALUE / MIN_TIME / MAX_TIME`) when eligible, or merging raw `TsBlock` rows in
+/// ascending timestamp order.
 pub struct DistributedTcpExchange;
 
 impl DistributedTcpExchange {
-    /// Executes `sql` in parallel on every DataNode internal RPC endpoint in `shard_addrs`
-    /// and merges all returned `TsBlock` batches in ascending timestamp order.
+    /// Executes `sql` in parallel on every DataNode internal RPC endpoint in `shard_addrs`,
+    /// automatically applying two-phase aggregation pushdown for eligible global aggregate queries.
     pub async fn query_shards(
         shard_addrs: &[SocketAddr],
         sql: &str,
         username: &str,
     ) -> Result<DistributedQueryResult> {
+        let two_phase = plan_two_phase_tree_aggregation(sql);
+        let shard_sql = two_phase
+            .as_ref()
+            .map(|p| p.partial_sql.as_str())
+            .unwrap_or(sql);
+
         let mut tasks = Vec::with_capacity(shard_addrs.len());
         for &addr in shard_addrs {
             let cmd = InternalRpcCommand::ExecuteQueryFragment {
-                sql: sql.to_string(),
+                sql: shard_sql.to_string(),
                 username: username.to_string(),
             };
             tasks.push(tokio::spawn(async move {
                 DataNodeInternalRpcClient::send(addr, &cmd).await
             }));
         }
-        Self::collect_and_merge_tasks(tasks).await
+        Self::collect_and_merge_tasks(tasks, two_phase.as_ref()).await
     }
 
-    /// Executes `sql` in parallel across DNS `host:port` endpoints and merges returned `TsBlock`s.
+    /// Executes `sql` in parallel across DNS `host:port` endpoints, automatically applying
+    /// two-phase aggregation pushdown when eligible.
     pub async fn query_shards_endpoints(
         shard_endpoints: &[String],
         sql: &str,
         username: &str,
     ) -> Result<DistributedQueryResult> {
+        let two_phase = plan_two_phase_tree_aggregation(sql);
+        let shard_sql = two_phase
+            .as_ref()
+            .map(|p| p.partial_sql.as_str())
+            .unwrap_or(sql);
+
         let mut tasks = Vec::with_capacity(shard_endpoints.len());
         for ep in shard_endpoints {
             let endpoint = ep.clone();
             let cmd = InternalRpcCommand::ExecuteQueryFragment {
-                sql: sql.to_string(),
+                sql: shard_sql.to_string(),
                 username: username.to_string(),
             };
             tasks.push(tokio::spawn(async move {
                 DataNodeInternalRpcClient::send_endpoint(&endpoint, &cmd).await
             }));
         }
-        Self::collect_and_merge_tasks(tasks).await
+        Self::collect_and_merge_tasks(tasks, two_phase.as_ref()).await
     }
 
     async fn collect_and_merge_tasks(
         tasks: Vec<tokio::task::JoinHandle<Result<InternalRpcResponse>>>,
+        two_phase: Option<&TwoPhaseAggPlan>,
     ) -> Result<DistributedQueryResult> {
         let mut responses = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -1763,10 +2002,220 @@ impl DistributedTcpExchange {
             })??;
             responses.push(resp);
         }
-        Self::merge_responses(responses)
+        match two_phase {
+            Some(plan) => Self::merge_two_phase_agg(plan, responses),
+            None => Self::merge_responses(responses),
+        }
+    }
+
+    fn merge_two_phase_agg(
+        plan: &TwoPhaseAggPlan,
+        responses: Vec<InternalRpcResponse>,
+    ) -> Result<DistributedQueryResult> {
+        let mut wire_bytes_transferred = 0usize;
+        let mut series_order: Vec<String> = Vec::new();
+        let mut aggs: HashMap<String, SeriesGlobalAgg> = HashMap::new();
+
+        for resp in responses {
+            wire_bytes_transferred += response_wire_bytes(&resp);
+            if resp.code != TSStatusCode::SuccessStatus.code() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::from_code(resp.code)
+                        .unwrap_or(TSStatusCode::ExecuteStatementError),
+                    resp.message,
+                ));
+            }
+            if resp.columns.is_empty() || resp.tsblock_frames.is_empty() {
+                continue;
+            }
+            let blk = TsBlock::deserialize_from_bytes(&resp.tsblock_frames[0])?;
+            if blk.position_count() == 0 {
+                continue;
+            }
+
+            // Collect this shard's partial values so `min_time` / `max_time` pair with
+            // `first_value` / `last_value` from the exact same shard.
+            let mut shard_min_times: HashMap<String, i64> = HashMap::new();
+            let mut shard_max_times: HashMap<String, i64> = HashMap::new();
+            let mut shard_entries: Vec<(String, String, TSDataType, Option<TsValue>)> =
+                Vec::with_capacity(resp.columns.len());
+
+            for (c_idx, col_name) in resp.columns.iter().enumerate() {
+                let Some((func, path)) = parse_partial_col_header(col_name) else {
+                    continue;
+                };
+                let Some(col) = blk.columns.get(c_idx) else {
+                    continue;
+                };
+                let val_opt = col.values.first().cloned().flatten();
+                if !series_order.contains(&path) {
+                    series_order.push(path.clone());
+                }
+                if func == "min_time" {
+                    if let Some(TsValue::Int64(t)) = val_opt {
+                        shard_min_times.insert(path.clone(), t);
+                    }
+                } else if func == "max_time" {
+                    if let Some(TsValue::Int64(t)) = val_opt {
+                        shard_max_times.insert(path.clone(), t);
+                    }
+                }
+                shard_entries.push((func, path, col.data_type, val_opt));
+            }
+
+            for (func, path, dt, val_opt) in shard_entries {
+                let acc = aggs.entry(path.clone()).or_default();
+                match func.as_str() {
+                    "count" => {
+                        if let Some(TsValue::Int64(c)) = val_opt {
+                            *acc.count.get_or_insert(0) += c;
+                        }
+                    }
+                    "sum" => {
+                        if let Some(v) = val_opt.as_ref().and_then(ts_value_as_f64) {
+                            *acc.sum.get_or_insert(0.0) += v;
+                        }
+                    }
+                    "min_value" => {
+                        acc.sample_type.get_or_insert(dt);
+                        if let Some(v) = val_opt {
+                            let replace = acc
+                                .min_val
+                                .as_ref()
+                                .is_none_or(|(_, cur)| cmp_ts_values_global(&v, cur).is_lt());
+                            if replace {
+                                acc.min_val = Some((dt, v));
+                            }
+                        }
+                    }
+                    "max_value" => {
+                        acc.sample_type.get_or_insert(dt);
+                        if let Some(v) = val_opt {
+                            let replace = acc
+                                .max_val
+                                .as_ref()
+                                .is_none_or(|(_, cur)| cmp_ts_values_global(&v, cur).is_gt());
+                            if replace {
+                                acc.max_val = Some((dt, v));
+                            }
+                        }
+                    }
+                    "min_time" => {
+                        if let Some(TsValue::Int64(t)) = val_opt {
+                            acc.min_time = Some(acc.min_time.map_or(t, |cur| cur.min(t)));
+                        }
+                    }
+                    "max_time" => {
+                        if let Some(TsValue::Int64(t)) = val_opt {
+                            acc.max_time = Some(acc.max_time.map_or(t, |cur| cur.max(t)));
+                        }
+                    }
+                    "first_value" => {
+                        acc.sample_type.get_or_insert(dt);
+                        if let (Some(t), Some(v)) = (shard_min_times.get(&path).copied(), val_opt) {
+                            let replace = acc
+                                .first_val
+                                .as_ref()
+                                .is_none_or(|(cur_t, _, _)| t < *cur_t);
+                            if replace {
+                                acc.first_val = Some((t, dt, v));
+                            }
+                        }
+                    }
+                    "last_value" => {
+                        acc.sample_type.get_or_insert(dt);
+                        if let (Some(t), Some(v)) = (shard_max_times.get(&path).copied(), val_opt) {
+                            let replace =
+                                acc.last_val.as_ref().is_none_or(|(cur_t, _, _)| t > *cur_t);
+                            if replace {
+                                acc.last_val = Some((t, dt, v));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut out_cols = Vec::new();
+        let mut out_types = Vec::new();
+        let mut ts_columns = Vec::new();
+
+        for item in &plan.items {
+            let matched: Vec<&String> = series_order
+                .iter()
+                .filter(|p| arg_matches_series_path(&item.arg_expr, p))
+                .collect();
+            for path in &matched {
+                let Some(acc) = aggs.get(*path) else {
+                    continue;
+                };
+                let col_label = if matched.len() == 1 {
+                    item.alias
+                        .clone()
+                        .unwrap_or_else(|| format!("{}({})", item.kind.display_name(), path))
+                } else {
+                    format!("{}({})", item.kind.display_name(), path)
+                };
+                let (dt, val) = match item.kind {
+                    TwoPhaseAggKind::Count => (
+                        TSDataType::Int64,
+                        Some(TsValue::Int64(acc.count.unwrap_or(0))),
+                    ),
+                    TwoPhaseAggKind::Sum => (TSDataType::Double, acc.sum.map(TsValue::Double)),
+                    TwoPhaseAggKind::Avg => {
+                        let v = match (acc.sum, acc.count) {
+                            (Some(s), Some(c)) if c > 0 => Some(TsValue::Double(s / c as f64)),
+                            _ => None,
+                        };
+                        (TSDataType::Double, v)
+                    }
+                    TwoPhaseAggKind::MinValue => match &acc.min_val {
+                        Some((dt, v)) => (*dt, Some(v.clone())),
+                        None => (acc.sample_type.unwrap_or(TSDataType::Double), None),
+                    },
+                    TwoPhaseAggKind::MaxValue => match &acc.max_val {
+                        Some((dt, v)) => (*dt, Some(v.clone())),
+                        None => (acc.sample_type.unwrap_or(TSDataType::Double), None),
+                    },
+                    TwoPhaseAggKind::FirstValue => match &acc.first_val {
+                        Some((_, dt, v)) => (*dt, Some(v.clone())),
+                        None => (acc.sample_type.unwrap_or(TSDataType::Double), None),
+                    },
+                    TwoPhaseAggKind::LastValue => match &acc.last_val {
+                        Some((_, dt, v)) => (*dt, Some(v.clone())),
+                        None => (acc.sample_type.unwrap_or(TSDataType::Double), None),
+                    },
+                    TwoPhaseAggKind::MinTime => {
+                        (TSDataType::Int64, acc.min_time.map(TsValue::Int64))
+                    }
+                    TwoPhaseAggKind::MaxTime => {
+                        (TSDataType::Int64, acc.max_time.map(TsValue::Int64))
+                    }
+                };
+                out_cols.push(col_label);
+                out_types.push(dt.as_java_name().to_string());
+                ts_columns.push(TsColumn::new(dt, vec![val]));
+            }
+        }
+
+        let times = if ts_columns.is_empty() {
+            Vec::new()
+        } else {
+            vec![0i64]
+        };
+        let block = TsBlock::new(times, ts_columns)?;
+        Ok(DistributedQueryResult {
+            columns: out_cols,
+            data_types: out_types,
+            block,
+            wire_bytes_transferred,
+            used_two_phase_agg: true,
+        })
     }
 
     fn merge_responses(responses: Vec<InternalRpcResponse>) -> Result<DistributedQueryResult> {
+        let mut wire_bytes_transferred = 0usize;
         let mut columns: Vec<String> = Vec::new();
         let mut data_types: Vec<String> = Vec::new();
         let mut col_types: Vec<TSDataType> = Vec::new();
@@ -1774,6 +2223,7 @@ impl DistributedTcpExchange {
         let mut seq_fallback: i64 = 0;
 
         for resp in responses {
+            wire_bytes_transferred += response_wire_bytes(&resp);
             if resp.code != TSStatusCode::SuccessStatus.code() {
                 return Err(IoTDBError::status(
                     TSStatusCode::from_code(resp.code)
@@ -1837,6 +2287,8 @@ impl DistributedTcpExchange {
             columns,
             data_types,
             block,
+            wire_bytes_transferred,
+            used_two_phase_agg: false,
         })
     }
 }
@@ -2817,6 +3269,14 @@ impl ClusterRuntime {
         Ok(())
     }
 
+    async fn submit_ddl_procedure_best_effort(&self, kind: ProcedureKind) {
+        let _ = ConfigControlClient::call_any(
+            &self.seed_config_nodes,
+            &ConfigControlRequest::SubmitProcedure { kind },
+        )
+        .await;
+    }
+
     /// Executes `MIGRATE REGION`, `EXTEND REGION`, `REMOVE REGION`, or `REMOVE DATANODE` SQL
     /// after verifying `SystemPrivilege::Maintain`.
     pub async fn execute_cluster_ops_command(
@@ -3346,8 +3806,31 @@ impl ClusterRuntime {
                 )
                 .await
             }
-            TreeStatement::CreateDatabase { path, .. }
-            | TreeStatement::SetTtl { path, .. }
+            TreeStatement::CreateDatabase { path, .. } => {
+                let db = Self::extract_db_from_device(&path);
+                self.broadcast_ddl(server, &db, sql).await?;
+                self.submit_ddl_procedure_best_effort(ProcedureKind::CreateDatabase {
+                    database: db,
+                    ttl_ms: None,
+                    schema_rf: 1,
+                    data_rf: self.data_replication_factor,
+                    step: CreateDbStep::PersistMeta,
+                })
+                .await;
+                Ok(())
+            }
+            TreeStatement::DeleteDatabase { patterns } => {
+                self.broadcast_ddl(server, "root", sql).await?;
+                for pat in patterns {
+                    self.submit_ddl_procedure_best_effort(ProcedureKind::DropDatabase {
+                        database: pat,
+                        step: DropDbStep::InvalidateDataNodes,
+                    })
+                    .await;
+                }
+                Ok(())
+            }
+            TreeStatement::SetTtl { path, .. }
             | TreeStatement::UnsetTtl { path }
             | TreeStatement::CreateTimeseries { path, .. }
             | TreeStatement::AlterTimeseries { path, .. } => {
@@ -3562,7 +4045,14 @@ impl ClusterRuntime {
             return Self::execute_local_tree_query(server, sql, username);
         }
 
-        // Multi-region fan-out: query 1 healthy replica per distinct DataRegion.
+        // Multi-region fan-out: query 1 healthy replica per distinct DataRegion, automatically
+        // pushing down two-phase partial aggregations when the SQL is a pure global aggregate.
+        let two_phase = plan_two_phase_tree_aggregation(trimmed);
+        let shard_sql = two_phase
+            .as_ref()
+            .map(|p| p.partial_sql.as_str())
+            .unwrap_or(sql);
+
         let mut shard_ids = Vec::new();
         for reg in matching_regions {
             if let Some(dn_id) = Self::pick_healthy_replicas_ordered(&ov, reg)
@@ -3579,14 +4069,14 @@ impl ClusterRuntime {
         let mut remote_endpoints = Vec::new();
         for dn_id in shard_ids {
             if dn_id == self_id {
-                responses.push(Self::execute_local_tree_query(server, sql, username));
+                responses.push(Self::execute_local_tree_query(server, shard_sql, username));
             } else if let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) {
                 remote_endpoints.push(ep);
             }
         }
         if !remote_endpoints.is_empty() {
             let cmd = InternalRpcCommand::ExecuteQueryFragment {
-                sql: sql.to_string(),
+                sql: shard_sql.to_string(),
                 username: username.to_string(),
             };
             let mut tasks = Vec::with_capacity(remote_endpoints.len());
@@ -3603,7 +4093,11 @@ impl ClusterRuntime {
             }
         }
 
-        match DistributedTcpExchange::merge_responses(responses) {
+        let merged_res = match two_phase.as_ref() {
+            Some(plan) => DistributedTcpExchange::merge_two_phase_agg(plan, responses),
+            None => DistributedTcpExchange::merge_responses(responses),
+        };
+        match merged_res {
             Ok(merged) => {
                 let frame = merged.block.serialize_to_bytes().unwrap_or_default();
                 InternalRpcResponse {
@@ -3611,7 +4105,7 @@ impl ClusterRuntime {
                     message: "OK".to_string(),
                     columns: merged.columns,
                     data_types: merged.data_types,
-                    ignore_time_stamp: false,
+                    ignore_time_stamp: merged.used_two_phase_agg,
                     tsblock_frames: if frame.is_empty() {
                         vec![]
                     } else {
@@ -4224,10 +4718,61 @@ impl ClusterRuntime {
                 .await
             }
             // Table DDL: apply locally and broadcast to all peer DataNodes with hinted handoff.
-            Statement::CreateDB { .. }
-            | Statement::AlterDB { .. }
-            | Statement::CreateTable { .. }
-            | Statement::AlterTable { .. } => {
+            Statement::CreateDB { name, .. } => {
+                let resp = self
+                    .broadcast_table_ddl(
+                        server,
+                        sql,
+                        username,
+                        session_db,
+                        caller_session_id,
+                        stmt_id,
+                    )
+                    .await;
+                if resp.status.code == TSStatusCode::SuccessStatus.code() {
+                    let db_key = format!("table:{}", strip_ident_quotes(name));
+                    self.submit_ddl_procedure_best_effort(ProcedureKind::CreateDatabase {
+                        database: db_key,
+                        ttl_ms: None,
+                        schema_rf: 1,
+                        data_rf: self.data_replication_factor,
+                        step: CreateDbStep::PersistMeta,
+                    })
+                    .await;
+                }
+                resp
+            }
+            Statement::CreateTable { target, .. } => {
+                let db_opt = target
+                    .database
+                    .as_deref()
+                    .or(session_db.as_deref())
+                    .map(strip_ident_quotes);
+                let resp = self
+                    .broadcast_table_ddl(
+                        server,
+                        sql,
+                        username,
+                        session_db,
+                        caller_session_id,
+                        stmt_id,
+                    )
+                    .await;
+                if resp.status.code == TSStatusCode::SuccessStatus.code() {
+                    if let Some(db) = db_opt {
+                        let tbl = strip_ident_quotes(&target.name);
+                        self.submit_ddl_procedure_best_effort(ProcedureKind::CreateTable {
+                            database: format!("table:{db}"),
+                            table: tbl,
+                            schema_json: sql.to_string(),
+                            step: CreateTableStep::PreCreate,
+                        })
+                        .await;
+                    }
+                }
+                resp
+            }
+            Statement::AlterDB { .. } | Statement::AlterTable { .. } => {
                 self.broadcast_table_ddl(
                     server,
                     sql,
@@ -4252,6 +4797,11 @@ impl ClusterRuntime {
                 if resp.status.code == TSStatusCode::SuccessStatus.code() {
                     let db_key = format!("table:{}", strip_ident_quotes(name));
                     self.partition_cache.invalidate_database(&db_key);
+                    self.submit_ddl_procedure_best_effort(ProcedureKind::DropDatabase {
+                        database: db_key,
+                        step: DropDbStep::InvalidateDataNodes,
+                    })
+                    .await;
                 }
                 resp
             }
@@ -4274,8 +4824,14 @@ impl ClusterRuntime {
                 if resp.status.code == TSStatusCode::SuccessStatus.code() {
                     if let Some(db) = db_opt {
                         let db_key = format!("table:{db}");
-                        self.partition_cache
-                            .invalidate_table(&db_key, &strip_ident_quotes(&target.name));
+                        let tbl = strip_ident_quotes(&target.name);
+                        self.partition_cache.invalidate_table(&db_key, &tbl);
+                        self.submit_ddl_procedure_best_effort(ProcedureKind::DropTable {
+                            database: db_key,
+                            table: tbl,
+                            step: DropTableStep::InvalidateDataNodes,
+                        })
+                        .await;
                     }
                 }
                 resp
