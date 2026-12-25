@@ -1716,8 +1716,9 @@ impl ClientRpcServer {
         };
         let cluster_rt = self.cluster.read().clone();
         let mut resp = if let Some(rt) = cluster_rt {
-            rt.execute_tree_statement_clustered(self, sql, &tree_sess)
+            rt.execute_tree_query(self, sql, &tree_sess.username)
                 .await
+                .into_ts_execute_resp()
         } else {
             execute_tree_statement(
                 sql,

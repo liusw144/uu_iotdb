@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod mqtt;
 pub mod prepared;
 pub mod query_manager;
+pub mod region_migrate;
 pub mod rest;
 pub mod rpc;
 pub mod session;
@@ -47,6 +48,10 @@ pub use prepared::{
     bind_prepared_sql, decode_prepared_parameters, encode_prepared_parameters, prepare_sql_template,
 };
 pub use query_manager::{ActiveQueryInfo, QueryManager};
+pub use region_migrate::{
+    parse_cluster_ops_sql, sha256_hex, ClusterOpsCommand, RegionSnapshotManifest,
+    SnapshotFileEntry, SNAPSHOT_CHUNK_BYTES,
+};
 pub use rest::RestServer;
 pub use rpc::{ClientRpcServer, CompactInputProtocol};
 pub use session::{

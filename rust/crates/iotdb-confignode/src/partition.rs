@@ -407,4 +407,121 @@ impl PartitionManager {
         self.raft.propose(rm_req)?;
         Ok(migrated)
     }
+
+    /// Extends `region_id`'s replica set by adding `to_dn_id` and commits via Raft
+    /// (`EXTEND REGION <region_id> TO <to_dn>`).
+    pub fn extend_region(
+        &self,
+        region_id: ConsensusGroupId,
+        to_dn_id: i32,
+    ) -> Result<RegionReplicaSet> {
+        let running_ids: Vec<i32> = self
+            .sm
+            .running_data_nodes()
+            .into_iter()
+            .map(|d| d.location.node_id)
+            .collect();
+        if !running_ids.contains(&to_dn_id) {
+            return Err(IoTDBError::status(
+                TSStatusCode::NoEnoughDataNode,
+                format!("target DataNode {to_dn_id} is not Running"),
+            ));
+        }
+
+        let mut region = self
+            .list_all_regions()
+            .into_iter()
+            .find(|r| r.region_id == region_id)
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("region {region_id:?} not found"),
+                )
+            })?;
+        if region.data_node_ids.contains(&to_dn_id) {
+            return Ok(region);
+        }
+        region.data_node_ids.push(to_dn_id);
+
+        let key = format!("{}:{}", region.region_id.dir_name(), region.region_id.id);
+        let val = serde_json::to_string(&region)
+            .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
+        let req = encode_command(&ClusterCommand::PutMeta {
+            namespace: NS_REGIONS.to_string(),
+            key,
+            value: val,
+        })?;
+        self.raft.propose(req)?;
+        Ok(region)
+    }
+
+    /// Removes `from_dn_id` from `region_id`'s replica set (requiring at least one surviving
+    /// replica) and commits via Raft (`REMOVE REGION <region_id> FROM <from_dn>`).
+    pub fn remove_region_replica(
+        &self,
+        region_id: ConsensusGroupId,
+        from_dn_id: i32,
+    ) -> Result<RegionReplicaSet> {
+        let mut region = self
+            .list_all_regions()
+            .into_iter()
+            .find(|r| r.region_id == region_id)
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("region {region_id:?} not found"),
+                )
+            })?;
+        let Some(pos) = region.data_node_ids.iter().position(|&id| id == from_dn_id) else {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("DataNode {from_dn_id} does not host region {region_id:?}"),
+            ));
+        };
+        if region.data_node_ids.len() <= 1 {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!(
+                    "cannot remove last remaining replica of region {region_id:?} from DataNode {from_dn_id}"
+                ),
+            ));
+        }
+        region.data_node_ids.remove(pos);
+        if region.leader_id == from_dn_id {
+            region.leader_id = region.data_node_ids[0];
+        }
+
+        let key = format!("{}:{}", region.region_id.dir_name(), region.region_id.id);
+        let val = serde_json::to_string(&region)
+            .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
+        let req = encode_command(&ClusterCommand::PutMeta {
+            namespace: NS_REGIONS.to_string(),
+            key,
+            value: val,
+        })?;
+        self.raft.propose(req)?;
+        Ok(region)
+    }
+
+    /// Removes `dn_id` from ConfigNode metadata after all its Region replicas have already been
+    /// migrated away by the data plane.
+    pub fn remove_datanode_record(&self, dn_id: i32) -> Result<()> {
+        let still_hosted: Vec<i32> = self
+            .list_all_regions()
+            .into_iter()
+            .filter(|r| r.data_node_ids.contains(&dn_id))
+            .map(|r| r.region_id.id)
+            .collect();
+        if !still_hosted.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!(
+                    "DataNode {dn_id} still hosts regions {still_hosted:?}; migrate them before removing metadata"
+                ),
+            ));
+        }
+        let rm_req = encode_command(&ClusterCommand::RemoveDataNode { node_id: dn_id })?;
+        self.raft.propose(rm_req)?;
+        Ok(())
+    }
 }

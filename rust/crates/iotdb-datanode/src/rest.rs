@@ -356,7 +356,7 @@ impl RestServer {
         let t0 = std::time::Instant::now();
         match (method, path) {
             ("POST", "/rest/v1/nonQuery") | ("POST", "/rest/v2/nonQuery") => {
-                let r = self.handle_tree_non_query(body).await;
+                let r = self.handle_tree_non_query(&username, body).await;
                 self.server.write_latency.observe(t0.elapsed());
                 r
             }
@@ -429,7 +429,11 @@ impl RestServer {
         }
     }
 
-    async fn handle_tree_non_query(&self, body: &[u8]) -> (u16, &'static str, Value) {
+    async fn handle_tree_non_query(
+        &self,
+        username: &str,
+        body: &[u8],
+    ) -> (u16, &'static str, Value) {
         let req: SqlReq = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => {
@@ -445,7 +449,10 @@ impl RestServer {
         };
         let cluster_rt = self.server.cluster.read().clone();
         let res = match cluster_rt {
-            Some(rt) => rt.execute_tree_non_query(&self.server, &req.sql).await,
+            Some(rt) => {
+                rt.execute_tree_non_query_as_user(&self.server, username, &req.sql)
+                    .await
+            }
             None => execute_tree_ddl_or_insert_sql(
                 &req.sql,
                 &self.server.tree_schema,

@@ -332,6 +332,24 @@ impl IoTConsensusNode {
         self.inner.lock().log.next_search_index
     }
 
+    /// Highest `search_index` currently assigned in the local WAL (`0` if empty).
+    pub fn last_search_index(&self) -> u64 {
+        self.inner.lock().log.next_search_index.saturating_sub(1)
+    }
+
+    /// Registers `peer_id` at an explicit starting `search_index` watermark (e.g., captured right
+    /// before taking a TsFile snapshot for online Region migration) so subsequent `sync_peer`
+    /// streams only the delta entries written concurrently with or after the snapshot.
+    pub fn register_peer_at_index(&self, peer_id: i32, start_index: u64) -> Result<()> {
+        if peer_id == self.node_id {
+            return Ok(());
+        }
+        let mut st = self.inner.lock();
+        st.peer_sync_index.insert(peer_id, start_index);
+        st.log.save_peer_sync(peer_id, start_index)?;
+        Ok(())
+    }
+
     /// Snapshot of currently tracked `peer_id -> acknowledged search_index`.
     pub fn peer_sync_snapshot(&self) -> BTreeMap<i32, u64> {
         self.inner.lock().peer_sync_index.clone()

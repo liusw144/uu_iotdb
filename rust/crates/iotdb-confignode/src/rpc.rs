@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
-use iotdb_consensus::{RaftNode, RaftRole};
+use iotdb_consensus::{ConsensusGroupId, RaftNode, RaftRole};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,6 +55,26 @@ pub enum ConfigControlRequest {
         replication_factor: usize,
     },
     GetClusterOverview,
+    MigrateRegion {
+        region_id: ConsensusGroupId,
+        from_dn_id: i32,
+        to_dn_id: i32,
+    },
+    ExtendRegion {
+        region_id: ConsensusGroupId,
+        to_dn_id: i32,
+    },
+    RemoveRegion {
+        region_id: ConsensusGroupId,
+        from_dn_id: i32,
+    },
+    RemoveDataNode {
+        dn_id: i32,
+        /// When `true`, assumes the caller has already migrated data-plane replicas and only
+        /// commits `ClusterCommand::RemoveDataNode`; when `false`, rebalances metadata first.
+        #[serde(default)]
+        metadata_only: bool,
+    },
 }
 
 /// Responses returned by [`ConfigControlServer`].
@@ -325,6 +345,134 @@ impl ConfigControlServer {
                 .await;
                 match res {
                     Ok(Ok(region)) => ConfigControlResponse::Partition { region },
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::MigrateRegion {
+                region_id,
+                from_dn_id,
+                to_dn_id,
+            } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let pm = Arc::clone(&self.partition_manager);
+                let res = tokio::task::spawn_blocking(move || {
+                    pm.migrate_region(region_id, from_dn_id, to_dn_id)
+                })
+                .await;
+                match res {
+                    Ok(Ok(_)) => ConfigControlResponse::Overview(self.build_overview()),
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::ExtendRegion {
+                region_id,
+                to_dn_id,
+            } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let pm = Arc::clone(&self.partition_manager);
+                let res =
+                    tokio::task::spawn_blocking(move || pm.extend_region(region_id, to_dn_id))
+                        .await;
+                match res {
+                    Ok(Ok(_)) => ConfigControlResponse::Overview(self.build_overview()),
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::RemoveRegion {
+                region_id,
+                from_dn_id,
+            } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let pm = Arc::clone(&self.partition_manager);
+                let res = tokio::task::spawn_blocking(move || {
+                    pm.remove_region_replica(region_id, from_dn_id)
+                })
+                .await;
+                match res {
+                    Ok(Ok(_)) => ConfigControlResponse::Overview(self.build_overview()),
+                    Ok(Err(e)) => {
+                        if e.status_code() == TSStatusCode::RedirectionRecommend {
+                            self.not_leader_resp()
+                        } else {
+                            ConfigControlResponse::Error {
+                                code: e.status_code().code(),
+                                message: e.to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::RemoveDataNode {
+                dn_id,
+                metadata_only,
+            } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let pm = Arc::clone(&self.partition_manager);
+                let res = tokio::task::spawn_blocking(move || {
+                    if metadata_only {
+                        pm.remove_datanode_record(dn_id)
+                    } else {
+                        pm.remove_datanode_and_rebalance(dn_id).map(|_| ())
+                    }
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => ConfigControlResponse::Overview(self.build_overview()),
                     Ok(Err(e)) => {
                         if e.status_code() == TSStatusCode::RedirectionRecommend {
                             self.not_leader_resp()

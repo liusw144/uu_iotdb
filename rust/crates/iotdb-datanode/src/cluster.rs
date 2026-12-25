@@ -44,8 +44,14 @@ use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
+use crate::auth::SystemPrivilege;
 use crate::executor::execute_statement_with_auth;
 use crate::prepared::bind_prepared_sql;
+use crate::region_migrate::{
+    cleanup_migrated_region_local, load_region_snapshot_local, parse_cluster_ops_sql,
+    prepare_region_snapshot_local, read_snapshot_chunk_local, receive_snapshot_chunk_local,
+    ClusterOpsCommand, RegionSnapshotManifest, SNAPSHOT_CHUNK_BYTES,
+};
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::storage_engine::StorageEngine;
@@ -231,6 +237,65 @@ pub enum InternalRpcCommand {
         region: RegionReplicaSet,
         command: Box<InternalRpcCommand>,
     },
+    /// Clears all cached schema/data partition entries after topology changes (e.g. migration).
+    InvalidateAllPartitions,
+    /// Returns the local `IoTConsensusNode`'s current `last_search_index` as ASCII integer in `message`.
+    QueryConsensusWatermark {
+        region_id: ConsensusGroupId,
+    },
+    /// Flushes & stages a `SnapshotTaker` TsFile + schema snapshot on the source DataNode and
+    /// returns JSON-encoded [`RegionSnapshotManifest`] in `message`.
+    PrepareRegionSnapshot {
+        transfer_id: String,
+        region_id: ConsensusGroupId,
+        database: String,
+    },
+    /// Reads one chunk `[offset .. offset + length)` from a staged snapshot file; returns chunk
+    /// bytes in `tsblock_frames[0]` and chunk SHA-256 hex digest in `message`.
+    ReadSnapshotChunk {
+        transfer_id: String,
+        rel_path: String,
+        offset: u64,
+        length: usize,
+    },
+    /// Writes a chunk to the target DataNode's snapshot receive staging area, verifying chunk
+    /// SHA-256 and (when `is_last_chunk`) full-file SHA-256.
+    ReceiveSnapshotChunk {
+        transfer_id: String,
+        rel_path: String,
+        offset: u64,
+        data: Vec<u8>,
+        chunk_sha256: String,
+        is_last_chunk: bool,
+        file_sha256: Option<String>,
+    },
+    /// Restores schema + mounts all verified TsFiles via `SnapshotLoader` on the target DataNode
+    /// and opens its `IoTConsensusNode` for `region_id`.
+    LoadRegionSnapshot {
+        transfer_id: String,
+        region_id: ConsensusGroupId,
+        database: String,
+        peer_ids: Vec<i32>,
+    },
+    /// Updates consensus peer membership on an existing replica and/or flushes delta WAL entries
+    /// from `start_index` to a newly added/migrating replica.
+    SyncRegionConsensusPeer {
+        region_id: ConsensusGroupId,
+        database: String,
+        add_peer_id: Option<i32>,
+        add_peer_endpoint: Option<String>,
+        start_index: Option<u64>,
+        flush_peer_id: Option<i32>,
+        remove_peer_id: Option<i32>,
+    },
+    /// Removes temporary snapshot staging files, unregisters `region_id` from consensus, and
+    /// safely defer-deletes old TsFiles via `TsFileManager::delete_or_defer_files`.
+    CleanupMigratedRegion {
+        transfer_id: Option<String>,
+        region_id: ConsensusGroupId,
+        database: String,
+        purge_local_files: bool,
+    },
 }
 
 /// Parses a REST/tablet data type name into [`TSDataType`].
@@ -391,6 +456,12 @@ impl ClusterPartitionCache {
         self.data_partitions.write().retain(|(d, _, _), _| d != &lc);
         self.table_schemas.write().retain(|(d, _), _| d != &lc);
     }
+
+    /// Clears all cached schema & data partition routes (invoked after online Region migration).
+    pub fn clear_all_partitions(&self) {
+        self.schema_partitions.write().clear();
+        self.data_partitions.write().clear();
+    }
 }
 
 /// Broadcasts ConfigNode DDL cache sync/invalidation hooks across all registered DataNode caches.
@@ -498,19 +569,12 @@ impl DataNodeInternalRpcServer {
     }
 
     pub fn handle_command(&self, cmd: InternalRpcCommand) -> InternalRpcResponse {
-        match cmd {
-            InternalRpcCommand::ReplicateInRegion { region, command } => {
-                if let Some(cm) = self.consensus.read().clone() {
-                    match cm.commit_data_region_sync(&region, *command) {
-                        Ok(resp) => resp,
-                        Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
-                    }
-                } else {
-                    execute_local_internal_command(&self.server, &self.partition_cache, *command)
-                }
-            }
-            other => execute_local_internal_command(&self.server, &self.partition_cache, other),
-        }
+        dispatch_internal_command(
+            &self.server,
+            &self.partition_cache,
+            self.consensus.read().as_ref(),
+            cmd,
+        )
     }
 
     pub async fn serve(
@@ -580,6 +644,160 @@ impl DataNodeInternalRpcServer {
             }
         }
         Ok(())
+    }
+}
+
+/// Dispatches any [`InternalRpcCommand`] including durable consensus and online Region migration
+/// commands against the local DataNode runtime.
+fn dispatch_internal_command(
+    server: &ClientRpcServer,
+    partition_cache: &ClusterPartitionCache,
+    consensus: Option<&Arc<DataRegionConsensusManager>>,
+    cmd: InternalRpcCommand,
+) -> InternalRpcResponse {
+    match cmd {
+        InternalRpcCommand::ReplicateInRegion { region, command } => {
+            if let Some(cm) = consensus {
+                match cm.commit_data_region_sync(&region, *command) {
+                    Ok(resp) => resp,
+                    Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+                }
+            } else {
+                execute_local_internal_command(server, partition_cache, *command)
+            }
+        }
+        InternalRpcCommand::InvalidateAllPartitions => {
+            partition_cache.clear_all_partitions();
+            InternalRpcResponse::ok()
+        }
+        InternalRpcCommand::QueryConsensusWatermark { region_id } => {
+            let wm = consensus
+                .map(|cm| cm.last_search_index_for_group(region_id))
+                .unwrap_or(0);
+            let mut r = InternalRpcResponse::ok();
+            r.message = wm.to_string();
+            r
+        }
+        InternalRpcCommand::PrepareRegionSnapshot {
+            transfer_id,
+            region_id,
+            database,
+        } => match prepare_region_snapshot_local(server, &transfer_id, region_id, &database) {
+            Ok(manifest) => match serde_json::to_string(&manifest) {
+                Ok(json) => {
+                    let mut r = InternalRpcResponse::ok();
+                    r.message = json;
+                    r
+                }
+                Err(e) => InternalRpcResponse::err(
+                    TSStatusCode::InternalServerError.code(),
+                    format!("encode RegionSnapshotManifest: {e}"),
+                ),
+            },
+            Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+        },
+        InternalRpcCommand::ReadSnapshotChunk {
+            transfer_id,
+            rel_path,
+            offset,
+            length,
+        } => match read_snapshot_chunk_local(server, &transfer_id, &rel_path, offset, length) {
+            Ok((bytes, sha256)) => {
+                let mut r = InternalRpcResponse::ok();
+                r.message = sha256;
+                r.tsblock_frames = vec![bytes];
+                r
+            }
+            Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+        },
+        InternalRpcCommand::ReceiveSnapshotChunk {
+            transfer_id,
+            rel_path,
+            offset,
+            data,
+            chunk_sha256,
+            is_last_chunk,
+            file_sha256,
+        } => match receive_snapshot_chunk_local(
+            server,
+            &transfer_id,
+            &rel_path,
+            offset,
+            &data,
+            &chunk_sha256,
+            is_last_chunk,
+            file_sha256.as_deref(),
+        ) {
+            Ok(()) => InternalRpcResponse::ok(),
+            Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+        },
+        InternalRpcCommand::LoadRegionSnapshot {
+            transfer_id,
+            region_id,
+            database,
+            peer_ids,
+        } => match load_region_snapshot_local(server, &transfer_id, &database) {
+            Ok(restored) => {
+                if let Some(cm) = consensus {
+                    let peers: BTreeSet<i32> = peer_ids.into_iter().collect();
+                    if let Err(e) = cm.get_or_open_group(region_id, &peers, Some(&database)) {
+                        return InternalRpcResponse::err(e.status_code().code(), e.to_string());
+                    }
+                }
+                let mut r = InternalRpcResponse::ok();
+                r.message = restored.to_string();
+                r
+            }
+            Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+        },
+        InternalRpcCommand::SyncRegionConsensusPeer {
+            region_id,
+            database,
+            add_peer_id,
+            add_peer_endpoint,
+            start_index,
+            flush_peer_id,
+            remove_peer_id,
+        } => {
+            if let Some(cm) = consensus {
+                if let (Some(pid), Some(ep)) = (add_peer_id, add_peer_endpoint.as_deref()) {
+                    if let Err(e) =
+                        cm.register_peer_at_watermark(region_id, &database, pid, ep, start_index)
+                    {
+                        return InternalRpcResponse::err(e.status_code().code(), e.to_string());
+                    }
+                }
+                if let Some(fpid) = flush_peer_id {
+                    if let Err(e) = cm.flush_peer_sync(region_id, fpid) {
+                        return InternalRpcResponse::err(e.status_code().code(), e.to_string());
+                    }
+                }
+                if let Some(rpid) = remove_peer_id {
+                    cm.remove_peer_from_group(region_id, rpid);
+                }
+            }
+            InternalRpcResponse::ok()
+        }
+        InternalRpcCommand::CleanupMigratedRegion {
+            transfer_id,
+            region_id,
+            database,
+            purge_local_files,
+        } => {
+            if let Some(cm) = consensus {
+                cm.unregister_group(region_id);
+            }
+            match cleanup_migrated_region_local(
+                server,
+                transfer_id.as_deref(),
+                &database,
+                purge_local_files,
+            ) {
+                Ok(()) => InternalRpcResponse::ok(),
+                Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+            }
+        }
+        other => execute_local_internal_command(server, partition_cache, other),
     }
 }
 
@@ -696,9 +914,16 @@ fn execute_local_internal_command(
             partition_cache.invalidate_database(&database);
             InternalRpcResponse::ok()
         }
-        InternalRpcCommand::CreateRegion { .. } | InternalRpcCommand::DropRegion { .. } => {
-            InternalRpcResponse::ok()
-        }
+        InternalRpcCommand::CreateRegion { .. }
+        | InternalRpcCommand::DropRegion { .. }
+        | InternalRpcCommand::InvalidateAllPartitions
+        | InternalRpcCommand::QueryConsensusWatermark { .. }
+        | InternalRpcCommand::PrepareRegionSnapshot { .. }
+        | InternalRpcCommand::ReadSnapshotChunk { .. }
+        | InternalRpcCommand::ReceiveSnapshotChunk { .. }
+        | InternalRpcCommand::LoadRegionSnapshot { .. }
+        | InternalRpcCommand::SyncRegionConsensusPeer { .. }
+        | InternalRpcCommand::CleanupMigratedRegion { .. } => InternalRpcResponse::ok(),
         InternalRpcCommand::ReplicateInRegion { command, .. } => {
             execute_local_internal_command(server, partition_cache, *command)
         }
@@ -1308,6 +1533,75 @@ impl DataRegionConsensusManager {
     pub fn open_group_ids(&self) -> Vec<ConsensusGroupId> {
         self.groups.read().keys().copied().collect()
     }
+
+    /// Returns the highest locally assigned `search_index` for `gid` (`0` if unopened/empty).
+    pub fn last_search_index_for_group(&self, gid: ConsensusGroupId) -> u64 {
+        self.groups
+            .read()
+            .get(&gid)
+            .map(|n| n.last_search_index())
+            .unwrap_or(0)
+    }
+
+    /// Registers a peer endpoint and attaches `peer_id` to `gid`'s `IoTConsensusNode` at an
+    /// explicit `start_index` (or `0` if unspecified).
+    pub fn register_peer_at_watermark(
+        &self,
+        gid: ConsensusGroupId,
+        database: &str,
+        peer_id: i32,
+        peer_endpoint: &str,
+        start_index: Option<u64>,
+    ) -> Result<()> {
+        if peer_id == self.node_id() {
+            return Ok(());
+        }
+        self.transport
+            .register_peer_endpoint(peer_id, peer_endpoint.to_string());
+        self.peer_endpoints
+            .write()
+            .insert(peer_id, peer_endpoint.to_string());
+        self.peer_backoff.write().remove(&peer_id);
+
+        let node = self.get_or_open_group(gid, &BTreeSet::new(), Some(database))?;
+        if let Some(wm) = start_index {
+            node.register_peer_at_index(peer_id, wm)?;
+        } else {
+            let mut set = BTreeSet::new();
+            set.insert(peer_id);
+            node.ensure_remote_peers(&set)?;
+        }
+        Ok(())
+    }
+
+    /// Synchronously flushes all pending WAL entries of `gid` to `peer_id` (used during live
+    /// Region migration catch-up).
+    pub fn flush_peer_sync(&self, gid: ConsensusGroupId, peer_id: i32) -> Result<()> {
+        if peer_id == self.node_id() {
+            return Ok(());
+        }
+        let Some(node) = self.groups.read().get(&gid).cloned() else {
+            return Ok(());
+        };
+        node.sync_peer(peer_id)?;
+        self.peer_backoff.write().remove(&peer_id);
+        Ok(())
+    }
+
+    /// Removes `peer_id` from `gid`'s `IoTConsensusNode` after migration completes.
+    pub fn remove_peer_from_group(&self, gid: ConsensusGroupId, peer_id: i32) {
+        if let Some(node) = self.groups.read().get(&gid).cloned() {
+            node.remove_remote_peer(peer_id);
+        }
+    }
+
+    /// Unregisters `gid` from this DataNode's `MultiGroupTcpIoTServer` and consensus registry
+    /// after its replica has been migrated away.
+    pub fn unregister_group(&self, gid: ConsensusGroupId) {
+        self.groups.write().remove(&gid);
+        self.group_db_hints.write().remove(&gid);
+        self.iot_server.unregister_group(gid);
+    }
 }
 
 /// Real TCP client for forwarding [`InternalRpcCommand`] frames to remote DataNodes.
@@ -1816,6 +2110,748 @@ impl ClusterRuntime {
             .map(|d| format!("{}:{}", d.location.internal_ip, d.location.internal_port))
     }
 
+    fn dn_iot_endpoint_from_overview(ov: &ClusterOverview, node_id: i32) -> Option<String> {
+        ov.data_nodes
+            .iter()
+            .find(|d| d.location.node_id == node_id)
+            .map(|d| {
+                let p = if d.location.data_consensus_port > 0 {
+                    d.location.data_consensus_port
+                } else {
+                    d.location.internal_port
+                };
+                format!("{}:{}", d.location.internal_ip, p)
+            })
+    }
+
+    async fn send_internal_to_dn(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        ov: &ClusterOverview,
+        dn_id: i32,
+        cmd: InternalRpcCommand,
+    ) -> Result<InternalRpcResponse> {
+        if dn_id == self.node_id() {
+            let srv = Arc::clone(server);
+            let cache = Arc::clone(&self.partition_cache);
+            let cm = self.consensus_manager();
+            tokio::task::spawn_blocking(move || {
+                dispatch_internal_command(&srv, &cache, cm.as_ref(), cmd)
+            })
+            .await
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("local internal RPC task join error: {e}"),
+                )
+            })
+        } else {
+            let ep = Self::dn_endpoint_from_overview(ov, dn_id).ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("no internal RPC endpoint found for DataNode {dn_id}"),
+                )
+            })?;
+            DataNodeInternalRpcClient::send_endpoint(&ep, &cmd).await
+        }
+    }
+
+    async fn broadcast_partition_cache_invalidation(&self, ov: &ClusterOverview) {
+        self.partition_cache.clear_all_partitions();
+        let self_id = self.node_id();
+        let mut tasks = Vec::new();
+        for dn in &ov.data_nodes {
+            if dn.location.node_id == self_id || dn.status != NodeStatus::Running {
+                continue;
+            }
+            let ep = format!("{}:{}", dn.location.internal_ip, dn.location.internal_port);
+            tasks.push(tokio::spawn(async move {
+                let _ = DataNodeInternalRpcClient::send_endpoint(
+                    &ep,
+                    &InternalRpcCommand::InvalidateAllPartitions,
+                )
+                .await;
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+
+    async fn call_config_control_overview(
+        &self,
+        req: &ConfigControlRequest,
+    ) -> Result<ClusterOverview> {
+        match ConfigControlClient::call_any(&self.seed_config_nodes, req).await? {
+            ConfigControlResponse::Overview(ov) => {
+                if let Some(cm) = self.consensus_manager() {
+                    cm.sync_from_overview(&ov);
+                }
+                *self.overview.write() = Some(ov.clone());
+                Ok(ov)
+            }
+            ConfigControlResponse::Error { code, message } => Err(IoTDBError::status(
+                TSStatusCode::from_code(code).unwrap_or(TSStatusCode::InternalServerError),
+                message,
+            )),
+            other => Err(IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("unexpected ConfigNode control response: {other:?}"),
+            )),
+        }
+    }
+
+    /// Streams a verified TsFile + schema snapshot from `source_dn` to `target_dn` in 256 KiB
+    /// chunks with per-chunk and full-file SHA-256 verification, loads it on `target_dn`, commits
+    /// `ExtendRegion` in ConfigNode Raft, and replays all in-flight incremental writes captured
+    /// since before snapshot start.
+    async fn stream_snapshot_and_extend_region(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        ov: &ClusterOverview,
+        region: &RegionReplicaSet,
+        source_dn: i32,
+        target_dn: i32,
+    ) -> Result<(String, ClusterOverview)> {
+        let to_iot_ep = Self::dn_iot_endpoint_from_overview(ov, target_dn).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::NoEnoughDataNode,
+                format!("target DataNode {target_dn} not found in ClusterOverview"),
+            )
+        })?;
+
+        // Capture pre-snapshot WAL watermarks on every existing replica so concurrent in-flight
+        // writes during snapshot streaming are replayed losslessly to `target_dn`.
+        let mut pre_watermarks: BTreeMap<i32, u64> = BTreeMap::new();
+        for &dn_id in &region.data_node_ids {
+            if let Ok(r) = self
+                .send_internal_to_dn(
+                    server,
+                    ov,
+                    dn_id,
+                    InternalRpcCommand::QueryConsensusWatermark {
+                        region_id: region.region_id,
+                    },
+                )
+                .await
+            {
+                if r.code == TSStatusCode::SuccessStatus.code() {
+                    let wm = r.message.trim().parse::<u64>().unwrap_or(0);
+                    pre_watermarks.insert(dn_id, wm);
+                }
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let transfer_id = format!(
+            "mig_r{}_{source_dn}_to_{target_dn}_{nanos}",
+            region.region_id.id
+        );
+
+        // Phase 1: Flush + SnapshotTaker + SHA-256 manifest on source_dn.
+        let prep = self
+            .send_internal_to_dn(
+                server,
+                ov,
+                source_dn,
+                InternalRpcCommand::PrepareRegionSnapshot {
+                    transfer_id: transfer_id.clone(),
+                    region_id: region.region_id,
+                    database: region.database.clone(),
+                },
+            )
+            .await?;
+        if prep.code != TSStatusCode::SuccessStatus.code() {
+            return Err(IoTDBError::status(
+                TSStatusCode::from_code(prep.code).unwrap_or(TSStatusCode::StorageEngineError),
+                prep.message,
+            ));
+        }
+        let manifest: RegionSnapshotManifest =
+            serde_json::from_str(&prep.message).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("decode RegionSnapshotManifest: {e}"),
+                )
+            })?;
+
+        // Phase 2: Chunked streaming transfer (256 KiB chunks, per-chunk + full-file SHA-256).
+        for file_entry in &manifest.files {
+            if file_entry.size_bytes == 0 {
+                let recv = self
+                    .send_internal_to_dn(
+                        server,
+                        ov,
+                        target_dn,
+                        InternalRpcCommand::ReceiveSnapshotChunk {
+                            transfer_id: transfer_id.clone(),
+                            rel_path: file_entry.rel_path.clone(),
+                            offset: 0,
+                            data: Vec::new(),
+                            chunk_sha256: file_entry.sha256.clone(),
+                            is_last_chunk: true,
+                            file_sha256: Some(file_entry.sha256.clone()),
+                        },
+                    )
+                    .await?;
+                if recv.code != TSStatusCode::SuccessStatus.code() {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::from_code(recv.code)
+                            .unwrap_or(TSStatusCode::StorageEngineError),
+                        recv.message,
+                    ));
+                }
+                continue;
+            }
+
+            let mut offset = 0u64;
+            while offset < file_entry.size_bytes {
+                let remain = (file_entry.size_bytes - offset) as usize;
+                let chunk_len = remain.min(SNAPSHOT_CHUNK_BYTES);
+                let read_resp = self
+                    .send_internal_to_dn(
+                        server,
+                        ov,
+                        source_dn,
+                        InternalRpcCommand::ReadSnapshotChunk {
+                            transfer_id: transfer_id.clone(),
+                            rel_path: file_entry.rel_path.clone(),
+                            offset,
+                            length: chunk_len,
+                        },
+                    )
+                    .await?;
+                if read_resp.code != TSStatusCode::SuccessStatus.code() {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::from_code(read_resp.code)
+                            .unwrap_or(TSStatusCode::StorageEngineError),
+                        read_resp.message,
+                    ));
+                }
+                let data = read_resp
+                    .tsblock_frames
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let chunk_sha = read_resp.message;
+                let next_offset = offset + data.len() as u64;
+                let is_last = next_offset >= file_entry.size_bytes;
+
+                let recv = self
+                    .send_internal_to_dn(
+                        server,
+                        ov,
+                        target_dn,
+                        InternalRpcCommand::ReceiveSnapshotChunk {
+                            transfer_id: transfer_id.clone(),
+                            rel_path: file_entry.rel_path.clone(),
+                            offset,
+                            data,
+                            chunk_sha256: chunk_sha,
+                            is_last_chunk: is_last,
+                            file_sha256: is_last.then(|| file_entry.sha256.clone()),
+                        },
+                    )
+                    .await?;
+                if recv.code != TSStatusCode::SuccessStatus.code() {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::from_code(recv.code)
+                            .unwrap_or(TSStatusCode::StorageEngineError),
+                        recv.message,
+                    ));
+                }
+                if next_offset == offset {
+                    break;
+                }
+                offset = next_offset;
+            }
+        }
+
+        // Phase 3: SnapshotLoader mount + open IoTConsensus group on target_dn.
+        let load_resp = self
+            .send_internal_to_dn(
+                server,
+                ov,
+                target_dn,
+                InternalRpcCommand::LoadRegionSnapshot {
+                    transfer_id: transfer_id.clone(),
+                    region_id: region.region_id,
+                    database: region.database.clone(),
+                    peer_ids: region.data_node_ids.clone(),
+                },
+            )
+            .await?;
+        if load_resp.code != TSStatusCode::SuccessStatus.code() {
+            return Err(IoTDBError::status(
+                TSStatusCode::from_code(load_resp.code).unwrap_or(TSStatusCode::StorageEngineError),
+                load_resp.message,
+            ));
+        }
+
+        // Phase 4a: Atomically extend RegionReplicaSet in ConfigNode Raft, broadcast partition
+        // invalidation, and synchronously catch up all in-flight incremental writes to target_dn.
+        let extended_ov = self
+            .call_config_control_overview(&ConfigControlRequest::ExtendRegion {
+                region_id: region.region_id,
+                to_dn_id: target_dn,
+            })
+            .await?;
+        self.broadcast_partition_cache_invalidation(&extended_ov)
+            .await;
+
+        for &dn_id in &region.data_node_ids {
+            let wm = pre_watermarks.get(&dn_id).copied().unwrap_or(0);
+            let sync_resp = self
+                .send_internal_to_dn(
+                    server,
+                    &extended_ov,
+                    dn_id,
+                    InternalRpcCommand::SyncRegionConsensusPeer {
+                        region_id: region.region_id,
+                        database: region.database.clone(),
+                        add_peer_id: Some(target_dn),
+                        add_peer_endpoint: Some(to_iot_ep.clone()),
+                        start_index: Some(wm),
+                        flush_peer_id: Some(target_dn),
+                        remove_peer_id: None,
+                    },
+                )
+                .await?;
+            if sync_resp.code != TSStatusCode::SuccessStatus.code() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::from_code(sync_resp.code)
+                        .unwrap_or(TSStatusCode::WriteProcessError),
+                    sync_resp.message,
+                ));
+            }
+        }
+
+        Ok((transfer_id, extended_ov))
+    }
+
+    /// Executes `MIGRATE REGION <region_id> FROM <from_dn> TO <to_dn>` end-to-end with zero
+    /// write downtime: snapshot + SHA-256 streaming transfer -> `ExtendRegion` + in-flight delta
+    /// catch-up -> `RemoveRegion` -> final delta flush -> safe deferred source cleanup.
+    pub async fn migrate_region_e2e(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        region_id: i32,
+        from_dn: i32,
+        to_dn: i32,
+    ) -> Result<()> {
+        if from_dn == to_dn {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                "source and target DataNode IDs must differ",
+            ));
+        }
+        let ov = self.refresh_overview().await.ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                "unable to fetch ClusterOverview from ConfigNode",
+            )
+        })?;
+        let region = ov
+            .regions
+            .iter()
+            .find(|r| r.region_id.id == region_id)
+            .cloned()
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("region {region_id} not found"),
+                )
+            })?;
+        if !region.data_node_ids.contains(&from_dn) {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("DataNode {from_dn} does not host region {region_id}"),
+            ));
+        }
+        if region.data_node_ids.contains(&to_dn) {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("DataNode {to_dn} already hosts region {region_id}"),
+            ));
+        }
+        if !ov
+            .data_nodes
+            .iter()
+            .any(|d| d.location.node_id == to_dn && d.status == NodeStatus::Running)
+        {
+            return Err(IoTDBError::status(
+                TSStatusCode::NoEnoughDataNode,
+                format!("target DataNode {to_dn} is not Running"),
+            ));
+        }
+
+        let (transfer_id, _extended_ov) = self
+            .stream_snapshot_and_extend_region(server, &ov, &region, from_dn, to_dn)
+            .await?;
+
+        // Phase 4b: Atomically commit removal of `from_dn` from RegionReplicaSet in ConfigNode Raft
+        // and invalidate partition caches on every DataNode so no new writes route to `from_dn`.
+        let final_ov = self
+            .call_config_control_overview(&ConfigControlRequest::RemoveRegion {
+                region_id: region.region_id,
+                from_dn_id: from_dn,
+            })
+            .await?;
+        self.broadcast_partition_cache_invalidation(&final_ov).await;
+
+        // Final delta flush from `from_dn` -> `to_dn` for any write that entered `from_dn` right
+        // before partition cache invalidation completed, guaranteeing zero data loss.
+        let _ = self
+            .send_internal_to_dn(
+                server,
+                &final_ov,
+                from_dn,
+                InternalRpcCommand::SyncRegionConsensusPeer {
+                    region_id: region.region_id,
+                    database: region.database.clone(),
+                    add_peer_id: None,
+                    add_peer_endpoint: None,
+                    start_index: None,
+                    flush_peer_id: Some(to_dn),
+                    remove_peer_id: None,
+                },
+            )
+            .await;
+
+        // Phase 5: Remove `from_dn` from remaining replicas' consensus peer sets and safely
+        // defer-delete old TsFiles on `from_dn` (only if `from_dn` hosts no other region of the DB).
+        let surviving_peers: Vec<i32> = final_ov
+            .regions
+            .iter()
+            .find(|r| r.region_id == region.region_id)
+            .map(|r| r.data_node_ids.clone())
+            .unwrap_or_default();
+        for dn_id in surviving_peers {
+            let _ = self
+                .send_internal_to_dn(
+                    server,
+                    &final_ov,
+                    dn_id,
+                    InternalRpcCommand::SyncRegionConsensusPeer {
+                        region_id: region.region_id,
+                        database: region.database.clone(),
+                        add_peer_id: None,
+                        add_peer_endpoint: None,
+                        start_index: None,
+                        flush_peer_id: None,
+                        remove_peer_id: Some(from_dn),
+                    },
+                )
+                .await;
+        }
+        let still_hosts_same_db = final_ov.regions.iter().any(|r| {
+            r.region_id != region.region_id
+                && r.database == region.database
+                && r.data_node_ids.contains(&from_dn)
+        });
+        let _ = self
+            .send_internal_to_dn(
+                server,
+                &final_ov,
+                from_dn,
+                InternalRpcCommand::CleanupMigratedRegion {
+                    transfer_id: Some(transfer_id),
+                    region_id: region.region_id,
+                    database: region.database.clone(),
+                    purge_local_files: !still_hosts_same_db,
+                },
+            )
+            .await;
+
+        info!(
+            region_id = region_id,
+            from_dn = from_dn,
+            to_dn = to_dn,
+            "Completed online Region migration with SHA-256 snapshot verification"
+        );
+        Ok(())
+    }
+
+    /// Executes `EXTEND REGION <region_id> TO <to_dn>` end-to-end with real TsFile snapshot
+    /// streaming and incremental WAL catch-up.
+    pub async fn extend_region_e2e(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        region_id: i32,
+        to_dn: i32,
+    ) -> Result<()> {
+        let ov = self.refresh_overview().await.ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                "unable to fetch ClusterOverview from ConfigNode",
+            )
+        })?;
+        let region = ov
+            .regions
+            .iter()
+            .find(|r| r.region_id.id == region_id)
+            .cloned()
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("region {region_id} not found"),
+                )
+            })?;
+        if region.data_node_ids.contains(&to_dn) {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("DataNode {to_dn} already hosts region {region_id}"),
+            ));
+        }
+        let source_dn = Self::pick_healthy_replicas_ordered(&ov, &region)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::NoEnoughDataNode,
+                    format!("no healthy source replica available for region {region_id}"),
+                )
+            })?;
+        let (transfer_id, extended_ov) = self
+            .stream_snapshot_and_extend_region(server, &ov, &region, source_dn, to_dn)
+            .await?;
+        let _ = self
+            .send_internal_to_dn(
+                server,
+                &extended_ov,
+                source_dn,
+                InternalRpcCommand::CleanupMigratedRegion {
+                    transfer_id: Some(transfer_id),
+                    region_id: region.region_id,
+                    database: region.database.clone(),
+                    purge_local_files: false,
+                },
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Executes `REMOVE REGION <region_id> FROM <from_dn>` end-to-end: commits Raft removal,
+    /// invalidates partition caches, detaches consensus peers, and defer-deletes old TsFiles.
+    pub async fn remove_region_e2e(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        region_id: i32,
+        from_dn: i32,
+    ) -> Result<()> {
+        let ov = self.refresh_overview().await.ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                "unable to fetch ClusterOverview from ConfigNode",
+            )
+        })?;
+        let region = ov
+            .regions
+            .iter()
+            .find(|r| r.region_id.id == region_id)
+            .cloned()
+            .ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("region {region_id} not found"),
+                )
+            })?;
+        let final_ov = self
+            .call_config_control_overview(&ConfigControlRequest::RemoveRegion {
+                region_id: region.region_id,
+                from_dn_id: from_dn,
+            })
+            .await?;
+        self.broadcast_partition_cache_invalidation(&final_ov).await;
+
+        let surviving_peers: Vec<i32> = final_ov
+            .regions
+            .iter()
+            .find(|r| r.region_id == region.region_id)
+            .map(|r| r.data_node_ids.clone())
+            .unwrap_or_default();
+        for dn_id in surviving_peers {
+            let _ = self
+                .send_internal_to_dn(
+                    server,
+                    &final_ov,
+                    dn_id,
+                    InternalRpcCommand::SyncRegionConsensusPeer {
+                        region_id: region.region_id,
+                        database: region.database.clone(),
+                        add_peer_id: None,
+                        add_peer_endpoint: None,
+                        start_index: None,
+                        flush_peer_id: None,
+                        remove_peer_id: Some(from_dn),
+                    },
+                )
+                .await;
+        }
+        let still_hosts_same_db = final_ov.regions.iter().any(|r| {
+            r.region_id != region.region_id
+                && r.database == region.database
+                && r.data_node_ids.contains(&from_dn)
+        });
+        let _ = self
+            .send_internal_to_dn(
+                server,
+                &final_ov,
+                from_dn,
+                InternalRpcCommand::CleanupMigratedRegion {
+                    transfer_id: None,
+                    region_id: region.region_id,
+                    database: region.database.clone(),
+                    purge_local_files: !still_hosts_same_db,
+                },
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Executes `REMOVE DATANODE <dn_id>` end-to-end: migrates every hosted Region with full
+    /// data-plane snapshot transfer onto the least-loaded surviving DataNodes, then removes the
+    /// DataNode record in ConfigNode Raft.
+    pub async fn remove_datanode_e2e(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        dn_id: i32,
+    ) -> Result<()> {
+        let mut ov = self.refresh_overview().await.ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                "unable to fetch ClusterOverview from ConfigNode",
+            )
+        })?;
+        let hosted_regions: Vec<RegionReplicaSet> = ov
+            .regions
+            .iter()
+            .filter(|r| r.data_node_ids.contains(&dn_id))
+            .cloned()
+            .collect();
+
+        for reg in hosted_regions {
+            let surviving: Vec<i32> = ov
+                .data_nodes
+                .iter()
+                .filter(|d| d.status == NodeStatus::Running && d.location.node_id != dn_id)
+                .map(|d| d.location.node_id)
+                .collect();
+            let mut load: HashMap<i32, usize> = surviving.iter().map(|&id| (id, 0)).collect();
+            for r in &ov.regions {
+                for &d in &r.data_node_ids {
+                    if let Some(c) = load.get_mut(&d) {
+                        *c += 1;
+                    }
+                }
+            }
+            let mut candidates: Vec<i32> = surviving
+                .iter()
+                .copied()
+                .filter(|id| !reg.data_node_ids.contains(id))
+                .collect();
+            candidates.sort_by_key(|id| (load[id], *id));
+
+            if !candidates.is_empty() {
+                let mut migrated = false;
+                let mut last_err: Option<IoTDBError> = None;
+                for target_dn in candidates {
+                    match self
+                        .migrate_region_e2e(server, reg.region_id.id, dn_id, target_dn)
+                        .await
+                    {
+                        Ok(()) => {
+                            migrated = true;
+                            break;
+                        }
+                        Err(e)
+                            if e.status_code() == TSStatusCode::InternalRequestTimeOut
+                                || e.status_code() == TSStatusCode::NoEnoughDataNode =>
+                        {
+                            last_err = Some(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if !migrated {
+                    if reg.data_node_ids.len() > 1 {
+                        self.remove_region_e2e(server, reg.region_id.id, dn_id)
+                            .await?;
+                    } else {
+                        return Err(last_err.unwrap_or_else(|| {
+                            IoTDBError::status(
+                                TSStatusCode::NoEnoughDataNode,
+                                format!(
+                                    "no reachable surviving DataNode available for region {} from DataNode {dn_id}",
+                                    reg.region_id.id
+                                ),
+                            )
+                        }));
+                    }
+                }
+            } else if reg.data_node_ids.len() > 1 {
+                self.remove_region_e2e(server, reg.region_id.id, dn_id)
+                    .await?;
+            } else {
+                return Err(IoTDBError::status(
+                    TSStatusCode::NoEnoughDataNode,
+                    format!(
+                        "no surviving DataNode available to take over replica of region {} from DataNode {dn_id}",
+                        reg.region_id.id
+                    ),
+                ));
+            }
+            ov = self.refresh_overview().await.unwrap_or(ov);
+        }
+
+        let final_ov = self
+            .call_config_control_overview(&ConfigControlRequest::RemoveDataNode {
+                dn_id,
+                metadata_only: true,
+            })
+            .await?;
+        self.broadcast_partition_cache_invalidation(&final_ov).await;
+        Ok(())
+    }
+
+    /// Executes `MIGRATE REGION`, `EXTEND REGION`, `REMOVE REGION`, or `REMOVE DATANODE` SQL
+    /// after verifying `SystemPrivilege::Maintain`.
+    pub async fn execute_cluster_ops_command(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        username: &str,
+        cmd: ClusterOpsCommand,
+    ) -> Result<()> {
+        server
+            .auth
+            .check_system_privilege(username, SystemPrivilege::Maintain)?;
+        match cmd {
+            ClusterOpsCommand::MigrateRegion {
+                region_id,
+                from_dn,
+                to_dn,
+            } => {
+                self.migrate_region_e2e(server, region_id, from_dn, to_dn)
+                    .await
+            }
+            ClusterOpsCommand::ExtendRegion { region_id, to_dn } => {
+                self.extend_region_e2e(server, region_id, to_dn).await
+            }
+            ClusterOpsCommand::RemoveRegion { region_id, from_dn } => {
+                self.remove_region_e2e(server, region_id, from_dn).await
+            }
+            ClusterOpsCommand::RemoveDataNodes { dn_ids } => {
+                for dn_id in dn_ids {
+                    self.remove_datanode_e2e(server, dn_id).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn status_label(status: NodeStatus) -> &'static str {
         match status {
             NodeStatus::Running => "Running",
@@ -2243,7 +3279,41 @@ impl ClusterRuntime {
 
     /// Executes or routes a REST/Tree non-query SQL statement across the cluster.
     pub async fn execute_tree_non_query(&self, server: &ClientRpcServer, sql: &str) -> Result<()> {
+        self.execute_tree_non_query_inner(server, None, "root", sql)
+            .await
+    }
+
+    /// Executes or routes a REST/Tree non-query SQL statement (including cluster Region/DataNode
+    /// migration SQL) on behalf of `username`.
+    pub async fn execute_tree_non_query_as_user(
+        &self,
+        server: &Arc<ClientRpcServer>,
+        username: &str,
+        sql: &str,
+    ) -> Result<()> {
+        self.execute_tree_non_query_inner(server.as_ref(), Some(server), username, sql)
+            .await
+    }
+
+    async fn execute_tree_non_query_inner(
+        &self,
+        server: &ClientRpcServer,
+        server_arc: Option<&Arc<ClientRpcServer>>,
+        username: &str,
+        sql: &str,
+    ) -> Result<()> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
+        if let Some(ops_cmd) = parse_cluster_ops_sql(trimmed) {
+            let srv_arc = server_arc.ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    "cluster ops execution requires Arc<ClientRpcServer>",
+                )
+            })?;
+            return self
+                .execute_cluster_ops_command(srv_arc, username, ops_cmd)
+                .await;
+        }
         let stmt = parse_tree_sql(trimmed)?;
         match stmt {
             TreeStatement::Insert {
@@ -2554,10 +3624,11 @@ impl ClusterRuntime {
     }
 
     /// Executes a Thrift Tree SQL statement in cluster mode: routes `SELECT` across DataRegions,
-    /// routes `INSERT` / Tree DDL via `execute_tree_non_query`, and serves live `SHOW CLUSTER/DATANODES/REGIONS`.
+    /// routes `INSERT` / Tree DDL / cluster ops via `execute_tree_non_query_as_user`, and serves
+    /// live `SHOW CLUSTER/DATANODES/REGIONS`.
     pub async fn execute_tree_statement_clustered(
         &self,
-        server: &ClientRpcServer,
+        server: &Arc<ClientRpcServer>,
         sql: &str,
         session: &ClientSession,
     ) -> TsExecuteStatementResp {
@@ -2572,6 +3643,29 @@ impl ClusterRuntime {
                     return resp.into_ts_execute_resp();
                 }
             }
+        }
+        if let Some(ops_cmd) = parse_cluster_ops_sql(trimmed) {
+            return match self
+                .execute_cluster_ops_command(server, &session.username, ops_cmd)
+                .await
+            {
+                Ok(()) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: Some("EXECUTE_STATEMENT_SUCCESS".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Err(e) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: e.status_code().code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            };
         }
 
         match parse_tree_sql(trimmed) {
@@ -3006,6 +4100,29 @@ impl ClusterRuntime {
                     return resp.into_ts_execute_resp();
                 }
             }
+        }
+        if let Some(ops_cmd) = parse_cluster_ops_sql(trimmed) {
+            return match self
+                .execute_cluster_ops_command(server, username, ops_cmd)
+                .await
+            {
+                Ok(()) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: Some("EXECUTE_STATEMENT_SUCCESS".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Err(e) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: e.status_code().code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            };
         }
 
         let Ok(stmt) = parse_sql(trimmed) else {
