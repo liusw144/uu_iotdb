@@ -18,7 +18,9 @@ use iotdb_confignode::{
 };
 use iotdb_consensus::{ConsensusGroupId, ConsensusGroupType};
 use iotdb_schema::SchemaRegion;
-use iotdb_sql::{parse_sql, parse_tree_sql, Statement, TreeLiteral, TreeStatement};
+use iotdb_sql::{
+    parse_sql, parse_tree_sql, Statement, TableAuthStatement, TreeLiteral, TreeStatement,
+};
 use iotdb_thrift::client::{
     TsExecuteStatementResp, TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq,
     TsInsertStringRecordReq, TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq,
@@ -38,7 +40,7 @@ use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
-use crate::executor::execute_statement;
+use crate::executor::execute_statement_with_auth;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::storage_engine::StorageEngine;
@@ -544,13 +546,15 @@ impl DataNodeInternalRpcServer {
                     database,
                 );
                 let stmt_id = self.server.sessions.request_statement_id(sid).unwrap_or(1);
-                let resp = execute_statement(
+                let resp = execute_statement_with_auth(
                     &sql,
                     sid,
                     stmt_id,
                     &self.server.sessions,
                     &self.server.catalog,
                     &self.server.storage,
+                    Some(&self.server.auth),
+                    Some(&self.server.audit),
                 );
                 let _ = self.server.sessions.close_session(sid);
                 InternalRpcResponse::from_ts_execute_resp(resp)
@@ -1945,13 +1949,15 @@ impl ClusterRuntime {
         let sql_owned = sql.to_string();
         let user_owned = username.to_string();
         tokio::task::spawn_blocking(move || match caller_session_id {
-            Some(sid) => execute_statement(
+            Some(sid) => execute_statement_with_auth(
                 &sql_owned,
                 sid,
                 stmt_id,
                 &srv.sessions,
                 &srv.catalog,
                 &srv.storage,
+                Some(&srv.auth),
+                Some(&srv.audit),
             ),
             None => {
                 let sid = srv.sessions.create_authenticated_session(
@@ -1961,13 +1967,15 @@ impl ClusterRuntime {
                     session_db,
                 );
                 let sid_stmt = srv.sessions.request_statement_id(sid).unwrap_or(stmt_id);
-                let resp = execute_statement(
+                let resp = execute_statement_with_auth(
                     &sql_owned,
                     sid,
                     sid_stmt,
                     &srv.sessions,
                     &srv.catalog,
                     &srv.storage,
+                    Some(&srv.auth),
+                    Some(&srv.audit),
                 );
                 let _ = srv.sessions.close_session(sid);
                 resp
@@ -2215,6 +2223,28 @@ impl ClusterRuntime {
         };
 
         match &stmt {
+            // Mutating RBAC SQL: apply locally and broadcast across all peer DataNodes.
+            Statement::Auth(
+                TableAuthStatement::CreateUser { .. }
+                | TableAuthStatement::DropUser { .. }
+                | TableAuthStatement::AlterUserPassword { .. }
+                | TableAuthStatement::CreateRole { .. }
+                | TableAuthStatement::DropRole { .. }
+                | TableAuthStatement::GrantRole { .. }
+                | TableAuthStatement::RevokeRole { .. }
+                | TableAuthStatement::Grant { .. }
+                | TableAuthStatement::Revoke { .. },
+            ) => {
+                self.broadcast_table_ddl(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                )
+                .await
+            }
             // Table DDL: apply locally and broadcast to all peer DataNodes with hinted handoff.
             Statement::CreateDB { .. }
             | Statement::AlterDB { .. }

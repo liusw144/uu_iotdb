@@ -11,7 +11,10 @@ use sqlparser::dialect::Dialect;
 use sqlparser::parser::Parser as SpParser;
 use tsfile::enums::TSDataType;
 
-use crate::ast::{AlterTableAction, AstColumnCategory, ColumnDefinition, QualifiedName, Statement};
+use crate::ast::{
+    AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
+    AuthHolderType, ColumnDefinition, QualifiedName, Statement, TableAuthStatement,
+};
 
 /// Custom `sqlparser-rs` dialect for Apache IoTDB 2.0.12 table-model SQL.
 #[derive(Debug, Default)]
@@ -110,8 +113,264 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
             kind: "COMMENT".into(),
             raw: trimmed.to_string(),
         }),
-        _ => parse_with_sqlparser_or_iotdb_admin(&tokens, trimmed),
+        _ => {
+            if let Some(auth_stmt) = try_parse_table_auth(&tokens) {
+                return Ok(Statement::Auth(auth_stmt));
+            }
+            parse_with_sqlparser_or_iotdb_admin(&tokens, trimmed)
+        }
     }
+}
+
+fn token_as_string_or_ident(tok: &Token) -> Option<String> {
+    match tok {
+        Token::SingleQuoted(s) | Token::Word(s) | Token::QuotedIdent(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn try_parse_table_auth(tokens: &[Token]) -> Option<TableAuthStatement> {
+    let first = tokens.first()?.upper_word()?;
+    let second = tokens.get(1).and_then(|t| t.upper_word());
+
+    match (first.as_str(), second.as_deref()) {
+        ("CREATE", Some("USER")) if tokens.len() == 4 => Some(TableAuthStatement::CreateUser {
+            username: tokens[2].as_ident()?.to_string(),
+            password: token_as_string_or_ident(&tokens[3])?,
+        }),
+        ("DROP", Some("USER")) if tokens.len() == 3 => Some(TableAuthStatement::DropUser {
+            username: tokens[2].as_ident()?.to_string(),
+        }),
+        ("ALTER", Some("USER"))
+            if tokens.len() == 6 && tokens[3].is_kw("SET") && tokens[4].is_kw("PASSWORD") =>
+        {
+            Some(TableAuthStatement::AlterUserPassword {
+                username: tokens[2].as_ident()?.to_string(),
+                password: token_as_string_or_ident(&tokens[5])?,
+            })
+        }
+        ("CREATE", Some("ROLE")) if tokens.len() == 3 => Some(TableAuthStatement::CreateRole {
+            role_name: tokens[2].as_ident()?.to_string(),
+        }),
+        ("DROP", Some("ROLE")) if tokens.len() == 3 => Some(TableAuthStatement::DropRole {
+            role_name: tokens[2].as_ident()?.to_string(),
+        }),
+        ("GRANT", Some("ROLE")) => {
+            // GRANT ROLE <role> TO [USER] <user>
+            if tokens.len() == 5 && tokens[3].is_kw("TO") {
+                return Some(TableAuthStatement::GrantRole {
+                    role_name: tokens[2].as_ident()?.to_string(),
+                    username: tokens[4].as_ident()?.to_string(),
+                });
+            }
+            if tokens.len() == 6 && tokens[3].is_kw("TO") && tokens[4].is_kw("USER") {
+                return Some(TableAuthStatement::GrantRole {
+                    role_name: tokens[2].as_ident()?.to_string(),
+                    username: tokens[5].as_ident()?.to_string(),
+                });
+            }
+            None
+        }
+        ("REVOKE", Some("ROLE")) => {
+            // REVOKE ROLE <role> FROM [USER] <user>
+            if tokens.len() == 5 && tokens[3].is_kw("FROM") {
+                return Some(TableAuthStatement::RevokeRole {
+                    role_name: tokens[2].as_ident()?.to_string(),
+                    username: tokens[4].as_ident()?.to_string(),
+                });
+            }
+            if tokens.len() == 6 && tokens[3].is_kw("FROM") && tokens[4].is_kw("USER") {
+                return Some(TableAuthStatement::RevokeRole {
+                    role_name: tokens[2].as_ident()?.to_string(),
+                    username: tokens[5].as_ident()?.to_string(),
+                });
+            }
+            None
+        }
+        ("GRANT", _) => parse_grant_or_revoke(tokens, true),
+        ("REVOKE", _) => parse_grant_or_revoke(tokens, false),
+        ("LIST", Some("USER" | "USERS")) => {
+            if tokens.len() == 2 {
+                Some(TableAuthStatement::ListUsers { of_role: None })
+            } else if tokens.len() == 5 && tokens[2].is_kw("OF") && tokens[3].is_kw("ROLE") {
+                Some(TableAuthStatement::ListUsers {
+                    of_role: Some(tokens[4].as_ident()?.to_string()),
+                })
+            } else {
+                None
+            }
+        }
+        ("LIST", Some("ROLE" | "ROLES")) => {
+            if tokens.len() == 2 {
+                Some(TableAuthStatement::ListRoles { of_user: None })
+            } else if tokens.len() == 5 && tokens[2].is_kw("OF") && tokens[3].is_kw("USER") {
+                Some(TableAuthStatement::ListRoles {
+                    of_user: Some(tokens[4].as_ident()?.to_string()),
+                })
+            } else {
+                None
+            }
+        }
+        ("LIST", Some("PRIVILEGES")) => {
+            // LIST PRIVILEGES OF USER <u_name> | LIST PRIVILEGES OF ROLE <r_name>
+            if tokens.len() == 5 && tokens[2].is_kw("OF") {
+                if tokens[3].is_kw("USER") {
+                    return Some(TableAuthStatement::ListUserPrivileges {
+                        username: tokens[4].as_ident()?.to_string(),
+                    });
+                }
+                if tokens[3].is_kw("ROLE") {
+                    return Some(TableAuthStatement::ListRolePrivileges {
+                        role_name: tokens[4].as_ident()?.to_string(),
+                    });
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_grant_or_revoke(tokens: &[Token], is_grant: bool) -> Option<TableAuthStatement> {
+    let mut pos = 1usize;
+    let mut grant_option_for = false;
+    if !is_grant
+        && tokens.len() > pos + 3
+        && tokens[pos].is_kw("GRANT")
+        && tokens[pos + 1].is_kw("OPTION")
+        && tokens[pos + 2].is_kw("FOR")
+    {
+        grant_option_for = true;
+        pos += 3;
+    }
+
+    let prep_kw = if is_grant { "TO" } else { "FROM" };
+    let prep_idx = (pos..tokens.len()).find(|&i| tokens[i].is_kw(prep_kw))?;
+    if prep_idx <= pos || prep_idx + 2 >= tokens.len() {
+        return None;
+    }
+
+    let holder_type = if tokens[prep_idx + 1].is_kw("USER") {
+        AuthHolderType::User
+    } else if tokens[prep_idx + 1].is_kw("ROLE") {
+        AuthHolderType::Role
+    } else {
+        return None;
+    };
+    let holder_name = tokens[prep_idx + 2].as_ident()?.to_string();
+
+    let mut with_grant_option = false;
+    let tail = &tokens[prep_idx + 3..];
+    if is_grant {
+        if tail.len() == 3
+            && tail[0].is_kw("WITH")
+            && tail[1].is_kw("GRANT")
+            && tail[2].is_kw("OPTION")
+        {
+            with_grant_option = true;
+        } else if !tail.is_empty() {
+            return None;
+        }
+    } else if !tail.is_empty() {
+        return None;
+    }
+
+    let spec = &tokens[pos..prep_idx];
+    let privileges = parse_table_privilege_spec(spec)?;
+
+    if is_grant {
+        Some(TableAuthStatement::Grant {
+            privileges,
+            holder_type,
+            holder_name,
+            with_grant_option,
+        })
+    } else {
+        Some(TableAuthStatement::Revoke {
+            privileges,
+            holder_type,
+            holder_name,
+            grant_option_for,
+        })
+    }
+}
+
+fn parse_table_privilege_spec(spec: &[Token]) -> Option<AstTablePrivilegeKind> {
+    if spec.len() == 1 && spec[0].is_kw("ALL") {
+        return Some(AstTablePrivilegeKind::AllGlobal);
+    }
+
+    if let Some(on_idx) = spec.iter().position(|t| t.is_kw("ON")) {
+        let priv_tokens = &spec[..on_idx];
+        let scope_tokens = &spec[on_idx + 1..];
+        let privs = parse_comma_words(priv_tokens)?;
+        let scope = parse_table_privilege_scope(scope_tokens)?;
+        return Some(AstTablePrivilegeKind::Object {
+            privileges: privs,
+            scope,
+        });
+    }
+
+    // No ON clause: system privilege list (MANAGE_USER, MANAGE_ROLE, SYSTEM, SECURITY, AUDIT, MAINTAIN).
+    let sys_privs = parse_comma_words(spec)?;
+    Some(AstTablePrivilegeKind::System(sys_privs))
+}
+
+fn parse_comma_words(tokens: &[Token]) -> Option<Vec<String>> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut expect_word = true;
+    for tok in tokens {
+        if expect_word {
+            let w = tok.upper_word()?;
+            out.push(w);
+            expect_word = false;
+        } else {
+            if *tok != Token::Comma {
+                return None;
+            }
+            expect_word = true;
+        }
+    }
+    if expect_word {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_table_privilege_scope(tokens: &[Token]) -> Option<AstTablePrivilegeScope> {
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.len() == 1 && tokens[0].is_kw("ANY") {
+        return Some(AstTablePrivilegeScope::Any);
+    }
+    if tokens.len() == 2 && tokens[0].is_kw("DATABASE") {
+        return Some(AstTablePrivilegeScope::Database(
+            tokens[1].as_ident()?.to_string(),
+        ));
+    }
+    // ON TABLE <db>.<tbl> | ON TABLE <tbl> | ON <db>.<tbl>
+    let rest = if tokens[0].is_kw("TABLE") {
+        &tokens[1..]
+    } else {
+        tokens
+    };
+    if rest.len() == 3 && rest[1] == Token::Dot {
+        return Some(AstTablePrivilegeScope::Table(QualifiedName {
+            database: Some(rest[0].as_ident()?.to_string()),
+            name: rest[2].as_ident()?.to_string(),
+        }));
+    }
+    if rest.len() == 1 && tokens[0].is_kw("TABLE") {
+        return Some(AstTablePrivilegeScope::Table(QualifiedName {
+            database: None,
+            name: rest[0].as_ident()?.to_string(),
+        }));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

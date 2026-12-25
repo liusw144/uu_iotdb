@@ -31,6 +31,7 @@ pub use cluster::{
     DataNodeInternalRpcClient, DataNodeInternalRpcServer, DistributedQueryResult,
     DistributedTcpExchange, InternalRpcCommand, InternalRpcResponse,
 };
+pub use executor::{execute_statement, execute_statement_with_auth};
 pub use guard::{
     detect_cgroup_memory_limit, parse_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
     AuditEvent, AuditLogger, DiskSpaceProbe, DiskWatermarkMonitor, MemoryManager,

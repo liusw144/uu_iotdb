@@ -69,9 +69,93 @@ pub enum AlterTableAction {
     },
 }
 
+/// Target holder of a Table RBAC `GRANT` / `REVOKE` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthHolderType {
+    User,
+    Role,
+}
+
+/// Scope of an object-level Table RBAC `GRANT` / `REVOKE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AstTablePrivilegeScope {
+    Any,
+    Database(String),
+    Table(QualifiedName),
+}
+
+/// Privilege specification in a Table RBAC `GRANT` / `REVOKE` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AstTablePrivilegeKind {
+    /// Bare `GRANT ALL TO ...` / `REVOKE ALL FROM ...`.
+    AllGlobal,
+    /// Global/system privileges (`MANAGE_USER`, `MANAGE_ROLE`, `SYSTEM`, `SECURITY`, `AUDIT`, `MAINTAIN`).
+    System(Vec<String>),
+    /// Table/Database/Any object privileges (`CREATE`, `DROP`, `ALTER`, `SELECT`, `INSERT`, `DELETE`, or `ALL`).
+    Object {
+        privileges: Vec<String>,
+        scope: AstTablePrivilegeScope,
+    },
+}
+
+/// Structured Table-model RBAC statements (`RelationalSql.g4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableAuthStatement {
+    CreateUser {
+        username: String,
+        password: String,
+    },
+    DropUser {
+        username: String,
+    },
+    AlterUserPassword {
+        username: String,
+        password: String,
+    },
+    CreateRole {
+        role_name: String,
+    },
+    DropRole {
+        role_name: String,
+    },
+    GrantRole {
+        role_name: String,
+        username: String,
+    },
+    RevokeRole {
+        role_name: String,
+        username: String,
+    },
+    Grant {
+        privileges: AstTablePrivilegeKind,
+        holder_type: AuthHolderType,
+        holder_name: String,
+        with_grant_option: bool,
+    },
+    Revoke {
+        privileges: AstTablePrivilegeKind,
+        holder_type: AuthHolderType,
+        holder_name: String,
+        grant_option_for: bool,
+    },
+    ListUsers {
+        of_role: Option<String>,
+    },
+    ListRoles {
+        of_user: Option<String>,
+    },
+    ListUserPrivileges {
+        username: String,
+    },
+    ListRolePrivileges {
+        role_name: String,
+    },
+}
+
 /// Top-level IoTDB 2.0.12 table-model SQL AST.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
+    Auth(TableAuthStatement),
     CreateDB {
         name: String,
         if_not_exists: bool,

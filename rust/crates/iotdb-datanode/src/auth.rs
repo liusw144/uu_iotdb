@@ -31,6 +31,25 @@ pub enum SystemPrivilege {
     System,
 }
 
+impl SystemPrivilege {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SystemPrivilege::ManageUser => "MANAGE_USER",
+            SystemPrivilege::ManageRole => "MANAGE_ROLE",
+            SystemPrivilege::ManageDatabase => "MANAGE_DATABASE",
+            SystemPrivilege::Maintain => "MAINTAIN",
+            SystemPrivilege::UseUdf => "USE_UDF",
+            SystemPrivilege::UseTrigger => "USE_TRIGGER",
+            SystemPrivilege::UsePipe => "USE_PIPE",
+            SystemPrivilege::UseCq => "USE_CQ",
+            SystemPrivilege::ExtendTemplate => "EXTEND_TEMPLATE",
+            SystemPrivilege::Security => "SECURITY",
+            SystemPrivilege::Audit => "AUDIT",
+            SystemPrivilege::System => "SYSTEM",
+        }
+    }
+}
+
 /// Tree-model path-scoped privileges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum TreePrivilege {
@@ -49,6 +68,28 @@ pub enum TablePrivilege {
     Select,
     Insert,
     Delete,
+}
+
+impl TablePrivilege {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TablePrivilege::Create => "CREATE",
+            TablePrivilege::Drop => "DROP",
+            TablePrivilege::Alter => "ALTER",
+            TablePrivilege::Select => "SELECT",
+            TablePrivilege::Insert => "INSERT",
+            TablePrivilege::Delete => "DELETE",
+        }
+    }
+
+    pub const ALL: [TablePrivilege; 6] = [
+        TablePrivilege::Create,
+        TablePrivilege::Drop,
+        TablePrivilege::Alter,
+        TablePrivilege::Select,
+        TablePrivilege::Insert,
+        TablePrivilege::Delete,
+    ];
 }
 
 /// Scope for a table-model privilege grant.
@@ -71,6 +112,14 @@ impl TableScope {
                     table.to_ascii_lowercase()
                 )
             }
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            TableScope::Any => "ANY".to_string(),
+            TableScope::Database(db) => format!("DATABASE {db}"),
+            TableScope::Table { database, table } => format!("TABLE {database}.{table}"),
         }
     }
 
@@ -121,6 +170,22 @@ impl PrivilegeSet {
             }
         }
         false
+    }
+    fn has_any_table_in_db(&self, database: &str) -> bool {
+        self.table_scopes.values().any(|(scope, privs)| {
+            !privs.is_empty()
+                && match scope {
+                    TableScope::Any => true,
+                    TableScope::Database(db) => db.eq_ignore_ascii_case(database),
+                    TableScope::Table { database: db, .. } => db.eq_ignore_ascii_case(database),
+                }
+        })
+    }
+
+    fn has_any_table_on(&self, database: &str, table: &str) -> bool {
+        self.table_scopes
+            .values()
+            .any(|(scope, privs)| !privs.is_empty() && scope.covers(database, Some(table)))
     }
 }
 
@@ -380,6 +445,54 @@ impl Authorizer {
         self.persist_locked(&guard)
     }
 
+    pub fn revoke_user_system_privilege(
+        &self,
+        username: &str,
+        priv_type: SystemPrivilege,
+    ) -> Result<()> {
+        let mut guard = self.state.write();
+        let user = guard.users.get_mut(username).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::UserNotExist,
+                format!("User '{username}' does not exist"),
+            )
+        })?;
+        user.privileges.system.remove(&priv_type);
+        self.persist_locked(&guard)
+    }
+
+    pub fn grant_role_system_privilege(
+        &self,
+        role_name: &str,
+        priv_type: SystemPrivilege,
+    ) -> Result<()> {
+        let mut guard = self.state.write();
+        let role = guard.roles.get_mut(role_name).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::RoleNotExist,
+                format!("Role '{role_name}' does not exist"),
+            )
+        })?;
+        role.privileges.system.insert(priv_type);
+        self.persist_locked(&guard)
+    }
+
+    pub fn revoke_role_system_privilege(
+        &self,
+        role_name: &str,
+        priv_type: SystemPrivilege,
+    ) -> Result<()> {
+        let mut guard = self.state.write();
+        let role = guard.roles.get_mut(role_name).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::RoleNotExist,
+                format!("Role '{role_name}' does not exist"),
+            )
+        })?;
+        role.privileges.system.remove(&priv_type);
+        self.persist_locked(&guard)
+    }
+
     pub fn grant_user_tree_privilege(
         &self,
         username: &str,
@@ -465,6 +578,29 @@ impl Authorizer {
             .or_insert_with(|| (scope, BTreeSet::new()))
             .1
             .insert(priv_type);
+        self.persist_locked(&guard)
+    }
+
+    pub fn revoke_user_table_privilege(
+        &self,
+        username: &str,
+        scope: &TableScope,
+        priv_type: TablePrivilege,
+    ) -> Result<()> {
+        let mut guard = self.state.write();
+        let user = guard.users.get_mut(username).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::UserNotExist,
+                format!("User '{username}' does not exist"),
+            )
+        })?;
+        let key = scope.key();
+        if let Some((_, set)) = user.privileges.table_scopes.get_mut(&key) {
+            set.remove(&priv_type);
+            if set.is_empty() {
+                user.privileges.table_scopes.remove(&key);
+            }
+        }
         self.persist_locked(&guard)
     }
 
@@ -564,12 +700,16 @@ impl Authorizer {
                 format!("User '{username}' does not exist"),
             )
         })?;
-        if user.privileges.has_table(database, table, priv_type) {
+        if user.privileges.system.contains(&SystemPrivilege::System)
+            || user.privileges.has_table(database, table, priv_type)
+        {
             return Ok(());
         }
         for role_name in &user.roles {
             if let Some(role) = guard.roles.get(role_name) {
-                if role.privileges.has_table(database, table, priv_type) {
+                if role.privileges.system.contains(&SystemPrivilege::System)
+                    || role.privileges.has_table(database, table, priv_type)
+                {
                     return Ok(());
                 }
             }
@@ -578,6 +718,69 @@ impl Authorizer {
             TSStatusCode::NoPermission,
             format!("No permissions for {priv_type:?} on {database}.{table:?}"),
         ))
+    }
+
+    /// Checks whether `username` can see `database` (`USE`, `SHOW DATABASES`, `SHOW TABLES`).
+    pub fn has_any_table_privilege_in_db(&self, username: &str, database: &str) -> Result<bool> {
+        if username == SUPER_USER || database.eq_ignore_ascii_case("information_schema") {
+            return Ok(true);
+        }
+        let guard = self.state.read();
+        let user = guard.users.get(username).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::UserNotExist,
+                format!("User '{username}' does not exist"),
+            )
+        })?;
+        if user.privileges.system.contains(&SystemPrivilege::System)
+            || user.privileges.has_any_table_in_db(database)
+        {
+            return Ok(true);
+        }
+        for role_name in &user.roles {
+            if let Some(role) = guard.roles.get(role_name) {
+                if role.privileges.system.contains(&SystemPrivilege::System)
+                    || role.privileges.has_any_table_in_db(database)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Checks whether `username` can see `(database, table)` (`SHOW TABLES`, `DESCRIBE`, `SHOW CREATE TABLE`).
+    pub fn has_any_table_privilege_on_table(
+        &self,
+        username: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<bool> {
+        if username == SUPER_USER || database.eq_ignore_ascii_case("information_schema") {
+            return Ok(true);
+        }
+        let guard = self.state.read();
+        let user = guard.users.get(username).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::UserNotExist,
+                format!("User '{username}' does not exist"),
+            )
+        })?;
+        if user.privileges.system.contains(&SystemPrivilege::System)
+            || user.privileges.has_any_table_on(database, table)
+        {
+            return Ok(true);
+        }
+        for role_name in &user.roles {
+            if let Some(role) = guard.roles.get(role_name) {
+                if role.privileges.system.contains(&SystemPrivilege::System)
+                    || role.privileges.has_any_table_on(database, table)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn check_system_privilege(&self, username: &str, priv_type: SystemPrivilege) -> Result<()> {
@@ -624,6 +827,44 @@ impl Authorizer {
             )
         })?;
         Ok(user.privileges.clone())
+    }
+
+    pub fn list_role_privileges(&self, role_name: &str) -> Result<PrivilegeSet> {
+        let guard = self.state.read();
+        let role = guard.roles.get(role_name).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::RoleNotExist,
+                format!("Role '{role_name}' does not exist"),
+            )
+        })?;
+        Ok(role.privileges.clone())
+    }
+
+    pub fn list_user_roles(&self, username: &str) -> Result<Vec<String>> {
+        let guard = self.state.read();
+        let user = guard.users.get(username).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::UserNotExist,
+                format!("User '{username}' does not exist"),
+            )
+        })?;
+        Ok(user.roles.iter().cloned().collect())
+    }
+
+    pub fn list_users_of_role(&self, role_name: &str) -> Result<Vec<String>> {
+        let guard = self.state.read();
+        if !guard.roles.contains_key(role_name) {
+            return Err(IoTDBError::status(
+                TSStatusCode::RoleNotExist,
+                format!("Role '{role_name}' does not exist"),
+            ));
+        }
+        Ok(guard
+            .users
+            .values()
+            .filter(|u| u.roles.contains(role_name))
+            .map(|u| u.name.clone())
+            .collect())
     }
 }
 

@@ -28,7 +28,7 @@
 
 | 里程碑 | 主题 | 优先级 | 核心价值 | 进度 |
 |---|---|---|---|---|
-| **M1** | 生产核心短板补齐（集群全协议路由、表 RBAC、Session 直调 RPC、`PreparedStatement`） | **P0** | 消除存量 Java/Python 客户端接入与权限/路由盲区 | `1 / 5` |
+| **M1** | 生产核心短板补齐（集群全协议路由、表 RBAC、Session 直调 RPC、`PreparedStatement`） | **P0** | 消除存量 Java/Python 客户端接入与权限/路由盲区 | `2 / 5` |
 | **M2** | 分布式存储与集群高可用深化（DataRegion 持久化共识、在线迁移搬迁、分布式 DDL/聚合、IPv6） | **P0** | 从“提示移交集群”升级为“强持久化生产集群” | `0 / 4` |
 | **M3** | IoTDB 2.0.12 高级 SQL、时序函数、TVF 与运维语法 | **P1** | 对齐 2.0.12 分析能力（FFT/M4/`read_tsfile`/`ASOF JOIN`/速率函数/模板与视图） | `0 / 5` |
 | **M4** | AINode 全链路打通与官方 Python 实机联调 | **P1** | 原生支持时序大模型与统计预测（含零依赖纯 Rust 兜底） | `0 / 4` |
@@ -59,7 +59,7 @@
 - **验收标准**：
   - 新增 `rust/crates/iotdb-datanode/tests/cluster_table_and_thrift_routing_tests.rs`：3C3D 模式下通过 Thrift Binary/Compact 客户端与 `/rest/table/v1/*` 在 DN1 建表写入，在 DN3 查出完整结果；杀掉 1 个 DN 后读写不中断。
 
-#### - [ ] **M1.2 补齐 Table 模型全量 RBAC 表级鉴权与权限 SQL**
+#### - [x] **M1.2 补齐 Table 模型全量 RBAC 表级鉴权与权限 SQL**
 - **背景差距**：`Authorizer` 目前完整拦截 Tree 模型与登录认证，但 Table 模型 `executor.rs` 尚未逐语句执行 `TablePrivilege` 鉴权，且缺少 Table 侧完整 `GRANT/REVOKE` SQL。
 - **上游参考**：
   - `iotdb-core/datanode/src/main/java/org/apache/iotdb/db/auth/AuthorityChecker.java`

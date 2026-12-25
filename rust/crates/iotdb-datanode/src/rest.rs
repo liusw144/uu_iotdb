@@ -14,7 +14,7 @@ use tokio_rustls::TlsAcceptor;
 use tsfile::reader::TsValue;
 
 use crate::cluster::execute_tree_insert_tablet_local;
-use crate::executor::execute_statement;
+use crate::executor::execute_statement_with_auth;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::tree_executor::execute_tree_statement;
@@ -588,13 +588,15 @@ impl RestServer {
                 .sessions
                 .request_statement_id(session_id)
                 .unwrap_or(1);
-            let resp = execute_statement(
+            let resp = execute_statement_with_auth(
                 &req.sql,
                 session_id,
                 stmt_id,
                 &self.server.sessions,
                 &self.server.catalog,
                 &self.server.storage,
+                Some(&self.server.auth),
+                Some(&self.server.audit),
             );
             let _ = self.server.sessions.close_session(session_id);
             resp

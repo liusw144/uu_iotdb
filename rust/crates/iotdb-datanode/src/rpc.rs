@@ -35,10 +35,10 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use crate::auth::{Authorizer, SystemPrivilege};
-use crate::catalog::Catalog;
+use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege};
+use crate::catalog::{normalize_ident, Catalog};
 use crate::cluster::{encode_thrift_msg, ClusterRuntime};
-use crate::executor::execute_statement;
+use crate::executor::execute_statement_with_auth;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
 use crate::metrics::LatencyHistogram;
 use crate::query_manager::QueryManager;
@@ -698,13 +698,15 @@ impl ClientRpcServer {
                     .await
                 }
             } else {
-                execute_statement(
+                execute_statement_with_auth(
                     &req.statement,
                     req.session_id,
                     req.statement_id,
                     &self.sessions,
                     &self.catalog,
                     &self.storage,
+                    Some(&self.auth),
+                    Some(&self.audit),
                 )
             }
         } else {
@@ -845,23 +847,27 @@ impl ClientRpcServer {
                 }
                 r
             } else {
-                execute_statement(
+                execute_statement_with_auth(
                     &req.statement,
                     req.session_id,
                     req.statement_id,
                     &self.sessions,
                     &self.catalog,
                     &self.storage,
+                    Some(&self.auth),
+                    Some(&self.audit),
                 )
             }
         } else {
-            execute_statement(
+            execute_statement_with_auth(
                 &req.statement,
                 req.session_id,
                 req.statement_id,
                 &self.sessions,
                 &self.catalog,
                 &self.storage,
+                Some(&self.auth),
+                Some(&self.audit),
             )
         };
 
@@ -1025,23 +1031,46 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        let is_tree = req.write_to_table != Some(true)
+            && (session.sql_dialect == SqlDialect::Tree || req.prefix_path.starts_with("root."));
+        if !is_tree {
+            let db_tbl = if let Some((db, tbl)) = req.prefix_path.split_once('.') {
+                Some((normalize_ident(db), normalize_ident(tbl)))
+            } else {
+                session
+                    .database
+                    .as_deref()
+                    .map(|db| (normalize_ident(db), normalize_ident(&req.prefix_path)))
+            };
+            if let Some((db, tbl)) = db_tbl {
+                if let Err(e) = self.auth.check_table_privilege(
+                    &session.username,
+                    &db,
+                    Some(&tbl),
+                    TablePrivilege::Insert,
+                ) {
+                    self.audit.record(
+                        &session.username,
+                        "TABLE_AUTH_DENIED",
+                        &format!("insertTablet {db}.{tbl}"),
+                        e.status_code(),
+                    );
+                    return err_status(e.status_code(), e.to_string());
+                }
+            }
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             rt.execute_thrift_insert_tablet(self, &req, &session).await
+        } else if is_tree {
+            execute_tree_insert_tablet(
+                &req,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+            )
         } else {
-            let is_tree = req.write_to_table != Some(true)
-                && (session.sql_dialect == SqlDialect::Tree
-                    || req.prefix_path.starts_with("root."));
-            if is_tree {
-                execute_tree_insert_tablet(
-                    &req,
-                    &self.tree_schema,
-                    &self.storage,
-                    &self.tree_write_config,
-                )
-            } else {
-                handle_insert_tablet_rpc(&req, &session, &self.catalog, &self.storage)
-            }
+            handle_insert_tablet_rpc(&req, &session, &self.catalog, &self.storage)
         };
         self.write_latency.observe(t0.elapsed());
         match res {

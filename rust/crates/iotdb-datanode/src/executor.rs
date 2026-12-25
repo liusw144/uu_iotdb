@@ -13,27 +13,35 @@ use iotdb_query::{
     execute_query_sql, explain_query_sql, IoTDBTableProvider, QueryColumnCategory, QueryColumnSpec,
     QueryDeviceSpec,
 };
-use iotdb_sql::{AlterTableAction, AstColumnCategory, ColumnDefinition, QualifiedName, Statement};
+use iotdb_sql::{
+    AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
+    AuthHolderType, ColumnDefinition, QualifiedName, Statement, TableAuthStatement,
+};
 use iotdb_thrift::client::TsExecuteStatementResp;
 use iotdb_thrift::common::TsStatus;
 use sqlparser::ast::{
-    BinaryOperator, Delete, Expr as SpExpr, FromTable, Statement as SpStatement, TableFactor,
-    UnaryOperator, Value as SpValue,
+    BinaryOperator, Delete, Expr as SpExpr, FromTable, Query as SpQuery, SetExpr,
+    Statement as SpStatement, TableFactor, UnaryOperator, Value as SpValue,
 };
 use tsfile::device_id::{DeviceID, StringArrayDeviceID};
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
+use crate::auth::{
+    Authorizer, PrivilegeSet, SystemPrivilege, TablePrivilege, TableScope, SUPER_USER,
+};
 use crate::catalog::{
     normalize_ident, Catalog, ColumnCategory, ColumnSchema, TableMeta, INFORMATION_SCHEMA_DB,
 };
+use crate::guard::AuditLogger;
 use crate::session::{ClientSession, SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tsblock::{TsBlock, TsColumn};
 use crate::write::execute_insert_sql;
 
-/// Execute a single SQL statement in the standalone Rust DataNode.
+/// Execute a single SQL statement in the standalone Rust DataNode (without RBAC checks;
+/// retained for backwards compatibility with unit tests).
 pub fn execute_statement(
     sql: &str,
     session_id: i64,
@@ -41,6 +49,30 @@ pub fn execute_statement(
     sessions: &SessionManager,
     catalog: &Catalog,
     storage: &StorageEngine,
+) -> TsExecuteStatementResp {
+    execute_statement_with_auth(
+        sql,
+        session_id,
+        statement_id,
+        sessions,
+        catalog,
+        storage,
+        None,
+        None,
+    )
+}
+
+/// Execute a single Table-model SQL statement with full RBAC enforcement and audit logging.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_statement_with_auth(
+    sql: &str,
+    session_id: i64,
+    statement_id: i64,
+    sessions: &SessionManager,
+    catalog: &Catalog,
+    storage: &StorageEngine,
+    auth: Option<&Authorizer>,
+    audit: Option<&AuditLogger>,
 ) -> TsExecuteStatementResp {
     let Some(session) = sessions.get_session(session_id) else {
         return err_resp(
@@ -55,6 +87,7 @@ pub fn execute_statement(
         Err(e) => return err_resp(e.status_code(), e.to_string()),
     };
 
+    let is_auth_stmt = matches!(stmt, Statement::Auth(_));
     match exec_ast(
         sql,
         stmt,
@@ -63,10 +96,39 @@ pub fn execute_statement(
         sessions,
         catalog,
         storage,
+        auth,
         is_table,
     ) {
-        Ok(resp) => resp,
-        Err(e) => err_resp(e.status_code(), e.to_string()),
+        Ok(resp) => {
+            if is_auth_stmt {
+                if let Some(aud) = audit {
+                    aud.record(
+                        &session.username,
+                        "TABLE_RBAC",
+                        sql,
+                        TSStatusCode::SuccessStatus,
+                    );
+                }
+            }
+            resp
+        }
+        Err(e) => {
+            if let Some(aud) = audit {
+                if is_auth_stmt || e.status_code() == TSStatusCode::NoPermission {
+                    aud.record(
+                        &session.username,
+                        if is_auth_stmt {
+                            "TABLE_RBAC"
+                        } else {
+                            "TABLE_AUTH_DENIED"
+                        },
+                        sql,
+                        e.status_code(),
+                    );
+                }
+            }
+            err_resp(e.status_code(), e.to_string())
+        }
     }
 }
 
@@ -79,9 +141,20 @@ fn exec_ast(
     sessions: &SessionManager,
     catalog: &Catalog,
     storage: &StorageEngine,
+    auth: Option<&Authorizer>,
     is_table: bool,
 ) -> Result<TsExecuteStatementResp> {
+    let user = session.username.as_str();
     match stmt {
+        Statement::Auth(auth_stmt) => {
+            let authorizer = auth.ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::UnsupportedOperation,
+                    "RBAC authorizer is not configured on this executor",
+                )
+            })?;
+            execute_table_auth_stmt(auth_stmt, session, statement_id, authorizer, is_table)
+        }
         Statement::ShowVersion => build_query_resp(
             statement_id,
             is_table,
@@ -129,6 +202,14 @@ fn exec_ast(
             if_not_exists,
             properties,
         } => {
+            if let Some(a) = auth {
+                check_db_privilege_or_manage(
+                    a,
+                    user,
+                    &normalize_ident(&name),
+                    TablePrivilege::Create,
+                )?;
+            }
             let props = unwrap_create_properties(properties);
             catalog.create_database(&name, if_not_exists, props)?;
             Ok(ok_ddl_resp(is_table))
@@ -138,10 +219,26 @@ fn exec_ast(
             if_exists,
             properties,
         } => {
+            if let Some(a) = auth {
+                check_db_privilege_or_manage(
+                    a,
+                    user,
+                    &normalize_ident(&name),
+                    TablePrivilege::Alter,
+                )?;
+            }
             catalog.alter_database_set_properties(&name, if_exists, properties)?;
             Ok(ok_ddl_resp(is_table))
         }
         Statement::DropDB { name, if_exists } => {
+            if let Some(a) = auth {
+                check_db_privilege_or_manage(
+                    a,
+                    user,
+                    &normalize_ident(&name),
+                    TablePrivilege::Drop,
+                )?;
+            }
             catalog.drop_database(&name, if_exists)?;
             storage.drop_database_region(&name);
             if session
@@ -161,13 +258,30 @@ fn exec_ast(
                     format!("Unknown database {norm}"),
                 ));
             }
+            if let Some(a) = auth {
+                if !a.has_any_table_privilege_in_db(user, &norm)? {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::NoPermission,
+                        format!("No permissions to access database '{norm}'"),
+                    ));
+                }
+            }
             sessions.set_database(session.session_id, Some(norm.clone()))?;
             let mut resp = ok_ddl_resp(is_table);
             resp.database = Some(norm.into());
             Ok(resp)
         }
         Statement::ShowDB { details } => {
-            let dbs = catalog.list_databases();
+            let mut dbs = catalog.list_databases();
+            if let Some(a) = auth {
+                let mut visible = Vec::with_capacity(dbs.len());
+                for db in dbs {
+                    if a.has_any_table_privilege_in_db(user, &db.name)? {
+                        visible.push(db);
+                    }
+                }
+                dbs = visible;
+            }
             if !details {
                 let mut col_db = Vec::with_capacity(dbs.len());
                 let mut col_ttl = Vec::with_capacity(dbs.len());
@@ -263,7 +377,18 @@ fn exec_ast(
             }
         }
         Statement::CountDB => {
-            let count = catalog.list_databases().len() as i64;
+            let dbs = catalog.list_databases();
+            let count = if let Some(a) = auth {
+                let mut n = 0i64;
+                for db in dbs {
+                    if a.has_any_table_privilege_in_db(user, &db.name)? {
+                        n += 1;
+                    }
+                }
+                n
+            } else {
+                dbs.len() as i64
+            };
             build_query_resp(
                 statement_id,
                 is_table,
@@ -272,6 +397,15 @@ fn exec_ast(
             )
         }
         Statement::ShowCreateDB { name } => {
+            let norm = normalize_ident(&name);
+            if let Some(a) = auth {
+                if !a.has_any_table_privilege_in_db(user, &norm)? {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::NoPermission,
+                        format!("No permissions to inspect database '{norm}'"),
+                    ));
+                }
+            }
             let db = catalog.get_database(&name).ok_or_else(|| {
                 IoTDBError::status(
                     TSStatusCode::DatabaseNotExist,
@@ -305,6 +439,10 @@ fn exec_ast(
             properties,
         } => {
             let db = resolve_database(&target.database, session)?;
+            let tbl_norm = normalize_ident(&target.name);
+            if let Some(a) = auth {
+                a.check_table_privilege(user, &db, Some(&tbl_norm), TablePrivilege::Create)?;
+            }
             let col_schemas = columns
                 .into_iter()
                 .map(ast_col_to_schema)
@@ -322,6 +460,10 @@ fn exec_ast(
         }
         Statement::DropTable { target, if_exists } => {
             let db = resolve_database(&target.database, session)?;
+            let tbl_norm = normalize_ident(&target.name);
+            if let Some(a) = auth {
+                a.check_table_privilege(user, &db, Some(&tbl_norm), TablePrivilege::Drop)?;
+            }
             catalog.drop_table(&db, &target.name, if_exists)?;
             Ok(ok_ddl_resp(is_table))
         }
@@ -331,6 +473,10 @@ fn exec_ast(
             action,
         } => {
             let db = resolve_database(&target.database, session)?;
+            let tbl_norm = normalize_ident(&target.name);
+            if let Some(a) = auth {
+                a.check_table_privilege(user, &db, Some(&tbl_norm), TablePrivilege::Alter)?;
+            }
             match action {
                 AlterTableAction::AddColumn {
                     column,
@@ -371,11 +517,28 @@ fn exec_ast(
         }
         Statement::ShowTables { database, details } => {
             let db = resolve_database(&database, session)?;
-            let tables = if db == INFORMATION_SCHEMA_DB {
+            if let Some(a) = auth {
+                if !a.has_any_table_privilege_in_db(user, &db)? {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::NoPermission,
+                        format!("No permissions to list tables in database '{db}'"),
+                    ));
+                }
+            }
+            let mut tables = if db == INFORMATION_SCHEMA_DB {
                 information_schema_tables()
             } else {
                 catalog.list_tables(&db)?
             };
+            if let Some(a) = auth {
+                let mut visible = Vec::with_capacity(tables.len());
+                for t in tables {
+                    if a.has_any_table_privilege_on_table(user, &db, &t.name)? {
+                        visible.push(t);
+                    }
+                }
+                tables = visible;
+            }
             if !details {
                 let mut col_name = Vec::with_capacity(tables.len());
                 let mut col_ttl = Vec::with_capacity(tables.len());
@@ -435,6 +598,16 @@ fn exec_ast(
             }
         }
         Statement::DescribeTable { target, details } => {
+            let db = resolve_database(&target.database, session)?;
+            let tbl_norm = normalize_ident(&target.name);
+            if let Some(a) = auth {
+                if !a.has_any_table_privilege_on_table(user, &db, &tbl_norm)? {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::NoPermission,
+                        format!("No permissions to describe table '{db}.{tbl_norm}'"),
+                    ));
+                }
+            }
             let tbl = resolve_table(&target, session, catalog)?;
             let mut col_name = Vec::with_capacity(tbl.columns.len());
             let mut col_type = Vec::with_capacity(tbl.columns.len());
@@ -477,6 +650,16 @@ fn exec_ast(
             }
         }
         Statement::ShowCreateTable { target } => {
+            let db = resolve_database(&target.database, session)?;
+            let tbl_norm = normalize_ident(&target.name);
+            if let Some(a) = auth {
+                if !a.has_any_table_privilege_on_table(user, &db, &tbl_norm)? {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::NoPermission,
+                        format!("No permissions to inspect table '{db}.{tbl_norm}'"),
+                    ));
+                }
+            }
             let tbl = resolve_table(&target, session, catalog)?;
             let cols_sql: Vec<String> = tbl
                 .columns
@@ -515,6 +698,11 @@ fn exec_ast(
             offset,
             ..
         } => {
+            let db = resolve_database(&target.database, session)?;
+            let tbl_norm = normalize_ident(&target.name);
+            if let Some(a) = auth {
+                a.check_table_privilege(user, &db, Some(&tbl_norm), TablePrivilege::Select)?;
+            }
             let tbl = resolve_table(&target, session, catalog)?;
             let devices = catalog.list_devices(&tbl.database, &tbl.name)?;
             let start = offset.unwrap_or(0).max(0) as usize;
@@ -555,6 +743,11 @@ fn exec_ast(
             build_query_resp(statement_id, is_table, header_refs, col_data)
         }
         Statement::CountDevices { target, .. } => {
+            let db = resolve_database(&target.database, session)?;
+            let tbl_norm = normalize_ident(&target.name);
+            if let Some(a) = auth {
+                a.check_table_privilege(user, &db, Some(&tbl_norm), TablePrivilege::Select)?;
+            }
             let tbl = resolve_table(&target, session, catalog)?;
             let count = catalog.count_devices(&tbl.database, &tbl.name)?;
             build_query_resp(
@@ -565,20 +758,42 @@ fn exec_ast(
             )
         }
         Statement::Insert(ins) => {
+            if let Some(a) = auth {
+                let (db, tbl) = resolve_object_name(&ins.table.to_string(), session)?;
+                a.check_table_privilege(user, &db, Some(&tbl), TablePrivilege::Insert)?;
+            }
             execute_insert_sql(&ins, session, catalog, storage)?;
             Ok(ok_ddl_resp(is_table))
         }
         Statement::Flush { .. } => {
+            if let Some(a) = auth {
+                check_any_system_priv(
+                    a,
+                    user,
+                    &[SystemPrivilege::System, SystemPrivilege::Maintain],
+                )?;
+            }
             storage.flush_all()?;
             Ok(ok_ddl_resp(is_table))
         }
-        Statement::Query(_) => {
+        Statement::Query(ref q) => {
+            if let Some(a) = auth {
+                check_query_select_privileges(a, user, q, session)?;
+            }
             let trimmed = raw_sql
                 .trim_start_matches('\u{feff}')
                 .trim()
                 .trim_end_matches(';')
                 .trim();
-            execute_select_query(trimmed, session, statement_id, catalog, storage, is_table)
+            execute_select_query(
+                trimmed,
+                session,
+                statement_id,
+                catalog,
+                storage,
+                auth,
+                is_table,
+            )
         }
         Statement::IoTDBAdmin { ref kind, .. } if kind == "IOTDB_QUERY_EXT" => {
             let trimmed = raw_sql
@@ -586,38 +801,74 @@ fn exec_ast(
                 .trim()
                 .trim_end_matches(';')
                 .trim();
-            execute_select_query(trimmed, session, statement_id, catalog, storage, is_table)
+            execute_select_query(
+                trimmed,
+                session,
+                statement_id,
+                catalog,
+                storage,
+                auth,
+                is_table,
+            )
         }
         Statement::Delete(del) => {
+            if let Some(a) = auth {
+                let (db, tbl) = extract_delete_target(&del, session)?;
+                a.check_table_privilege(user, &db, Some(&tbl), TablePrivilege::Delete)?;
+            }
             execute_delete_sql(&del, session, catalog, storage)?;
             Ok(ok_ddl_resp(is_table))
         }
         Statement::Update(upd) => {
+            if let Some(a) = auth {
+                let (db, tbl) = extract_update_target(&upd, session)?;
+                a.check_table_privilege(user, &db, Some(&tbl), TablePrivilege::Insert)?;
+            }
             execute_update_sql(&upd, session, catalog)?;
             Ok(ok_ddl_resp(is_table))
         }
-        Statement::Explain { analyze, .. } => execute_explain_sql(
-            raw_sql,
+        Statement::Explain {
             analyze,
-            session,
-            statement_id,
-            catalog,
-            storage,
-            is_table,
-        ),
-        Statement::ShowQueries => build_query_resp(
-            statement_id,
-            is_table,
-            vec![
-                ("query_id", TSDataType::String),
-                ("datanode_id", TSDataType::Int32),
-                ("start_time", TSDataType::Timestamp),
-                ("elapsed_time", TSDataType::Float),
-                ("statement", TSDataType::String),
-                ("user", TSDataType::String),
-            ],
-            vec![vec![], vec![], vec![], vec![], vec![], vec![]],
-        ),
+            ref statement,
+        } => {
+            if let Some(a) = auth {
+                if let Statement::Query(q) = statement.as_ref() {
+                    check_query_select_privileges(a, user, q, session)?;
+                }
+            }
+            execute_explain_sql(
+                raw_sql,
+                analyze,
+                session,
+                statement_id,
+                catalog,
+                storage,
+                auth,
+                is_table,
+            )
+        }
+        Statement::ShowQueries => {
+            if let Some(a) = auth {
+                check_any_system_priv(
+                    a,
+                    user,
+                    &[SystemPrivilege::System, SystemPrivilege::Maintain],
+                )?;
+            }
+            build_query_resp(
+                statement_id,
+                is_table,
+                vec![
+                    ("query_id", TSDataType::String),
+                    ("datanode_id", TSDataType::Int32),
+                    ("start_time", TSDataType::Timestamp),
+                    ("elapsed_time", TSDataType::Float),
+                    ("statement", TSDataType::String),
+                    ("user", TSDataType::String),
+                ],
+                vec![vec![], vec![], vec![], vec![], vec![], vec![]],
+            )
+        }
         Statement::ShowVariables => build_query_resp(
             statement_id,
             is_table,
@@ -637,28 +888,37 @@ fn exec_ast(
                 ],
             ],
         ),
-        Statement::ShowCluster => build_query_resp(
-            statement_id,
-            is_table,
-            vec![
-                ("NodeID", TSDataType::Int32),
-                ("NodeType", TSDataType::Text),
-                ("Status", TSDataType::Text),
-                ("InternalAddress", TSDataType::Text),
-                ("InternalPort", TSDataType::Int32),
-                ("Version", TSDataType::Text),
-                ("BuildInfo", TSDataType::Text),
-            ],
-            vec![
-                vec![Some(TsValue::Int32(1))],
-                vec![Some(text_val("DataNode"))],
-                vec![Some(text_val("Running"))],
-                vec![Some(text_val("127.0.0.1"))],
-                vec![Some(TsValue::Int32(6667))],
-                vec![Some(text_val(IOTDB_VERSION))],
-                vec![Some(text_val(&format!("iotdb-rust-{IOTDB_VERSION}")))],
-            ],
-        ),
+        Statement::ShowCluster => {
+            if let Some(a) = auth {
+                check_any_system_priv(
+                    a,
+                    user,
+                    &[SystemPrivilege::System, SystemPrivilege::Maintain],
+                )?;
+            }
+            build_query_resp(
+                statement_id,
+                is_table,
+                vec![
+                    ("NodeID", TSDataType::Int32),
+                    ("NodeType", TSDataType::Text),
+                    ("Status", TSDataType::Text),
+                    ("InternalAddress", TSDataType::Text),
+                    ("InternalPort", TSDataType::Int32),
+                    ("Version", TSDataType::Text),
+                    ("BuildInfo", TSDataType::Text),
+                ],
+                vec![
+                    vec![Some(TsValue::Int32(1))],
+                    vec![Some(text_val("DataNode"))],
+                    vec![Some(text_val("Running"))],
+                    vec![Some(text_val("127.0.0.1"))],
+                    vec![Some(TsValue::Int32(6667))],
+                    vec![Some(text_val(IOTDB_VERSION))],
+                    vec![Some(text_val(&format!("iotdb-rust-{IOTDB_VERSION}")))],
+                ],
+            )
+        }
         other => Err(IoTDBError::status(
             TSStatusCode::UnsupportedOperation,
             format!("statement execution not yet implemented: {other:?}"),
@@ -849,60 +1109,10 @@ fn execute_select_query(
     statement_id: i64,
     catalog: &Catalog,
     storage: &StorageEngine,
+    auth: Option<&Authorizer>,
     is_table: bool,
 ) -> Result<TsExecuteStatementResp> {
-    let mut providers: Vec<(String, Arc<IoTDBTableProvider>)> = Vec::new();
-    let current_db = session.database.as_deref().map(normalize_ident);
-
-    for db_meta in catalog.list_databases() {
-        if db_meta.is_system {
-            continue;
-        }
-        let tables = catalog.list_tables(&db_meta.name)?;
-        if tables.is_empty() {
-            continue;
-        }
-        let region = storage.get_or_open_region(&db_meta)?;
-        for tbl in tables {
-            let cols: Vec<QueryColumnSpec> = tbl
-                .columns
-                .iter()
-                .map(|c| QueryColumnSpec {
-                    name: c.name.clone(),
-                    data_type: c.data_type,
-                    category: match c.category {
-                        ColumnCategory::Time => QueryColumnCategory::Time,
-                        ColumnCategory::Tag => QueryColumnCategory::Tag,
-                        ColumnCategory::Attribute => QueryColumnCategory::Attribute,
-                        ColumnCategory::Field => QueryColumnCategory::Field,
-                    },
-                })
-                .collect();
-            let raw_devices = catalog.list_devices(&db_meta.name, &tbl.name)?;
-            let mut devs = Vec::with_capacity(raw_devices.len());
-            for d in raw_devices {
-                let mut segs = Vec::with_capacity(1 + d.tag_values.len());
-                segs.push(Some(tbl.name.clone()));
-                segs.extend(d.tag_values.clone());
-                let device_id = DeviceID::StringArray(StringArrayDeviceID::from_segments(segs)?);
-                devs.push(QueryDeviceSpec {
-                    tag_values: d.tag_values,
-                    attributes: d.attributes,
-                    device_id,
-                });
-            }
-            let provider = Arc::new(IoTDBTableProvider::new(
-                &tbl.name,
-                cols,
-                devs,
-                Arc::clone(&region),
-            ));
-            if current_db.as_deref() == Some(db_meta.name.as_str()) {
-                providers.push((tbl.name.clone(), Arc::clone(&provider)));
-            }
-            providers.push((format!("{}.{}", db_meta.name, tbl.name), provider));
-        }
-    }
+    let providers = build_all_providers(session, catalog, storage, auth)?;
 
     let result_set = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| handle.block_on(execute_query_sql(sql, providers)))?
@@ -932,6 +1142,7 @@ fn build_all_providers(
     session: &ClientSession,
     catalog: &Catalog,
     storage: &StorageEngine,
+    auth: Option<&Authorizer>,
 ) -> Result<Vec<(String, Arc<IoTDBTableProvider>)>> {
     let mut providers: Vec<(String, Arc<IoTDBTableProvider>)> = Vec::new();
     let current_db = session.database.as_deref().map(normalize_ident);
@@ -946,6 +1157,18 @@ fn build_all_providers(
         }
         let region = storage.get_or_open_region(&db_meta)?;
         for tbl in tables {
+            if let Some(a) = auth {
+                if a.check_table_privilege(
+                    &session.username,
+                    &db_meta.name,
+                    Some(&tbl.name),
+                    TablePrivilege::Select,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+            }
             let cols: Vec<QueryColumnSpec> = tbl
                 .columns
                 .iter()
@@ -988,6 +1211,7 @@ fn build_all_providers(
     Ok(providers)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_explain_sql(
     raw_sql: &str,
     analyze: bool,
@@ -995,6 +1219,7 @@ fn execute_explain_sql(
     statement_id: i64,
     catalog: &Catalog,
     storage: &StorageEngine,
+    auth: Option<&Authorizer>,
     is_table: bool,
 ) -> Result<TsExecuteStatementResp> {
     let trimmed = raw_sql
@@ -1013,7 +1238,7 @@ fn execute_explain_sql(
     } else {
         after_explain
     };
-    let providers = build_all_providers(session, catalog, storage)?;
+    let providers = build_all_providers(session, catalog, storage, auth)?;
     let lines = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| handle.block_on(explain_query_sql(inner_sql, providers)))?
     } else {
@@ -1327,4 +1552,607 @@ fn expr_to_opt_string(expr: &SpExpr) -> Result<Option<String>> {
             format!("unsupported UPDATE expression: {other}"),
         )),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Table-Model RBAC Enforcement & SQL Execution
+// ---------------------------------------------------------------------------
+
+fn check_any_system_priv(
+    auth: &Authorizer,
+    username: &str,
+    candidates: &[SystemPrivilege],
+) -> Result<()> {
+    if username == SUPER_USER {
+        return Ok(());
+    }
+    for &p in candidates {
+        if auth.check_system_privilege(username, p).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(IoTDBError::status(
+        TSStatusCode::NoPermission,
+        format!("User '{username}' lacks required system privilege {candidates:?}"),
+    ))
+}
+
+fn check_db_privilege_or_manage(
+    auth: &Authorizer,
+    username: &str,
+    database: &str,
+    priv_type: TablePrivilege,
+) -> Result<()> {
+    if auth
+        .check_table_privilege(username, database, None, priv_type)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    if auth
+        .check_system_privilege(username, SystemPrivilege::ManageDatabase)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    Err(IoTDBError::status(
+        TSStatusCode::NoPermission,
+        format!("No permissions for {priv_type:?} on database '{database}'"),
+    ))
+}
+
+fn extract_delete_target(del: &Delete, session: &ClientSession) -> Result<(String, String)> {
+    let tables_from = match &del.from {
+        FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+    };
+    let Some(first) = tables_from.first() else {
+        return Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            "DELETE missing table name",
+        ));
+    };
+    let TableFactor::Table { name, .. } = &first.relation else {
+        return Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            "DELETE target must be a table",
+        ));
+    };
+    resolve_object_name(&name.to_string(), session)
+}
+
+fn extract_update_target(stmt: &SpStatement, session: &ClientSession) -> Result<(String, String)> {
+    let SpStatement::Update { table, .. } = stmt else {
+        return Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            "expected UPDATE statement",
+        ));
+    };
+    let TableFactor::Table { name, .. } = &table.relation else {
+        return Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            "UPDATE target must be a table",
+        ));
+    };
+    resolve_object_name(&name.to_string(), session)
+}
+
+fn check_query_select_privileges(
+    auth: &Authorizer,
+    username: &str,
+    query: &SpQuery,
+    session: &ClientSession,
+) -> Result<()> {
+    let mut cte_names = std::collections::BTreeSet::new();
+    let mut table_refs = Vec::new();
+    collect_query_table_refs(query, &mut cte_names, &mut table_refs);
+    for raw_name in table_refs {
+        let stripped = raw_name.trim();
+        let simple_norm = normalize_ident(stripped.trim_matches('"').trim_matches('`'));
+        if !stripped.contains('.') && cte_names.contains(&simple_norm) {
+            continue;
+        }
+        if let Ok((db, tbl)) = resolve_object_name(stripped, session) {
+            if db == INFORMATION_SCHEMA_DB {
+                continue;
+            }
+            auth.check_table_privilege(username, &db, Some(&tbl), TablePrivilege::Select)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_query_table_refs(
+    query: &SpQuery,
+    cte_names: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            cte_names.insert(normalize_ident(&cte.alias.name.value));
+            collect_query_table_refs(&cte.query, cte_names, out);
+        }
+    }
+    collect_set_expr_table_refs(&query.body, cte_names, out);
+}
+
+fn collect_set_expr_table_refs(
+    expr: &SetExpr,
+    cte_names: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    match expr {
+        SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                collect_factor_table_refs(&twj.relation, cte_names, out);
+                for j in &twj.joins {
+                    collect_factor_table_refs(&j.relation, cte_names, out);
+                }
+            }
+            if let Some(pred) = &sel.selection {
+                collect_expr_subquery_refs(pred, cte_names, out);
+            }
+        }
+        SetExpr::Query(sub) => collect_query_table_refs(sub, cte_names, out),
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_set_expr_table_refs(left, cte_names, out);
+            collect_set_expr_table_refs(right, cte_names, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_factor_table_refs(
+    factor: &TableFactor,
+    cte_names: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    match factor {
+        TableFactor::Table { name, .. } => out.push(name.to_string()),
+        TableFactor::Derived { subquery, .. } => {
+            collect_query_table_refs(subquery, cte_names, out);
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_factor_table_refs(&table_with_joins.relation, cte_names, out);
+            for j in &table_with_joins.joins {
+                collect_factor_table_refs(&j.relation, cte_names, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_subquery_refs(
+    expr: &SpExpr,
+    cte_names: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    match expr {
+        SpExpr::Subquery(q) | SpExpr::Exists { subquery: q, .. } => {
+            collect_query_table_refs(q, cte_names, out);
+        }
+        SpExpr::InSubquery { expr, subquery, .. } => {
+            collect_expr_subquery_refs(expr, cte_names, out);
+            collect_query_table_refs(subquery, cte_names, out);
+        }
+        SpExpr::BinaryOp { left, right, .. } => {
+            collect_expr_subquery_refs(left, cte_names, out);
+            collect_expr_subquery_refs(right, cte_names, out);
+        }
+        SpExpr::UnaryOp { expr, .. } | SpExpr::Nested(expr) => {
+            collect_expr_subquery_refs(expr, cte_names, out);
+        }
+        _ => {}
+    }
+}
+
+fn parse_table_privilege_name(name: &str) -> Result<TablePrivilege> {
+    match name.to_ascii_uppercase().as_str() {
+        "CREATE" => Ok(TablePrivilege::Create),
+        "DROP" => Ok(TablePrivilege::Drop),
+        "ALTER" => Ok(TablePrivilege::Alter),
+        "SELECT" => Ok(TablePrivilege::Select),
+        "INSERT" => Ok(TablePrivilege::Insert),
+        "DELETE" => Ok(TablePrivilege::Delete),
+        other => Err(IoTDBError::status(
+            TSStatusCode::IllegalPrivilege,
+            format!("unknown table privilege '{other}'"),
+        )),
+    }
+}
+
+fn parse_system_privilege_name(name: &str) -> Result<SystemPrivilege> {
+    match name.to_ascii_uppercase().as_str() {
+        "MANAGE_USER" => Ok(SystemPrivilege::ManageUser),
+        "MANAGE_ROLE" => Ok(SystemPrivilege::ManageRole),
+        "MANAGE_DATABASE" => Ok(SystemPrivilege::ManageDatabase),
+        "MAINTAIN" => Ok(SystemPrivilege::Maintain),
+        "USE_UDF" => Ok(SystemPrivilege::UseUdf),
+        "USE_TRIGGER" => Ok(SystemPrivilege::UseTrigger),
+        "USE_PIPE" => Ok(SystemPrivilege::UsePipe),
+        "USE_CQ" => Ok(SystemPrivilege::UseCq),
+        "EXTEND_TEMPLATE" => Ok(SystemPrivilege::ExtendTemplate),
+        "SECURITY" => Ok(SystemPrivilege::Security),
+        "AUDIT" => Ok(SystemPrivilege::Audit),
+        "SYSTEM" => Ok(SystemPrivilege::System),
+        other => Err(IoTDBError::status(
+            TSStatusCode::IllegalPrivilege,
+            format!("unknown system privilege '{other}'"),
+        )),
+    }
+}
+
+fn resolve_table_scope(
+    ast_scope: AstTablePrivilegeScope,
+    session: &ClientSession,
+) -> Result<TableScope> {
+    match ast_scope {
+        AstTablePrivilegeScope::Any => Ok(TableScope::Any),
+        AstTablePrivilegeScope::Database(db) => Ok(TableScope::Database(normalize_ident(&db))),
+        AstTablePrivilegeScope::Table(qname) => {
+            let db = resolve_database(&qname.database, session)?;
+            Ok(TableScope::Table {
+                database: db,
+                table: normalize_ident(&qname.name),
+            })
+        }
+    }
+}
+
+fn execute_table_auth_stmt(
+    stmt: TableAuthStatement,
+    session: &ClientSession,
+    statement_id: i64,
+    auth: &Authorizer,
+    is_table: bool,
+) -> Result<TsExecuteStatementResp> {
+    let caller = session.username.as_str();
+    match stmt {
+        TableAuthStatement::CreateUser { username, password } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[SystemPrivilege::Security, SystemPrivilege::ManageUser],
+            )?;
+            auth.create_user(&username, &password)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::DropUser { username } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[SystemPrivilege::Security, SystemPrivilege::ManageUser],
+            )?;
+            auth.drop_user(&username)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::AlterUserPassword { username, password } => {
+            if caller != username {
+                check_any_system_priv(
+                    auth,
+                    caller,
+                    &[SystemPrivilege::Security, SystemPrivilege::ManageUser],
+                )?;
+            }
+            auth.alter_user_password(&username, &password)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::CreateRole { role_name } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[SystemPrivilege::Security, SystemPrivilege::ManageRole],
+            )?;
+            auth.create_role(&role_name)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::DropRole { role_name } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[SystemPrivilege::Security, SystemPrivilege::ManageRole],
+            )?;
+            auth.drop_role(&role_name)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::GrantRole {
+            role_name,
+            username,
+        } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[
+                    SystemPrivilege::Security,
+                    SystemPrivilege::ManageRole,
+                    SystemPrivilege::ManageUser,
+                ],
+            )?;
+            auth.grant_role_to_user(&role_name, &username)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::RevokeRole {
+            role_name,
+            username,
+        } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[
+                    SystemPrivilege::Security,
+                    SystemPrivilege::ManageRole,
+                    SystemPrivilege::ManageUser,
+                ],
+            )?;
+            auth.revoke_role_from_user(&role_name, &username)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::Grant {
+            privileges,
+            holder_type,
+            holder_name,
+            ..
+        } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[
+                    SystemPrivilege::Security,
+                    SystemPrivilege::ManageUser,
+                    SystemPrivilege::ManageRole,
+                ],
+            )?;
+            apply_privilege_mutation(auth, session, privileges, holder_type, &holder_name, true)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::Revoke {
+            privileges,
+            holder_type,
+            holder_name,
+            ..
+        } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[
+                    SystemPrivilege::Security,
+                    SystemPrivilege::ManageUser,
+                    SystemPrivilege::ManageRole,
+                ],
+            )?;
+            apply_privilege_mutation(auth, session, privileges, holder_type, &holder_name, false)?;
+            Ok(ok_ddl_resp(is_table))
+        }
+        TableAuthStatement::ListUsers { of_role } => {
+            check_any_system_priv(
+                auth,
+                caller,
+                &[SystemPrivilege::Security, SystemPrivilege::ManageUser],
+            )?;
+            let users = match of_role {
+                Some(r) => auth.list_users_of_role(&r)?,
+                None => auth.list_users(),
+            };
+            let col = users.into_iter().map(|u| Some(text_val(&u))).collect();
+            build_query_resp(
+                statement_id,
+                is_table,
+                vec![("User", TSDataType::Text)],
+                vec![col],
+            )
+        }
+        TableAuthStatement::ListRoles { of_user } => {
+            if of_user.as_deref() != Some(caller) {
+                check_any_system_priv(
+                    auth,
+                    caller,
+                    &[SystemPrivilege::Security, SystemPrivilege::ManageRole],
+                )?;
+            }
+            let roles = match of_user {
+                Some(u) => auth.list_user_roles(&u)?,
+                None => auth.list_roles(),
+            };
+            let col = roles.into_iter().map(|r| Some(text_val(&r))).collect();
+            build_query_resp(
+                statement_id,
+                is_table,
+                vec![("Role", TSDataType::Text)],
+                vec![col],
+            )
+        }
+        TableAuthStatement::ListUserPrivileges { username } => {
+            if caller != username {
+                check_any_system_priv(
+                    auth,
+                    caller,
+                    &[SystemPrivilege::Security, SystemPrivilege::ManageUser],
+                )?;
+            }
+            let direct = auth.list_user_privileges(&username)?;
+            let roles = auth.list_user_roles(&username)?;
+            let mut rows = Vec::new();
+            append_privilege_rows("", &direct, &mut rows);
+            for role_name in roles {
+                if let Ok(rprivs) = auth.list_role_privileges(&role_name) {
+                    append_privilege_rows(&role_name, &rprivs, &mut rows);
+                }
+            }
+            build_privileges_resp(statement_id, is_table, rows)
+        }
+        TableAuthStatement::ListRolePrivileges { role_name } => {
+            let caller_has_role = auth
+                .list_user_roles(caller)
+                .map(|rs| rs.contains(&role_name))
+                .unwrap_or(false);
+            if !caller_has_role {
+                check_any_system_priv(
+                    auth,
+                    caller,
+                    &[SystemPrivilege::Security, SystemPrivilege::ManageRole],
+                )?;
+            }
+            let rprivs = auth.list_role_privileges(&role_name)?;
+            let mut rows = Vec::new();
+            append_privilege_rows(&role_name, &rprivs, &mut rows);
+            build_privileges_resp(statement_id, is_table, rows)
+        }
+    }
+}
+
+fn apply_privilege_mutation(
+    auth: &Authorizer,
+    session: &ClientSession,
+    privileges: AstTablePrivilegeKind,
+    holder_type: AuthHolderType,
+    holder_name: &str,
+    is_grant: bool,
+) -> Result<()> {
+    match privileges {
+        AstTablePrivilegeKind::AllGlobal => {
+            let all_sys = [
+                SystemPrivilege::ManageUser,
+                SystemPrivilege::ManageRole,
+                SystemPrivilege::ManageDatabase,
+                SystemPrivilege::Maintain,
+                SystemPrivilege::Security,
+                SystemPrivilege::Audit,
+                SystemPrivilege::System,
+            ];
+            for sp in all_sys {
+                match (holder_type, is_grant) {
+                    (AuthHolderType::User, true) => {
+                        auth.grant_user_system_privilege(holder_name, sp)?;
+                    }
+                    (AuthHolderType::User, false) => {
+                        auth.revoke_user_system_privilege(holder_name, sp)?;
+                    }
+                    (AuthHolderType::Role, true) => {
+                        auth.grant_role_system_privilege(holder_name, sp)?;
+                    }
+                    (AuthHolderType::Role, false) => {
+                        auth.revoke_role_system_privilege(holder_name, sp)?;
+                    }
+                }
+            }
+            for tp in TablePrivilege::ALL {
+                match (holder_type, is_grant) {
+                    (AuthHolderType::User, true) => {
+                        auth.grant_user_table_privilege(holder_name, TableScope::Any, tp)?;
+                    }
+                    (AuthHolderType::User, false) => {
+                        auth.revoke_user_table_privilege(holder_name, &TableScope::Any, tp)?;
+                    }
+                    (AuthHolderType::Role, true) => {
+                        auth.grant_role_table_privilege(holder_name, TableScope::Any, tp)?;
+                    }
+                    (AuthHolderType::Role, false) => {
+                        auth.revoke_role_table_privilege(holder_name, &TableScope::Any, tp)?;
+                    }
+                }
+            }
+        }
+        AstTablePrivilegeKind::System(names) => {
+            for name in names {
+                let sp = parse_system_privilege_name(&name)?;
+                match (holder_type, is_grant) {
+                    (AuthHolderType::User, true) => {
+                        auth.grant_user_system_privilege(holder_name, sp)?;
+                    }
+                    (AuthHolderType::User, false) => {
+                        auth.revoke_user_system_privilege(holder_name, sp)?;
+                    }
+                    (AuthHolderType::Role, true) => {
+                        auth.grant_role_system_privilege(holder_name, sp)?;
+                    }
+                    (AuthHolderType::Role, false) => {
+                        auth.revoke_role_system_privilege(holder_name, sp)?;
+                    }
+                }
+            }
+        }
+        AstTablePrivilegeKind::Object { privileges, scope } => {
+            let resolved_scope = resolve_table_scope(scope, session)?;
+            let mut priv_list = Vec::new();
+            for p in privileges {
+                if p.eq_ignore_ascii_case("ALL") {
+                    priv_list.extend(TablePrivilege::ALL);
+                } else {
+                    priv_list.push(parse_table_privilege_name(&p)?);
+                }
+            }
+            for tp in priv_list {
+                match (holder_type, is_grant) {
+                    (AuthHolderType::User, true) => {
+                        auth.grant_user_table_privilege(holder_name, resolved_scope.clone(), tp)?;
+                    }
+                    (AuthHolderType::User, false) => {
+                        auth.revoke_user_table_privilege(holder_name, &resolved_scope, tp)?;
+                    }
+                    (AuthHolderType::Role, true) => {
+                        auth.grant_role_table_privilege(holder_name, resolved_scope.clone(), tp)?;
+                    }
+                    (AuthHolderType::Role, false) => {
+                        auth.revoke_role_table_privilege(holder_name, &resolved_scope, tp)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_privilege_rows(
+    role_label: &str,
+    privs: &PrivilegeSet,
+    out: &mut Vec<(String, String, String, bool)>,
+) {
+    for sp in &privs.system {
+        out.push((
+            role_label.to_string(),
+            String::new(),
+            sp.as_str().to_string(),
+            false,
+        ));
+    }
+    for (scope, tprivs) in privs.table_scopes.values() {
+        let scope_str = scope.display_label();
+        for tp in tprivs {
+            out.push((
+                role_label.to_string(),
+                scope_str.clone(),
+                tp.as_str().to_string(),
+                false,
+            ));
+        }
+    }
+}
+
+fn build_privileges_resp(
+    statement_id: i64,
+    is_table: bool,
+    rows: Vec<(String, String, String, bool)>,
+) -> Result<TsExecuteStatementResp> {
+    let mut col_role = Vec::with_capacity(rows.len());
+    let mut col_scope = Vec::with_capacity(rows.len());
+    let mut col_priv = Vec::with_capacity(rows.len());
+    let mut col_grant = Vec::with_capacity(rows.len());
+    for (r, s, p, g) in rows {
+        col_role.push(Some(text_val(&r)));
+        col_scope.push(Some(text_val(&s)));
+        col_priv.push(Some(text_val(&p)));
+        col_grant.push(Some(TsValue::Boolean(g)));
+    }
+    build_query_resp(
+        statement_id,
+        is_table,
+        vec![
+            ("Role", TSDataType::Text),
+            ("Scope", TSDataType::Text),
+            ("Privileges", TSDataType::Text),
+            ("GrantOption", TSDataType::Boolean),
+        ],
+        vec![col_role, col_scope, col_priv, col_grant],
+    )
 }
