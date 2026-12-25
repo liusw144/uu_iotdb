@@ -14,7 +14,8 @@ pub mod udf;
 
 pub use ainode::{
     AINodeBackend, AINodeInfo, AINodeManager, AINodeStatus, BuiltinForecastBackend,
-    InferenceRequest, InferenceResult, ModelCategory, ModelMeta, ModelStatus,
+    ForecastTimeCalculator, InferenceRequest, InferenceResult, ModelCategory, ModelMeta,
+    ModelStatus,
 };
 pub use bridge::{
     decode_batch_ipc, encode_batch_ipc, ColumnarBatchBridge, PluginExecutor, PluginRegistry,

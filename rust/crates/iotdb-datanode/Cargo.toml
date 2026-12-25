@@ -18,6 +18,7 @@ iotdb-common.workspace = true
 iotdb-confignode.workspace = true
 iotdb-consensus.workspace = true
 iotdb-plan-serde.workspace = true
+iotdb-plugin-host.workspace = true
 iotdb-query.workspace = true
 iotdb-schema.workspace = true
 iotdb-sql.workspace = true
@@ -38,7 +39,6 @@ tsfile.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 datafusion.workspace = true
-iotdb-plugin-host.workspace = true
 iotdb-wal.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

@@ -1,6 +1,7 @@
 // Ported from: iotdb-core/datanode/src/main/java/org/apache/iotdb/db/service/DataNode.java
 //! Standalone Apache IoTDB 2.0.12 Rust DataNode library.
 
+pub mod ainode_client;
 pub mod auth;
 pub mod catalog;
 pub mod cluster;
@@ -24,6 +25,10 @@ pub mod tree_write;
 pub mod tsblock;
 pub mod write;
 
+pub use ainode_client::{
+    pack_ainode_input_tsblock, unpack_ainode_forecast_tsblocks, AINodeClientConfig,
+    AINodeWireProtocol, NullPolicy, ThriftAINodeClient, MAX_AINODE_INPUT_POINTS,
+};
 pub use auth::{
     md5_hex, Authorizer, PrivilegeSet, RoleRecord, SystemPrivilege, TablePrivilege, TableScope,
     TreePrivilege, UserRecord,

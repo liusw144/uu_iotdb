@@ -67,9 +67,184 @@ pub trait AINodeBackend: Send + Sync {
     fn infer(&self, model: &ModelMeta, req: &InferenceRequest) -> Result<InferenceResult>;
 }
 
-/// Default built-in statistical forecasting backend (linear extrapolation / naive forecaster)
-/// used when no external Python AINode server is attached.
+/// Overflow-safe forecast timestamp calculator matching Apache IoTDB 2.0.12 `ForecastTimeUtils.java`.
+pub struct ForecastTimeCalculator;
+
+impl ForecastTimeCalculator {
+    /// Computes the forecast step interval in timestamp units.
+    ///
+    /// If `output_interval` is `Some(v)` with `v > 0`, returns `v`. Otherwise computes
+    /// `(input_end_time - input_start_time) / (input_size - 1)` using 128-bit integer arithmetic
+    /// to avoid overflow (matching Java `BigInteger`).
+    pub fn calculate_forecast_interval(
+        input_start_time: i64,
+        input_end_time: i64,
+        input_size: usize,
+        output_interval: Option<i64>,
+    ) -> Result<i64> {
+        if let Some(iv) = output_interval {
+            if iv > 0 {
+                return Ok(iv);
+            }
+        }
+        if input_size <= 1 {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "output_interval must be positive when input has only one row",
+            ));
+        }
+        let span = i128::from(input_end_time) - i128::from(input_start_time);
+        let denom = (input_size - 1) as i128;
+        let interval = span / denom;
+        if interval > i128::from(i64::MAX) || interval < i128::from(i64::MIN) {
+            return Err(IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "forecast output time interval is out of i64 range",
+            ));
+        }
+        Ok(interval as i64)
+    }
+
+    /// Computes the first forecast output timestamp.
+    pub fn calculate_forecast_start_time(
+        input_end_time: i64,
+        output_start_time: Option<i64>,
+        interval: i64,
+    ) -> Result<i64> {
+        if let Some(st) = output_start_time {
+            if st != i64::MIN {
+                return Ok(st);
+            }
+        }
+        input_end_time.checked_add(interval).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "forecast output start time is out of i64 range",
+            )
+        })
+    }
+
+    /// Computes the `index`-th (0-based) forecast output timestamp.
+    pub fn calculate_forecast_output_time(
+        output_start_time: i64,
+        interval: i64,
+        index: usize,
+    ) -> Result<i64> {
+        let offset = interval.checked_mul(index as i64).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "forecast output time offset overflowed i64",
+            )
+        })?;
+        output_start_time.checked_add(offset).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::SemanticError,
+                "forecast output timestamp overflowed i64",
+            )
+        })
+    }
+
+    /// Generates `output_length` predicted timestamps from `input_times`.
+    pub fn generate_forecast_timestamps(
+        input_times: &[i64],
+        output_length: usize,
+        output_start_time: Option<i64>,
+        output_interval: Option<i64>,
+    ) -> Result<Vec<i64>> {
+        if input_times.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                "cannot compute forecast timestamps from empty input",
+            ));
+        }
+        let interval = Self::calculate_forecast_interval(
+            input_times[0],
+            *input_times.last().unwrap(),
+            input_times.len(),
+            output_interval,
+        )?;
+        let start = Self::calculate_forecast_start_time(
+            *input_times.last().unwrap(),
+            output_start_time,
+            interval,
+        )?;
+        let mut out = Vec::with_capacity(output_length);
+        for i in 0..output_length {
+            out.push(Self::calculate_forecast_output_time(start, interval, i)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Default built-in pure-Rust statistical forecasting backend (zero external dependencies)
+/// supporting OLS linear extrapolation, Holt double exponential smoothing, and seasonal naive
+/// forecasting when no external Python AINode server is attached.
 pub struct BuiltinForecastBackend;
+
+impl BuiltinForecastBackend {
+    /// Ordinary least squares (OLS) linear extrapolation over `values`.
+    pub fn forecast_ols_linear(values: &[f64], horizon: usize) -> Vec<f64> {
+        let n = values.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![values[0]; horizon];
+        }
+        let nf = n as f64;
+        let mean_x = (nf - 1.0) / 2.0;
+        let mean_y = values.iter().sum::<f64>() / nf;
+        let mut cov = 0.0;
+        let mut var_x = 0.0;
+        for (i, &y) in values.iter().enumerate() {
+            let dx = (i as f64) - mean_x;
+            cov += dx * (y - mean_y);
+            var_x += dx * dx;
+        }
+        let slope = if var_x > 1e-12 { cov / var_x } else { 0.0 };
+        let intercept = mean_y - slope * mean_x;
+        (1..=horizon)
+            .map(|k| intercept + slope * ((n - 1 + k) as f64))
+            .collect()
+    }
+
+    /// Holt's linear trend (double exponential smoothing) forecaster.
+    pub fn forecast_holt_double_exp(
+        values: &[f64],
+        horizon: usize,
+        alpha: f64,
+        beta: f64,
+    ) -> Vec<f64> {
+        let n = values.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![values[0]; horizon];
+        }
+        let a = alpha.clamp(1e-4, 1.0);
+        let b = beta.clamp(0.0, 1.0);
+        let mut level = values[0];
+        let mut trend = values[1] - values[0];
+        for &y in &values[1..] {
+            let prev_level = level;
+            level = a * y + (1.0 - a) * (prev_level + trend);
+            trend = b * (level - prev_level) + (1.0 - b) * trend;
+        }
+        (1..=horizon).map(|k| level + (k as f64) * trend).collect()
+    }
+
+    /// Seasonal naive forecaster repeating the last `season_len` observations cyclically.
+    pub fn forecast_seasonal_naive(values: &[f64], horizon: usize, season_len: usize) -> Vec<f64> {
+        let n = values.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let period = season_len.max(1).min(n);
+        let base = n - period;
+        (0..horizon).map(|k| values[base + (k % period)]).collect()
+    }
+}
 
 impl AINodeBackend for BuiltinForecastBackend {
     fn infer(&self, model: &ModelMeta, req: &InferenceRequest) -> Result<InferenceResult> {
@@ -79,23 +254,59 @@ impl AINodeBackend for BuiltinForecastBackend {
                 "inference input series cannot be empty",
             ));
         }
-        let n = req.input_series.len();
-        let (last_t, last_v) = req.input_series[n - 1];
-        let step_t = if n >= 2 {
-            (req.input_series[n - 1].0 - req.input_series[n - 2].0).max(1)
+        let times: Vec<i64> = req.input_series.iter().map(|&(t, _)| t).collect();
+        let vals: Vec<f64> = req.input_series.iter().map(|&(_, v)| v).collect();
+        let output_interval = req
+            .options
+            .get("output_interval")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&v| v > 0)
+            .or_else(|| (times.len() == 1).then_some(1));
+        let output_start = req
+            .options
+            .get("output_start_time")
+            .and_then(|s| s.parse::<i64>().ok());
+        let pred_times = ForecastTimeCalculator::generate_forecast_timestamps(
+            &times,
+            req.output_length,
+            output_start,
+            output_interval,
+        )?;
+
+        let mtype = model.model_type.to_ascii_uppercase();
+        let mid = model.model_id.to_ascii_lowercase();
+        let season_opt = req
+            .options
+            .get("season_length")
+            .or_else(|| req.options.get("period"))
+            .and_then(|s| s.parse::<usize>().ok());
+
+        let pred_vals = if mtype == "LINEAR" || mid.contains("linear") || mid == "ols" {
+            Self::forecast_ols_linear(&vals, req.output_length)
+        } else if mtype == "SEASONAL_NAIVE"
+            || mid.contains("seasonal")
+            || (mtype == "NAIVE" && season_opt.is_some_and(|p| p > 1))
+        {
+            Self::forecast_seasonal_naive(&vals, req.output_length, season_opt.unwrap_or(1))
+        } else if mtype == "NAIVE" || mid == "naive_forecaster" {
+            Self::forecast_seasonal_naive(&vals, req.output_length, 1)
         } else {
-            1
-        };
-        let slope = if n >= 2 && model.model_type.eq_ignore_ascii_case("LINEAR") {
-            (req.input_series[n - 1].1 - req.input_series[0].1) / (n - 1) as f64
-        } else {
-            0.0
+            // Holt double exponential smoothing fallback for exponential_smoothing / holtwinters /
+            // arima / stl_forecaster / timer_xl / sundial when running standalone without Python AINode.
+            let alpha = req
+                .options
+                .get("alpha")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.4);
+            let beta = req
+                .options
+                .get("beta")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.2);
+            Self::forecast_holt_double_exp(&vals, req.output_length, alpha, beta)
         };
 
-        let mut preds = Vec::with_capacity(req.output_length);
-        for k in 1..=req.output_length {
-            preds.push((last_t + step_t * k as i64, last_v + slope * k as f64));
-        }
+        let preds = pred_times.into_iter().zip(pred_vals).collect();
         Ok(InferenceResult {
             model_id: model.model_id.clone(),
             predictions: preds,
@@ -121,7 +332,12 @@ impl AINodeManager {
         let mut models = BTreeMap::new();
         for (id, mtype) in [
             ("naive_forecaster", "NAIVE"),
+            ("seasonal_naive", "SEASONAL_NAIVE"),
             ("linear_forecaster", "LINEAR"),
+            ("exponential_smoothing", "HOLT"),
+            ("holtwinters", "HOLTWINTERS"),
+            ("arima", "ARIMA"),
+            ("stl_forecaster", "STL"),
             ("timer_xl", "TIMER_XL"),
             ("sundial", "SUNDIAL"),
         ] {
