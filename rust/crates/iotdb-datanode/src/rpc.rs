@@ -94,6 +94,9 @@ pub struct ClientRpcServer {
     pub mqtt_messages_total: Arc<AtomicU64>,
     pub write_latency: Arc<LatencyHistogram>,
     pub query_latency: Arc<LatencyHistogram>,
+    pub ainode_inference_total: Arc<AtomicU64>,
+    pub ainode_inference_latency: Arc<LatencyHistogram>,
+    pub ainode_endpoint: RwLock<Option<String>>,
     pub active_connections: Arc<AtomicU64>,
     pub cluster: RwLock<Option<Arc<ClusterRuntime>>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
@@ -175,11 +178,56 @@ impl ClientRpcServer {
             mqtt_messages_total: Arc::new(AtomicU64::new(0)),
             write_latency: Arc::new(LatencyHistogram::new()),
             query_latency: Arc::new(LatencyHistogram::new()),
+            ainode_inference_total: Arc::new(AtomicU64::new(0)),
+            ainode_inference_latency: Arc::new(LatencyHistogram::new()),
+            ainode_endpoint: RwLock::new(None),
             active_connections: Arc::new(AtomicU64::new(0)),
             cluster: RwLock::new(None),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
             idle_timeout,
         })
+    }
+
+    /// Configures an explicit standalone `--ainode-endpoint <host:port>` for direct AINode RPCs.
+    pub fn set_ainode_endpoint(&self, endpoint: Option<String>) {
+        *self.ainode_endpoint.write() = endpoint;
+    }
+
+    /// Resolves the active AINode endpoint (explicit `--ainode-endpoint` if set, otherwise the
+    /// first `Running` AINode registered on ConfigNode).
+    pub fn effective_ainode_endpoint(&self) -> Option<String> {
+        if let Some(ep) = self.ainode_endpoint.read().clone() {
+            return Some(ep);
+        }
+        if let Some(rt) = self.cluster.read().as_ref() {
+            if let Some(ov) = rt.cached_overview() {
+                if let Some(ai) = ov
+                    .ai_nodes
+                    .iter()
+                    .find(|a| a.status == iotdb_confignode::NodeStatus::Running)
+                {
+                    return Some(iotdb_common::format_host_port(
+                        &ai.location.internal_ip,
+                        ai.location.internal_port,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the number of running AINodes visible to this DataNode (cluster or standalone).
+    pub fn running_ainodes_count(&self) -> usize {
+        if let Some(rt) = self.cluster.read().as_ref() {
+            if let Some(ov) = rt.cached_overview() {
+                return ov
+                    .ai_nodes
+                    .iter()
+                    .filter(|a| a.status == iotdb_confignode::NodeStatus::Running)
+                    .count();
+            }
+        }
+        usize::from(self.ainode_endpoint.read().is_some())
     }
 
     /// Binds to `addr` and serves framed Thrift RPC connections until `shutdown` resolves.

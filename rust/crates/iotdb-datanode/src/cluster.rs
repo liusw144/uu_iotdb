@@ -3552,6 +3552,8 @@ impl ClusterRuntime {
                 term: 0,
                 config_nodes: Vec::new(),
                 data_nodes: Vec::new(),
+                ai_nodes: Vec::new(),
+                models: Vec::new(),
                 regions: Vec::new(),
             }),
         };
@@ -4391,6 +4393,8 @@ impl ClusterRuntime {
                 term: 0,
                 config_nodes: Vec::new(),
                 data_nodes: Vec::new(),
+                ai_nodes: Vec::new(),
+                models: Vec::new(),
                 regions: Vec::new(),
             }),
         };

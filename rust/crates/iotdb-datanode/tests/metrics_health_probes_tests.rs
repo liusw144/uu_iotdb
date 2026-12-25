@@ -115,3 +115,54 @@ fn crash_safe_fsync_persistence_roundtrip() {
         .list_databases(&PartialPath::parse("root.**").unwrap());
     assert!(dbs.iter().any(|d| d == "root.prod_fsync"), "{dbs:?}");
 }
+
+#[tokio::test]
+async fn ainode_endpoint_and_prometheus_metrics_exposed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(ClientRpcServer::open(dir.path()).unwrap());
+    assert_eq!(server.effective_ainode_endpoint(), None);
+    assert_eq!(server.running_ainodes_count(), 0);
+
+    server.set_ainode_endpoint(Some("127.0.0.1:10810".into()));
+    assert_eq!(
+        server.effective_ainode_endpoint().as_deref(),
+        Some("127.0.0.1:10810")
+    );
+    assert_eq!(server.running_ainodes_count(), 1);
+
+    server
+        .ainode_inference_total
+        .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    server
+        .ainode_inference_latency
+        .observe(std::time::Duration::from_millis(25));
+    server
+        .ainode_inference_latency
+        .observe(std::time::Duration::from_millis(120));
+
+    let metrics = Arc::new(MetricsRegistry::from_server(Arc::clone(&server)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn({
+        let m = Arc::clone(&metrics);
+        async move {
+            let _ = m.serve(listener, rx).await;
+        }
+    });
+
+    let prom = http_get(addr, "/metrics").await;
+    assert!(prom.starts_with("HTTP/1.1 200 OK"), "{prom}");
+    assert!(prom.contains("iotdb_rust_ainodes_running 1"), "{prom}");
+    assert!(
+        prom.contains("iotdb_rust_ainode_inference_total 2"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("iotdb_rust_ainode_inference_duration_seconds_count 2"),
+        "{prom}"
+    );
+
+    let _ = tx.send(true);
+    let _ = handle.await;
+}

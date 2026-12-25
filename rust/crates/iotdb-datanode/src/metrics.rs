@@ -309,6 +309,22 @@ impl MetricsRegistry {
             &mut out,
         );
         if let Some(ref srv) = self.server {
+            let ainodes_running = srv.running_ainodes_count();
+            let ai_inf_total = srv.ainode_inference_total.load(Ordering::Relaxed);
+            let _ = write!(
+                out,
+                "# HELP iotdb_rust_ainodes_running Running AINodes available to this DataNode.\n\
+                 # TYPE iotdb_rust_ainodes_running gauge\n\
+                 iotdb_rust_ainodes_running {ainodes_running}\n\
+                 # HELP iotdb_rust_ainode_inference_total Total AINode forecast/inference calls executed.\n\
+                 # TYPE iotdb_rust_ainode_inference_total counter\n\
+                 iotdb_rust_ainode_inference_total {ai_inf_total}\n"
+            );
+            srv.ainode_inference_latency.render_prometheus(
+                "iotdb_rust_ainode_inference_duration_seconds",
+                "End-to-end AINode forecast/inference latency in seconds.",
+                &mut out,
+            );
             if let Some(rt) = srv.cluster.read().as_ref() {
                 if let Some(ov) = rt.cached_overview() {
                     let cn_running = ov

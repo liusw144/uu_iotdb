@@ -17,9 +17,10 @@ use crate::node_manager::NodeManager;
 use crate::partition::{PartitionManager, RegionReplicaSet};
 use crate::procedure::{ProcedureExecutor, ProcedureKind, ProcedureRecord};
 use crate::state_machine::{
-    encode_command, ClusterCommand, ConfigNodeInfo, ConfigNodeLocation, ConfigNodeStateMachine,
-    DataNodeInfo, DataNodeLocation, NodeStatus,
+    encode_command, AINodeInfo, ClusterCommand, ConfigNodeInfo, ConfigNodeLocation,
+    ConfigNodeStateMachine, DataNodeInfo, DataNodeLocation, NodeStatus, RegisteredModelInfo,
 };
+use crate::thrift_mux::{handle_thrift_frame, is_thrift_frame, probe_ai_heartbeat_sync};
 
 const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -32,6 +33,10 @@ pub struct ClusterOverview {
     pub config_nodes: Vec<ConfigNodeInfo>,
     pub data_nodes: Vec<DataNodeInfo>,
     pub regions: Vec<RegionReplicaSet>,
+    #[serde(default)]
+    pub ai_nodes: Vec<AINodeInfo>,
+    #[serde(default)]
+    pub models: Vec<RegisteredModelInfo>,
 }
 
 /// Framed JSON requests for ConfigNode's control-plane TCP port (`--control-port`).
@@ -83,6 +88,15 @@ pub enum ConfigControlRequest {
         proc_id: u64,
     },
     ListProcedures,
+    RemoveAINode {
+        node_id: i32,
+    },
+    RegisterModel {
+        model: RegisteredModelInfo,
+    },
+    DropModel {
+        model_id: String,
+    },
 }
 
 /// Responses returned by [`ConfigControlServer`].
@@ -178,6 +192,10 @@ impl ConfigControlServer {
         lid.and_then(|id| self.control_peers.get(&id).cloned())
     }
 
+    pub(crate) fn leader_control_addr_pub(&self) -> Option<String> {
+        self.leader_control_addr()
+    }
+
     pub fn build_overview(&self) -> ClusterOverview {
         let leader_id = if self.raft.role() == RaftRole::Leader {
             Some(self.node_id)
@@ -190,6 +208,8 @@ impl ConfigControlServer {
             config_nodes: self.sm.list_config_nodes(),
             data_nodes: self.sm.list_data_nodes(),
             regions: self.partition_manager.list_all_regions(),
+            ai_nodes: self.sm.list_ai_nodes(),
+            models: self.sm.list_models(),
         }
     }
 
@@ -594,6 +614,87 @@ impl ConfigControlServer {
                     },
                 }
             }
+            ConfigControlRequest::RemoveAINode { node_id } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let Ok(cmd) = encode_command(&ClusterCommand::RemoveAINode { node_id }) else {
+                    return ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: "encode RemoveAINode failed".to_string(),
+                    };
+                };
+                let raft = Arc::clone(&self.raft);
+                match tokio::task::spawn_blocking(move || raft.propose(cmd)).await {
+                    Ok(Ok(_)) => ConfigControlResponse::Ok,
+                    Ok(Err(e)) if e.status_code() == TSStatusCode::RedirectionRecommend => {
+                        self.not_leader_resp()
+                    }
+                    Ok(Err(e)) => ConfigControlResponse::Error {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::RegisterModel { model } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let Ok(cmd) = encode_command(&ClusterCommand::RegisterModel { model }) else {
+                    return ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: "encode RegisterModel failed".to_string(),
+                    };
+                };
+                let raft = Arc::clone(&self.raft);
+                match tokio::task::spawn_blocking(move || raft.propose(cmd)).await {
+                    Ok(Ok(_)) => ConfigControlResponse::Ok,
+                    Ok(Err(e)) if e.status_code() == TSStatusCode::RedirectionRecommend => {
+                        self.not_leader_resp()
+                    }
+                    Ok(Err(e)) => ConfigControlResponse::Error {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            ConfigControlRequest::DropModel { model_id } => {
+                if self.raft.role() != RaftRole::Leader {
+                    return self.not_leader_resp();
+                }
+                let _guard = self.write_lock.lock().await;
+                let Ok(cmd) = encode_command(&ClusterCommand::DropModel { model_id }) else {
+                    return ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: "encode DropModel failed".to_string(),
+                    };
+                };
+                let raft = Arc::clone(&self.raft);
+                match tokio::task::spawn_blocking(move || raft.propose(cmd)).await {
+                    Ok(Ok(_)) => ConfigControlResponse::Ok,
+                    Ok(Err(e)) if e.status_code() == TSStatusCode::RedirectionRecommend => {
+                        self.not_leader_resp()
+                    }
+                    Ok(Err(e)) => ConfigControlResponse::Error {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => ConfigControlResponse::Error {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
     }
 
@@ -636,6 +737,54 @@ impl ConfigControlServer {
                         {
                             return;
                         }
+
+                        // Protocol multiplexing on port 10710:
+                        // - First byte 0x80 / 0x82 => Framed Thrift `IConfigNodeRPCService` (persistent connection loop)
+                        // - First byte '{' (0x7B) / '"' (0x22) => JSON `ConfigControlRequest`
+                        if is_thrift_frame(&buf) {
+                            let mut cur_buf = buf;
+                            loop {
+                                let Some(out) = handle_thrift_frame(&this, cur_buf).await else {
+                                    break;
+                                };
+                                if stream.write_all(&(out.len() as u32).to_be_bytes()).await.is_err()
+                                    || stream.write_all(&out).await.is_err()
+                                    || stream.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                                let mut next_len_buf = [0u8; 4];
+                                if tokio::time::timeout(
+                                    Duration::from_secs(30),
+                                    stream.read_exact(&mut next_len_buf),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .is_none()
+                                {
+                                    break;
+                                }
+                                let next_len = u32::from_be_bytes(next_len_buf) as usize;
+                                if next_len == 0 || next_len > MAX_CONTROL_FRAME_BYTES {
+                                    break;
+                                }
+                                cur_buf = vec![0u8; next_len];
+                                if tokio::time::timeout(
+                                    CONTROL_IO_TIMEOUT,
+                                    stream.read_exact(&mut cur_buf),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .is_none()
+                                {
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+
                         let resp = match serde_json::from_slice::<ConfigControlRequest>(&buf) {
                             Ok(req) => this.handle_request(req).await,
                             Err(e) => ConfigControlResponse::Error {
@@ -860,6 +1009,7 @@ pub fn spawn_confignode_background_tasks(
                 .map(|c| (c.node_id, Instant::now()))
                 .collect::<HashMap<i32, Instant>>(),
         ));
+        let ai_last_ok = Arc::new(RwLock::new(HashMap::<i32, Instant>::new()));
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -876,6 +1026,45 @@ pub fn spawn_confignode_background_tasks(
                     if let Ok(Ok(timed_out)) = tokio::task::spawn_blocking(move || nm.check_liveness(now_epoch_ms())).await {
                         for id in timed_out {
                             warn!(dead_datanode_id = id, "DataNode missed heartbeats; marked Unknown");
+                        }
+                    }
+                    // Active `getAIHeartbeat` liveness probes for all registered AINodes.
+                    for ai in liveness_srv.sm.list_ai_nodes() {
+                        let aid = ai.location.node_id;
+                        let ip = ai.location.internal_ip.clone();
+                        let port = ai.location.internal_port;
+                        let alive = tokio::task::spawn_blocking(move || {
+                            probe_ai_heartbeat_sync(&ip, port, Duration::from_millis(800))
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if alive {
+                            ai_last_ok.write().insert(aid, Instant::now());
+                            if ai.status != NodeStatus::Running {
+                                if let Ok(cmd) = encode_command(&ClusterCommand::UpdateNodeStatus {
+                                    node_id: aid,
+                                    status: NodeStatus::Running,
+                                }) {
+                                    let raft = Arc::clone(&liveness_srv.raft);
+                                    let _ = tokio::task::spawn_blocking(move || raft.propose(cmd)).await;
+                                }
+                            }
+                        } else {
+                            let elapsed = {
+                                let mut map = ai_last_ok.write();
+                                let entry = map.entry(aid).or_insert_with(Instant::now);
+                                entry.elapsed()
+                            };
+                            if elapsed >= Duration::from_secs(3) && ai.status == NodeStatus::Running {
+                                warn!(dead_ainode_id = aid, "AINode missed getAIHeartbeat probes; marked Unknown");
+                                if let Ok(cmd) = encode_command(&ClusterCommand::UpdateNodeStatus {
+                                    node_id: aid,
+                                    status: NodeStatus::Unknown,
+                                }) {
+                                    let raft = Arc::clone(&liveness_srv.raft);
+                                    let _ = tokio::task::spawn_blocking(move || raft.propose(cmd)).await;
+                                }
+                            }
                         }
                     }
                     for cn in &liveness_cns {

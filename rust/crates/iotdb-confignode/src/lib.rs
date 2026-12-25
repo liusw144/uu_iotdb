@@ -6,6 +6,7 @@ pub mod partition;
 pub mod procedure;
 pub mod rpc;
 pub mod state_machine;
+pub mod thrift_mux;
 
 pub use node_manager::NodeManager;
 pub use partition::{
@@ -21,6 +22,7 @@ pub use rpc::{
     ConfigControlResponse, ConfigControlServer,
 };
 pub use state_machine::{
-    encode_command, ClusterCommand, ClusterState, ConfigNodeInfo, ConfigNodeLocation,
-    ConfigNodeStateMachine, DataNodeInfo, DataNodeLocation, NodeStatus,
+    encode_command, AINodeInfo, AINodeLocation, ClusterCommand, ClusterState, ConfigNodeInfo,
+    ConfigNodeLocation, ConfigNodeStateMachine, DataNodeInfo, DataNodeLocation, NodeStatus,
+    RegisteredModelInfo,
 };

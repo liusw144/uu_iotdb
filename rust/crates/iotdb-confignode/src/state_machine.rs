@@ -54,6 +54,30 @@ pub struct ConfigNodeInfo {
     pub status: NodeStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AINodeLocation {
+    pub node_id: i32,
+    pub internal_ip: String,
+    pub internal_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AINodeInfo {
+    pub location: AINodeLocation,
+    pub status: NodeStatus,
+    pub cpu_cores: u32,
+    pub max_memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredModelInfo {
+    pub model_id: String,
+    pub model_type: String,
+    pub category: String,
+    pub uri: Option<String>,
+    pub state: String,
+}
+
 /// Replicated commands applied to [`ConfigNodeStateMachine`] via Raft (`ConfigPhysicalPlan`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClusterCommand {
@@ -70,6 +94,25 @@ pub enum ClusterCommand {
     },
     RemoveDataNode {
         node_id: i32,
+    },
+    RegisterAINode {
+        location: AINodeLocation,
+        cpu_cores: u32,
+        max_memory_bytes: u64,
+    },
+    RestartAINode {
+        location: AINodeLocation,
+        cpu_cores: u32,
+        max_memory_bytes: u64,
+    },
+    RemoveAINode {
+        node_id: i32,
+    },
+    RegisterModel {
+        model: RegisteredModelInfo,
+    },
+    DropModel {
+        model_id: String,
     },
     UpdateNodeStatus {
         node_id: i32,
@@ -94,6 +137,10 @@ pub struct ClusterState {
     pub next_node_id: i32,
     pub config_nodes: BTreeMap<i32, ConfigNodeInfo>,
     pub data_nodes: BTreeMap<i32, DataNodeInfo>,
+    #[serde(default)]
+    pub ai_nodes: BTreeMap<i32, AINodeInfo>,
+    #[serde(default)]
+    pub models: BTreeMap<String, RegisteredModelInfo>,
     /// Generic replicated namespaces (`databases`, `tables`, `regions`, `schema_partitions`, `data_partitions`).
     pub metadata: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -140,6 +187,24 @@ impl ConfigNodeStateMachine {
             .filter(|dn| dn.status == NodeStatus::Running)
             .cloned()
             .collect()
+    }
+
+    pub fn list_ai_nodes(&self) -> Vec<AINodeInfo> {
+        self.state.read().ai_nodes.values().cloned().collect()
+    }
+
+    pub fn running_ai_nodes(&self) -> Vec<AINodeInfo> {
+        self.state
+            .read()
+            .ai_nodes
+            .values()
+            .filter(|an| an.status == NodeStatus::Running)
+            .cloned()
+            .collect()
+    }
+
+    pub fn list_models(&self) -> Vec<RegisteredModelInfo> {
+        self.state.read().models.values().cloned().collect()
     }
 
     pub fn get_meta(&self, namespace: &str, key: &str) -> Option<String> {
@@ -211,12 +276,79 @@ impl ConfigNodeStateMachine {
                 st.data_nodes.remove(&node_id);
                 Ok(ConsensusResponse::ok(None))
             }
+            ClusterCommand::RegisterAINode {
+                mut location,
+                cpu_cores,
+                max_memory_bytes,
+            } => {
+                // Idempotent re-registration if same internal endpoint is already registered.
+                if let Some((existing_id, info)) = st.ai_nodes.iter_mut().find(|(_, a)| {
+                    a.location.internal_ip == location.internal_ip
+                        && a.location.internal_port == location.internal_port
+                }) {
+                    info.status = NodeStatus::Running;
+                    info.cpu_cores = cpu_cores;
+                    info.max_memory_bytes = max_memory_bytes;
+                    let id = *existing_id;
+                    return Ok(ConsensusResponse::ok(Some(id.to_be_bytes().to_vec())));
+                }
+                if location.node_id <= 0 {
+                    location.node_id = st.next_node_id;
+                    st.next_node_id += 1;
+                } else {
+                    st.next_node_id = st.next_node_id.max(location.node_id + 1);
+                }
+                let id = location.node_id;
+                st.ai_nodes.insert(
+                    id,
+                    AINodeInfo {
+                        location,
+                        status: NodeStatus::Running,
+                        cpu_cores,
+                        max_memory_bytes,
+                    },
+                );
+                Ok(ConsensusResponse::ok(Some(id.to_be_bytes().to_vec())))
+            }
+            ClusterCommand::RestartAINode {
+                location,
+                cpu_cores,
+                max_memory_bytes,
+            } => {
+                let id = location.node_id;
+                st.next_node_id = st.next_node_id.max(id + 1);
+                st.ai_nodes.insert(
+                    id,
+                    AINodeInfo {
+                        location,
+                        status: NodeStatus::Running,
+                        cpu_cores,
+                        max_memory_bytes,
+                    },
+                );
+                Ok(ConsensusResponse::ok(Some(id.to_be_bytes().to_vec())))
+            }
+            ClusterCommand::RemoveAINode { node_id } => {
+                st.ai_nodes.remove(&node_id);
+                Ok(ConsensusResponse::ok(None))
+            }
+            ClusterCommand::RegisterModel { model } => {
+                st.models.insert(model.model_id.to_ascii_lowercase(), model);
+                Ok(ConsensusResponse::ok(None))
+            }
+            ClusterCommand::DropModel { model_id } => {
+                st.models.remove(&model_id.to_ascii_lowercase());
+                Ok(ConsensusResponse::ok(None))
+            }
             ClusterCommand::UpdateNodeStatus { node_id, status } => {
                 if let Some(cn) = st.config_nodes.get_mut(&node_id) {
                     cn.status = status;
                 }
                 if let Some(dn) = st.data_nodes.get_mut(&node_id) {
                     dn.status = status;
+                }
+                if let Some(an) = st.ai_nodes.get_mut(&node_id) {
+                    an.status = status;
                 }
                 Ok(ConsensusResponse::ok(None))
             }

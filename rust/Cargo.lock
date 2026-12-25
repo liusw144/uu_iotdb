@@ -1701,9 +1701,11 @@ name = "iotdb-confignode"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "iotdb-common",
  "iotdb-consensus",
+ "iotdb-thrift",
  "parking_lot 0.13.0",
  "redb",
  "serde",

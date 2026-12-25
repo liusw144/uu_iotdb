@@ -98,6 +98,9 @@ struct Args {
     /// Optional path to PEM client CA bundle to enforce mutual TLS (mTLS)
     #[arg(long)]
     tls_client_ca: Option<PathBuf>,
+    /// Optional explicit standalone AINode Thrift RPC endpoint (e.g. `127.0.0.1:10810`)
+    #[arg(long)]
+    ainode_endpoint: Option<String>,
 }
 
 #[tokio::main]
@@ -166,6 +169,10 @@ async fn main() -> Result<()> {
     server
         .storage
         .set_memtable_flush_threshold(memtable_flush_bytes);
+    if let Some(ref ep) = args.ainode_endpoint {
+        server.set_ainode_endpoint(Some(ep.clone()));
+        info!("Configured standalone AINode endpoint: {ep}");
+    }
     let tls_acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert_path), Some(key_path)) => {
             let acc = build_tls_acceptor(&TlsServerConfig {
