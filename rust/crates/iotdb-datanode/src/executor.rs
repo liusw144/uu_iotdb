@@ -10,7 +10,7 @@ use bytes::Bytes;
 use iotdb_common::{IoTDBError, Result, TSStatusCode, IOTDB_VERSION};
 use iotdb_plan_serde::{DeleteDataNode, WritePlanNode};
 use iotdb_query::{
-    execute_query_sql_with_tvf_config, explain_query_sql_with_tvf_config, IoTDBTableProvider,
+    execute_query_sql_with_tvf_config, explain_query_sql_with_options, IoTDBTableProvider,
     QueryColumnCategory, QueryColumnSpec, QueryDeviceSpec, TvfExecConfig, TvfRegistry,
 };
 use iotdb_sql::{
@@ -1300,12 +1300,19 @@ fn execute_explain_sql(
         .trim();
     let after_explain = trimmed.get(7..).unwrap_or("").trim_start();
     let inner_sql = if analyze {
-        after_explain
-            .get(7..)
-            .unwrap_or("")
-            .trim_start()
-            .trim_start_matches("VERBOSE")
-            .trim_start()
+        let after_analyze = after_explain.get(7..).unwrap_or("").trim_start();
+        if after_analyze
+            .get(..7)
+            .is_some_and(|w| w.eq_ignore_ascii_case("VERBOSE"))
+            && after_analyze
+                .as_bytes()
+                .get(7)
+                .is_none_or(|b| b.is_ascii_whitespace())
+        {
+            after_analyze[7..].trim_start()
+        } else {
+            after_analyze
+        }
     } else {
         after_explain
     };
@@ -1326,9 +1333,10 @@ fn execute_explain_sql(
     let tvf_registry = TvfRegistry::with_builtins();
     let lines = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| {
-            handle.block_on(explain_query_sql_with_tvf_config(
+            handle.block_on(explain_query_sql_with_options(
                 inner_sql,
                 providers,
+                analyze,
                 tvf_config,
                 tvf_registry,
             ))
@@ -1338,9 +1346,10 @@ fn execute_explain_sql(
             .enable_all()
             .build()
             .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
-        rt.block_on(explain_query_sql_with_tvf_config(
+        rt.block_on(explain_query_sql_with_options(
             inner_sql,
             providers,
+            analyze,
             tvf_config,
             tvf_registry,
         ))?

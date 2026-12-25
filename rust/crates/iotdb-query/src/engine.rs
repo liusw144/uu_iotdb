@@ -2,6 +2,7 @@
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/plan/relational/planner/RelationalModelPlanner.java
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
@@ -11,12 +12,15 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use datafusion::catalog::MemorySchemaProvider;
 use datafusion::datasource::TableProvider;
+use datafusion::physical_plan::collect as collect_physical_plan;
+use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::SessionContext;
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
+use crate::asof::resolve_and_rewrite_asof_joins;
 use crate::functions::register_iotdb_functions;
 use crate::postprocess::{apply_fill, strip_fill_clause};
 use crate::provider::{IoTDBTableProvider, IOTDB_TYPE_META_KEY};
@@ -122,7 +126,10 @@ pub async fn execute_query_with_providers_and_tvf(
         &mut temp_counter,
     )
     .await?;
-    let rewritten = rewrite_iotdb_query_sql(&tvf_resolved);
+    let mut asof_counter = 0usize;
+    let (asof_resolved, _asof_metrics) =
+        resolve_and_rewrite_asof_joins(&ctx, &tvf_resolved, &mut asof_counter).await?;
+    let rewritten = rewrite_iotdb_query_sql(&asof_resolved);
     let df = ctx.sql(&rewritten).await.map_err(df_err)?;
     let schema = df.schema().as_arrow().clone();
     let batches = df.collect().await.map_err(df_err)?;
@@ -139,9 +146,26 @@ pub async fn explain_query_sql(
     sql: &str,
     tables: Vec<(String, Arc<IoTDBTableProvider>)>,
 ) -> Result<Vec<String>> {
-    explain_query_sql_with_tvf_config(
+    explain_query_sql_with_options(
         sql,
         tables,
+        false,
+        TvfExecConfig::allow_all(),
+        TvfRegistry::with_builtins(),
+    )
+    .await
+}
+
+/// Execute the physical plan and return real operator-level metrics (`output_rows`,
+/// `elapsed_compute`) for `EXPLAIN ANALYZE <sql>`.
+pub async fn explain_analyze_query_sql(
+    sql: &str,
+    tables: Vec<(String, Arc<IoTDBTableProvider>)>,
+) -> Result<Vec<String>> {
+    explain_query_sql_with_options(
+        sql,
+        tables,
+        true,
         TvfExecConfig::allow_all(),
         TvfRegistry::with_builtins(),
     )
@@ -152,6 +176,18 @@ pub async fn explain_query_sql(
 pub async fn explain_query_sql_with_tvf_config(
     sql: &str,
     tables: Vec<(String, Arc<IoTDBTableProvider>)>,
+    tvf_config: TvfExecConfig,
+    tvf_registry: TvfRegistry,
+) -> Result<Vec<String>> {
+    explain_query_sql_with_options(sql, tables, false, tvf_config, tvf_registry).await
+}
+
+/// Return either the logical plan (`analyze = false`) or the executed physical plan with real
+/// operator-level `output_rows` and `elapsed_compute` metrics (`analyze = true`).
+pub async fn explain_query_sql_with_options(
+    sql: &str,
+    tables: Vec<(String, Arc<IoTDBTableProvider>)>,
+    analyze: bool,
     tvf_config: TvfExecConfig,
     tvf_registry: TvfRegistry,
 ) -> Result<Vec<String>> {
@@ -180,10 +216,47 @@ pub async fn explain_query_sql_with_tvf_config(
         &mut temp_counter,
     )
     .await?;
-    let rewritten = rewrite_iotdb_query_sql(&tvf_resolved);
+    let mut asof_counter = 0usize;
+    let (asof_resolved, asof_metrics) =
+        resolve_and_rewrite_asof_joins(&ctx, &tvf_resolved, &mut asof_counter).await?;
+    let rewritten = rewrite_iotdb_query_sql(&asof_resolved);
     let df = ctx.sql(&rewritten).await.map_err(df_err)?;
-    let plan_str = df.logical_plan().display_indent().to_string();
-    Ok(plan_str.lines().map(|l| l.to_string()).collect())
+
+    if !analyze {
+        let mut lines: Vec<String> = df
+            .logical_plan()
+            .display_indent()
+            .to_string()
+            .lines()
+            .map(|l| l.to_string())
+            .collect();
+        for m in &asof_metrics {
+            lines.push(m.format_plan_line());
+        }
+        return Ok(lines);
+    }
+
+    let started = Instant::now();
+    let plan = df.create_physical_plan().await.map_err(df_err)?;
+    let batches = collect_physical_plan(Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .map_err(df_err)?;
+    let elapsed = started.elapsed();
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+
+    let rendered = DisplayableExecutionPlan::with_metrics(plan.as_ref())
+        .indent(true)
+        .to_string();
+    let mut lines: Vec<String> = rendered.lines().map(|l| l.to_string()).collect();
+    for m in &asof_metrics {
+        lines.push(m.format_plan_line());
+    }
+    lines.push(format!(
+        "Total execution time: {:.3}ms, output_rows: {}",
+        elapsed.as_secs_f64() * 1000.0,
+        total_rows
+    ));
+    Ok(lines)
 }
 
 /// Intercepts Table-model signal-processing queries of the form

@@ -1405,12 +1405,19 @@ fn parse_explain(tokens: &[Token], raw: &str) -> Result<Statement> {
         .trim_start();
     let inner_sql = if tokens.get(1).is_some_and(|t| t.is_kw("ANALYZE")) {
         analyze = true;
-        after_explain
-            .get(7..)
-            .unwrap_or("")
-            .trim_start()
-            .trim_start_matches("VERBOSE")
-            .trim_start()
+        let after_analyze = after_explain.get(7..).unwrap_or("").trim_start();
+        if after_analyze
+            .get(..7)
+            .is_some_and(|w| w.eq_ignore_ascii_case("VERBOSE"))
+            && after_analyze
+                .as_bytes()
+                .get(7)
+                .is_none_or(|b| b.is_ascii_whitespace())
+        {
+            after_analyze[7..].trim_start()
+        } else {
+            after_analyze
+        }
     } else {
         after_explain
     };

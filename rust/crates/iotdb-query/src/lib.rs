@@ -2,6 +2,7 @@
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/plan/relational/planner/
 //! Apache IoTDB 2.0.12 table-model query engine powered by Apache DataFusion.
 
+pub mod asof;
 pub mod engine;
 pub mod exchange;
 pub mod functions;
@@ -12,10 +13,12 @@ pub mod signal;
 pub mod tree;
 pub mod tvf;
 
+pub use asof::{resolve_and_rewrite_asof_joins, AsofJoinMetrics, AsofOp};
 pub use engine::{
     execute_query_sql, execute_query_sql_with_tvf_config, execute_query_with_providers,
-    execute_query_with_providers_and_tvf, explain_query_sql, explain_query_sql_with_tvf_config,
-    QueryResultColumn, QueryResultSet,
+    execute_query_with_providers_and_tvf, explain_analyze_query_sql, explain_query_sql,
+    explain_query_sql_with_options, explain_query_sql_with_tvf_config, QueryResultColumn,
+    QueryResultSet,
 };
 pub use exchange::{execute_distributed_query_sql, DistributedShard, ExchangeTableProvider};
 pub use functions::{parse_iotdb_duration_ms, register_iotdb_functions};
