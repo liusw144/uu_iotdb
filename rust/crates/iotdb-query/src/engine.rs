@@ -21,6 +21,7 @@ use crate::functions::register_iotdb_functions;
 use crate::postprocess::{apply_fill, strip_fill_clause};
 use crate::provider::{IoTDBTableProvider, IOTDB_TYPE_META_KEY};
 use crate::signal::{fft, high_pass, low_pass, parse_signal_call, xcorr, SignalCall};
+use crate::tvf::{resolve_and_rewrite_tvfs, TvfExecConfig, TvfRegistry};
 
 /// One materialized column in a query result set.
 #[derive(Debug, Clone)]
@@ -42,11 +43,28 @@ pub async fn execute_query_sql(
     sql: &str,
     tables: Vec<(String, Arc<IoTDBTableProvider>)>,
 ) -> Result<QueryResultSet> {
+    execute_query_sql_with_tvf_config(
+        sql,
+        tables,
+        TvfExecConfig::allow_all(),
+        TvfRegistry::with_builtins(),
+    )
+    .await
+}
+
+/// Execute a table-model `SELECT` SQL query with custom TVF security configuration and registry
+/// (allowing DataNode RBAC/path checks and custom extension TVFs such as `FORECAST`).
+pub async fn execute_query_sql_with_tvf_config(
+    sql: &str,
+    tables: Vec<(String, Arc<IoTDBTableProvider>)>,
+    tvf_config: TvfExecConfig,
+    tvf_registry: TvfRegistry,
+) -> Result<QueryResultSet> {
     let dyn_tables: Vec<(String, Arc<dyn TableProvider>)> = tables
         .into_iter()
         .map(|(n, p)| (n, p as Arc<dyn TableProvider>))
         .collect();
-    execute_query_with_providers(sql, dyn_tables).await
+    execute_query_with_providers_and_tvf(sql, dyn_tables, tvf_config, tvf_registry).await
 }
 
 /// Execute a table-model `SELECT` SQL query over arbitrary DataFusion [`TableProvider`]s
@@ -54,6 +72,23 @@ pub async fn execute_query_sql(
 pub async fn execute_query_with_providers(
     sql: &str,
     tables: Vec<(String, Arc<dyn TableProvider>)>,
+) -> Result<QueryResultSet> {
+    execute_query_with_providers_and_tvf(
+        sql,
+        tables,
+        TvfExecConfig::allow_all(),
+        TvfRegistry::with_builtins(),
+    )
+    .await
+}
+
+/// Execute a table-model `SELECT` SQL query over arbitrary DataFusion [`TableProvider`]s
+/// with explicit [`TvfExecConfig`] and [`TvfRegistry`].
+pub async fn execute_query_with_providers_and_tvf(
+    sql: &str,
+    tables: Vec<(String, Arc<dyn TableProvider>)>,
+    tvf_config: TvfExecConfig,
+    tvf_registry: TvfRegistry,
 ) -> Result<QueryResultSet> {
     let ctx = SessionContext::new();
     register_iotdb_functions(&ctx);
@@ -78,7 +113,16 @@ pub async fn execute_query_with_providers(
         }
         return Ok(sig_result);
     }
-    let rewritten = rewrite_iotdb_query_sql(&base_sql);
+    let mut temp_counter = 0usize;
+    let tvf_resolved = resolve_and_rewrite_tvfs(
+        &ctx,
+        &base_sql,
+        &tvf_registry,
+        &tvf_config,
+        &mut temp_counter,
+    )
+    .await?;
+    let rewritten = rewrite_iotdb_query_sql(&tvf_resolved);
     let df = ctx.sql(&rewritten).await.map_err(df_err)?;
     let schema = df.schema().as_arrow().clone();
     let batches = df.collect().await.map_err(df_err)?;
@@ -94,6 +138,22 @@ pub async fn execute_query_with_providers(
 pub async fn explain_query_sql(
     sql: &str,
     tables: Vec<(String, Arc<IoTDBTableProvider>)>,
+) -> Result<Vec<String>> {
+    explain_query_sql_with_tvf_config(
+        sql,
+        tables,
+        TvfExecConfig::allow_all(),
+        TvfRegistry::with_builtins(),
+    )
+    .await
+}
+
+/// Return formatted DataFusion logical plan lines for `EXPLAIN <sql>` with custom TVF configuration.
+pub async fn explain_query_sql_with_tvf_config(
+    sql: &str,
+    tables: Vec<(String, Arc<IoTDBTableProvider>)>,
+    tvf_config: TvfExecConfig,
+    tvf_registry: TvfRegistry,
 ) -> Result<Vec<String>> {
     let ctx = SessionContext::new();
     register_iotdb_functions(&ctx);
@@ -111,7 +171,16 @@ pub async fn explain_query_sql(
         }
     }
     let (base_sql, _) = strip_fill_clause(sql)?;
-    let rewritten = rewrite_iotdb_query_sql(&base_sql);
+    let mut temp_counter = 0usize;
+    let tvf_resolved = resolve_and_rewrite_tvfs(
+        &ctx,
+        &base_sql,
+        &tvf_registry,
+        &tvf_config,
+        &mut temp_counter,
+    )
+    .await?;
+    let rewritten = rewrite_iotdb_query_sql(&tvf_resolved);
     let df = ctx.sql(&rewritten).await.map_err(df_err)?;
     let plan_str = df.logical_plan().display_indent().to_string();
     Ok(plan_str.lines().map(|l| l.to_string()).collect())
@@ -345,7 +414,7 @@ fn strip_trailing_limit_offset(s: &str) -> (&str, Option<usize>, Option<usize>) 
 
 /// Rewrite IoTDB-specific query syntax (bare duration literals like `5s`, `100ms` and
 /// `CAST(... AS INT32/INT64/STRING/TEXT)`) into DataFusion-compatible SQL.
-fn rewrite_iotdb_query_sql(raw: &str) -> String {
+pub(crate) fn rewrite_iotdb_query_sql(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n + 16);

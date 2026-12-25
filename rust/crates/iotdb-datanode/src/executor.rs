@@ -10,8 +10,8 @@ use bytes::Bytes;
 use iotdb_common::{IoTDBError, Result, TSStatusCode, IOTDB_VERSION};
 use iotdb_plan_serde::{DeleteDataNode, WritePlanNode};
 use iotdb_query::{
-    execute_query_sql, explain_query_sql, IoTDBTableProvider, QueryColumnCategory, QueryColumnSpec,
-    QueryDeviceSpec,
+    execute_query_sql_with_tvf_config, explain_query_sql_with_tvf_config, IoTDBTableProvider,
+    QueryColumnCategory, QueryColumnSpec, QueryDeviceSpec, TvfExecConfig, TvfRegistry,
 };
 use iotdb_sql::{
     AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
@@ -1158,15 +1158,41 @@ fn execute_select_query(
     is_table: bool,
 ) -> Result<TsExecuteStatementResp> {
     let providers = build_all_providers(session, catalog, storage, auth)?;
+    let allow_read_tsfile = match auth {
+        Some(a) => check_any_system_priv(
+            a,
+            &session.username,
+            &[SystemPrivilege::System, SystemPrivilege::Maintain],
+        )
+        .is_ok(),
+        None => true,
+    };
+    let tvf_config = TvfExecConfig::restricted(
+        vec![storage.datanode_dir().to_path_buf()],
+        allow_read_tsfile,
+    );
+    let tvf_registry = TvfRegistry::with_builtins();
 
     let result_set = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(execute_query_sql(sql, providers)))?
+        tokio::task::block_in_place(|| {
+            handle.block_on(execute_query_sql_with_tvf_config(
+                sql,
+                providers,
+                tvf_config,
+                tvf_registry,
+            ))
+        })?
     } else {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
-        rt.block_on(execute_query_sql(sql, providers))?
+        rt.block_on(execute_query_sql_with_tvf_config(
+            sql,
+            providers,
+            tvf_config,
+            tvf_registry,
+        ))?
     };
 
     let headers: Vec<(&str, TSDataType)> = result_set
@@ -1284,14 +1310,40 @@ fn execute_explain_sql(
         after_explain
     };
     let providers = build_all_providers(session, catalog, storage, auth)?;
+    let allow_read_tsfile = match auth {
+        Some(a) => check_any_system_priv(
+            a,
+            &session.username,
+            &[SystemPrivilege::System, SystemPrivilege::Maintain],
+        )
+        .is_ok(),
+        None => true,
+    };
+    let tvf_config = TvfExecConfig::restricted(
+        vec![storage.datanode_dir().to_path_buf()],
+        allow_read_tsfile,
+    );
+    let tvf_registry = TvfRegistry::with_builtins();
     let lines = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(explain_query_sql(inner_sql, providers)))?
+        tokio::task::block_in_place(|| {
+            handle.block_on(explain_query_sql_with_tvf_config(
+                inner_sql,
+                providers,
+                tvf_config,
+                tvf_registry,
+            ))
+        })?
     } else {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
-        rt.block_on(explain_query_sql(inner_sql, providers))?
+        rt.block_on(explain_query_sql_with_tvf_config(
+            inner_sql,
+            providers,
+            tvf_config,
+            tvf_registry,
+        ))?
     };
 
     let col_name = if analyze {
@@ -1752,7 +1804,11 @@ fn collect_factor_table_refs(
     out: &mut Vec<String>,
 ) {
     match factor {
-        TableFactor::Table { name, .. } => out.push(name.to_string()),
+        TableFactor::Table { name, args, .. } => {
+            if args.is_none() {
+                out.push(name.to_string());
+            }
+        }
         TableFactor::Derived { subquery, .. } => {
             collect_query_table_refs(subquery, cte_names, out);
         }

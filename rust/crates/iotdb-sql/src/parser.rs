@@ -1545,6 +1545,17 @@ fn contains_iotdb_query_extension(raw: &str) -> bool {
         || up.contains("KEEP ")
         || up.contains("TIMECOL")
         || up.contains("X'")
+        || up.contains("=>")
+        || up.contains("READ_TSFILE(")
+        || up.contains("M4(")
+        || up.contains("TUMBLE(")
+        || up.contains("HOP(")
+        || up.contains("SESSION(")
+        || up.contains("CAPACITY(")
+        || up.contains("TREND_MATCH(")
+        || up.contains("PATTERN_MATCH(")
+        || up.contains("MATCH_TREND(")
+        || up.contains("FORECAST(")
 }
 
 /// Normalize IoTDB-specific unquoted literals (bare ISO-8601 timestamps like

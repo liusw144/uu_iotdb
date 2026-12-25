@@ -10,10 +10,12 @@ pub mod postprocess;
 pub mod provider;
 pub mod signal;
 pub mod tree;
+pub mod tvf;
 
 pub use engine::{
-    execute_query_sql, execute_query_with_providers, explain_query_sql, QueryResultColumn,
-    QueryResultSet,
+    execute_query_sql, execute_query_sql_with_tvf_config, execute_query_with_providers,
+    execute_query_with_providers_and_tvf, explain_query_sql, explain_query_sql_with_tvf_config,
+    QueryResultColumn, QueryResultSet,
 };
 pub use exchange::{execute_distributed_query_sql, DistributedShard, ExchangeTableProvider};
 pub use functions::{parse_iotdb_duration_ms, register_iotdb_functions};
@@ -30,3 +32,7 @@ pub use tree::operators::{
     apply_tree_fill, execute_tree_advanced_query_sql, parse_tree_fill, TreeFillMode, TreeLastCache,
 };
 pub use tree::planner::{execute_tree_query_sql, MapTreeDataSource, TreeDataSource, TreeQueryPlan};
+pub use tvf::{
+    parse_duration_ms, resolve_and_rewrite_tvfs, TvfArg, TvfArgs, TvfExecConfig, TvfHandler,
+    TvfRegistry,
+};
