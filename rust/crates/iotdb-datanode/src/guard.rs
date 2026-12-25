@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::query_manager::QueryManager;
 use crate::storage_engine::StorageEngine;
 
 /// Default `MemoryManager` budget (2 GiB) when neither `--memory-budget-mb` nor a smaller
@@ -85,7 +86,7 @@ pub fn resolve_effective_memory_budget_bytes(
 /// Global memory watermark manager preventing OOM kills by enforcing a hard byte budget
 /// across MemTables, query operators, and RPC frame buffers.
 pub struct MemoryManager {
-    max_bytes: u64,
+    max_bytes: AtomicU64,
     used_bytes: AtomicU64,
     peak_bytes: AtomicU64,
     rejected_total: AtomicU64,
@@ -95,7 +96,7 @@ impl MemoryManager {
     /// Creates a new `MemoryManager` with a hard ceiling of `max_bytes`.
     pub fn new(max_bytes: u64) -> Self {
         Self {
-            max_bytes,
+            max_bytes: AtomicU64::new(max_bytes),
             used_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
             rejected_total: AtomicU64::new(0),
@@ -108,7 +109,12 @@ impl MemoryManager {
     }
 
     pub fn max_bytes(&self) -> u64 {
-        self.max_bytes
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Dynamically updates the global memory budget (used by `LOAD CONFIGURATION`).
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.store(max_bytes, Ordering::Release);
     }
 
     pub fn used_bytes(&self) -> u64 {
@@ -145,15 +151,15 @@ impl MemoryManager {
     /// or `TSStatusCode::MppMemoryNotEnough (709)` if the budget would be exceeded.
     pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Result<MemoryReservation> {
         let mut cur = self.used_bytes.load(Ordering::Acquire);
+        let max_bytes = self.max_bytes.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_add(bytes);
-            if next > self.max_bytes {
+            if next > max_bytes {
                 self.rejected_total.fetch_add(1, Ordering::Relaxed);
                 return Err(IoTDBError::status(
                     TSStatusCode::MppMemoryNotEnough,
                     format!(
-                        "memory budget exceeded: requested={bytes}, used={cur}, max={}",
-                        self.max_bytes
+                        "memory budget exceeded: requested={bytes}, used={cur}, max={max_bytes}"
                     ),
                 ));
             }
@@ -505,4 +511,100 @@ impl DiskWatermarkMonitor {
             }
         })
     }
+}
+
+/// Summary returned by `LOAD CONFIGURATION` hot reload of `iotdb-system.properties`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReloadConfigReport {
+    pub config_path: PathBuf,
+    pub updated_keys: Vec<String>,
+}
+
+/// Hot-reloads supported runtime parameters from `iotdb-system.properties` (searched in
+/// `<datanode_dir>/iotdb-system.properties` then `<datanode_dir>/conf/iotdb-system.properties`)
+/// without restarting the DataNode (`LOAD CONFIGURATION`).
+pub fn reload_runtime_configuration(
+    datanode_dir: &Path,
+    storage: &StorageEngine,
+    memory: &MemoryManager,
+    query_manager: &QueryManager,
+) -> Result<ReloadConfigReport> {
+    let candidate_paths = [
+        datanode_dir.join("iotdb-system.properties"),
+        datanode_dir.join("conf").join("iotdb-system.properties"),
+    ];
+    let Some(cfg_path) = candidate_paths.into_iter().find(|p| p.exists()) else {
+        return Err(IoTDBError::status(
+            TSStatusCode::ConfigurationError,
+            format!(
+                "iotdb-system.properties not found under '{}'",
+                datanode_dir.display()
+            ),
+        ));
+    };
+
+    let content = fs::read_to_string(&cfg_path).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::ConfigurationError,
+            format!("failed to read '{}': {e}", cfg_path.display()),
+        )
+    })?;
+
+    let mut updated_keys = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw.trim();
+        match key.as_str() {
+            "slow_query_ms" | "slow_query_threshold" => {
+                if let Ok(ms) = val.parse::<u64>() {
+                    query_manager.set_slow_query_threshold(Duration::from_millis(ms));
+                    updated_keys.push(format!("{key}={ms}"));
+                }
+            }
+            "query_timeout_ms" | "query_timeout_threshold" => {
+                if let Ok(ms) = val.parse::<u64>() {
+                    query_manager.set_query_timeout(Duration::from_millis(ms));
+                    updated_keys.push(format!("{key}={ms}"));
+                }
+            }
+            "memtable_flush_mb" | "memtable_size_threshold_mb" => {
+                if let Ok(mb) = val.parse::<u64>() {
+                    storage.set_memtable_flush_threshold(mb.saturating_mul(1024 * 1024));
+                    updated_keys.push(format!("{key}={mb}"));
+                }
+            }
+            "memory_budget_mb" => {
+                if let Ok(mb) = val.parse::<u64>() {
+                    if mb > 0 {
+                        memory.set_max_bytes(mb.saturating_mul(1024 * 1024));
+                        updated_keys.push(format!("{key}={mb}"));
+                    }
+                }
+            }
+            "compaction_throughput_mb_per_sec" => {
+                if let Ok(mb) = val.parse::<u64>() {
+                    storage.set_compaction_throughput_bytes_per_sec(mb.saturating_mul(1024 * 1024));
+                    updated_keys.push(format!("{key}={mb}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    info!(
+        path = %cfg_path.display(),
+        updated = ?updated_keys,
+        "Hot-reloaded runtime configuration via LOAD CONFIGURATION"
+    );
+    Ok(ReloadConfigReport {
+        config_path: cfg_path,
+        updated_keys,
+    })
 }

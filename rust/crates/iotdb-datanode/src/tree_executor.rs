@@ -18,6 +18,7 @@ use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
 use crate::auth::{Authorizer, SystemPrivilege, TreePrivilege};
+use crate::ops_sql::try_execute_tree_ops_sql;
 use crate::region_migrate::parse_cluster_ops_sql;
 use crate::session::ClientSession;
 use crate::storage_engine::StorageEngine;
@@ -80,6 +81,9 @@ fn execute_tree_statement_inner(
         return Ok(resp);
     }
     if let Some(resp) = try_execute_tree_template_or_view_sql(trimmed, user, auth, schema)? {
+        return Ok(resp);
+    }
+    if let Some(resp) = try_execute_tree_ops_sql(trimmed, user, auth, schema, storage, write_cfg)? {
         return Ok(resp);
     }
     if parse_cluster_ops_sql(trimmed).is_some() {

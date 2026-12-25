@@ -1,20 +1,40 @@
 // Ported from:
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/StorageEngine.java#StorageEngine
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use iotdb_common::{IoTDBError, Result, TSStatusCode};
+use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
 use iotdb_storage::{
     purge_expired_tsfiles, CompactionRateLimiter, DataRegion, DataRegionConfig, TTLManager,
 };
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::catalog::{normalize_ident, DatabaseMeta};
+
+/// Non-blocking on-disk storage usage summary for one database (`SHOW DISK_USAGE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskUsageEntry {
+    pub database: String,
+    pub tsfile_bytes: u64,
+    pub tsfile_count: usize,
+    pub wal_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Persistent per-database Space Quota rule (`SET SPACE QUOTA ... ON <db>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceQuotaRule {
+    pub database: String,
+    pub disk_size_limit_bytes: Option<u64>,
+    pub device_num_limit: Option<u64>,
+    pub timeseries_num_limit: Option<u64>,
+}
 
 /// Standalone DataNode StorageEngine managing one [`DataRegion`] per Database.
 pub struct StorageEngine {
@@ -22,6 +42,7 @@ pub struct StorageEngine {
     regions: RwLock<HashMap<String, Arc<Mutex<DataRegion>>>>,
     read_only: AtomicBool,
     ttl_manager: RwLock<TTLManager>,
+    space_quotas: RwLock<BTreeMap<String, SpaceQuotaRule>>,
     compactions_total: AtomicU64,
     compaction_rate_limiter: CompactionRateLimiter,
     ttl_purged_files_total: AtomicU64,
@@ -31,11 +52,14 @@ pub struct StorageEngine {
 
 impl StorageEngine {
     pub fn new(datanode_dir: impl AsRef<Path>) -> Self {
+        let dir = datanode_dir.as_ref().to_path_buf();
+        let quotas = load_space_quotas(&dir).unwrap_or_default();
         Self {
-            datanode_dir: datanode_dir.as_ref().to_path_buf(),
+            datanode_dir: dir,
             regions: RwLock::new(HashMap::new()),
             read_only: AtomicBool::new(false),
             ttl_manager: RwLock::new(TTLManager::new()),
+            space_quotas: RwLock::new(quotas),
             compactions_total: AtomicU64::new(0),
             compaction_rate_limiter: CompactionRateLimiter::unlimited(),
             ttl_purged_files_total: AtomicU64::new(0),
@@ -49,6 +73,10 @@ impl StorageEngine {
     pub fn set_memtable_flush_threshold(&self, bytes: u64) {
         self.memtable_flush_threshold_bytes
             .store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn memtable_flush_threshold(&self) -> u64 {
+        self.memtable_flush_threshold_bytes.load(Ordering::Relaxed)
     }
 
     pub fn auto_flushes_total(&self) -> u64 {
@@ -347,4 +375,259 @@ impl StorageEngine {
         guard.remove(db_key);
         guard.remove(&normalize_ident(db_key));
     }
+
+    // -----------------------------------------------------------------------
+    // Non-Blocking `SHOW DISK_USAGE` & Per-Database Space Quota
+    // -----------------------------------------------------------------------
+
+    /// Computes per-database on-disk usage (`tsfile` + `wal`) directly from the filesystem
+    /// WITHOUT acquiring any `DataRegion` mutex, preventing Compaction/Flush lock contention
+    /// (fixes the upstream Apache IoTDB 2.0.12 `SHOW DISK_USAGE` lock-hang issue).
+    pub fn compute_disk_usage_nonblocking(&self, pattern_opt: Option<&str>) -> Vec<DiskUsageEntry> {
+        let mut db_names: BTreeSet<String> = BTreeSet::new();
+        // Collect known open regions (brief read lock, immediately released).
+        {
+            let guard = self.regions.read();
+            for k in guard.keys() {
+                db_names.insert(k.clone());
+            }
+        }
+        // Also discover persisted database directories under data/{sequence,unsequence}.
+        for sub in ["sequence", "unsequence"] {
+            let base = self.datanode_dir.join("data").join(sub);
+            if let Ok(entries) = std::fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            db_names.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for db in db_names {
+            if let Some(pat) = pattern_opt {
+                if !db_matches_usage_pattern(&db, pat) {
+                    continue;
+                }
+            }
+            let (tsfile_bytes, tsfile_count, wal_bytes) =
+                scan_database_disk_bytes_lockfree(&self.datanode_dir, &db);
+            out.push(DiskUsageEntry {
+                database: db,
+                tsfile_bytes,
+                tsfile_count,
+                wal_bytes,
+                total_bytes: tsfile_bytes.saturating_add(wal_bytes),
+            });
+        }
+        out
+    }
+
+    /// Configures or updates a persistent per-database Space Quota rule.
+    pub fn set_space_quota(&self, rule: SpaceQuotaRule) -> Result<()> {
+        let mut guard = self.space_quotas.write();
+        guard.insert(rule.database.clone(), rule);
+        persist_space_quotas(&self.datanode_dir, &guard)
+    }
+
+    /// Removes any configured Space Quota rule for `database`.
+    pub fn unset_space_quota(&self, database: &str) -> Result<()> {
+        let mut guard = self.space_quotas.write();
+        guard.remove(database);
+        guard.remove(&normalize_ident(database));
+        persist_space_quotas(&self.datanode_dir, &guard)
+    }
+
+    /// Lists all configured Space Quota rules.
+    pub fn list_space_quotas(&self) -> Vec<SpaceQuotaRule> {
+        self.space_quotas.read().values().cloned().collect()
+    }
+
+    /// Computes total storage bytes (lock-free disk usage + non-blocking `try_lock()` live MemTable
+    /// estimate) for `database`.
+    pub fn database_used_bytes_nonblocking(&self, database: &str) -> u64 {
+        let (ts_bytes, _, wal_bytes) =
+            scan_database_disk_bytes_lockfree(&self.datanode_dir, database);
+        let mut mem_bytes = 0u64;
+        let reg_opt = {
+            let guard = self.regions.read();
+            guard
+                .get(database)
+                .or_else(|| guard.get(&normalize_ident(database)))
+                .cloned()
+        };
+        if let Some(reg) = reg_opt {
+            if let Some(locked) = reg.try_lock() {
+                mem_bytes = locked.memtable_bytes();
+            }
+        }
+        ts_bytes.saturating_add(wal_bytes).saturating_add(mem_bytes)
+    }
+
+    /// Enforces per-database Space Quota (`TSStatusCode::SpaceQuotaExceeded = 1700`) before writes.
+    pub fn check_database_space_quota(&self, database: &str) -> Result<()> {
+        let rule_opt = {
+            let guard = self.space_quotas.read();
+            guard
+                .get(database)
+                .or_else(|| guard.get(&normalize_ident(database)))
+                .cloned()
+        };
+        let Some(rule) = rule_opt else {
+            return Ok(());
+        };
+        if let Some(limit) = rule.disk_size_limit_bytes {
+            let used = self.database_used_bytes_nonblocking(&rule.database);
+            if used >= limit {
+                return Err(IoTDBError::status(
+                    TSStatusCode::SpaceQuotaExceeded,
+                    format!(
+                        "Database '{}' exceeded disk space quota (used={} bytes >= limit={} bytes); writes rejected (read-only quota protection)",
+                        rule.database, used, limit
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn db_matches_usage_pattern(db: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat == "*" || pat == "**" || pat.eq_ignore_ascii_case("root.**") {
+        return true;
+    }
+    if db.eq_ignore_ascii_case(pat) {
+        return true;
+    }
+    if let (Ok(pat_p), Ok(db_p)) = (PartialPath::parse(pat), PartialPath::parse(db)) {
+        if pat_p.match_full_path(&db_p) {
+            return true;
+        }
+        // Prefix match: `root.sg.**` matches `root.sg`
+        let stripped = pat.trim_end_matches(".**").trim_end_matches(".*");
+        if db.eq_ignore_ascii_case(stripped) || db.starts_with(&format!("{stripped}.")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_database_disk_bytes_lockfree(datanode_dir: &Path, db: &str) -> (u64, usize, u64) {
+    let mut tsfile_bytes = 0u64;
+    let mut tsfile_count = 0usize;
+    let mut wal_bytes = 0u64;
+
+    for sub in ["sequence", "unsequence"] {
+        let dir = datanode_dir.join("data").join(sub).join(db);
+        if dir.exists() {
+            walk_dir_stats(&dir, &mut tsfile_bytes, &mut tsfile_count);
+        }
+    }
+
+    // Also include WAL directories matching this database if present.
+    let wal_root = datanode_dir.join("wal");
+    if wal_root.exists() {
+        let db_wal = wal_root.join(db);
+        if db_wal.exists() {
+            let mut dummy = 0usize;
+            walk_dir_all_bytes(&db_wal, &mut wal_bytes, &mut dummy);
+        }
+    }
+
+    (tsfile_bytes, tsfile_count, wal_bytes)
+}
+
+fn walk_dir_stats(root: &Path, tsfile_bytes: &mut u64, tsfile_count: &mut usize) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(meta) = entry.metadata() {
+                let is_tsfile = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tsfile"));
+                if is_tsfile {
+                    *tsfile_count += 1;
+                    *tsfile_bytes = tsfile_bytes.saturating_add(meta.len());
+                } else if p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".tsfile.resource") || n.ends_with(".mods"))
+                {
+                    *tsfile_bytes = tsfile_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+}
+
+fn walk_dir_all_bytes(root: &Path, total_bytes: &mut u64, file_count: &mut usize) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(meta) = entry.metadata() {
+                *file_count += 1;
+                *total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+}
+
+fn space_quotas_path(datanode_dir: &Path) -> PathBuf {
+    datanode_dir.join("system").join("space_quotas.json")
+}
+
+fn load_space_quotas(datanode_dir: &Path) -> Result<BTreeMap<String, SpaceQuotaRule>> {
+    let p = space_quotas_path(datanode_dir);
+    if !p.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = std::fs::read(&p).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::InternalServerError,
+            format!("read space_quotas: {e}"),
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::MetadataError,
+            format!("decode space_quotas: {e}"),
+        )
+    })
+}
+
+fn persist_space_quotas(
+    datanode_dir: &Path,
+    quotas: &BTreeMap<String, SpaceQuotaRule>,
+) -> Result<()> {
+    let p = space_quotas_path(datanode_dir);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = p.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(quotas).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::MetadataError,
+            format!("encode space_quotas: {e}"),
+        )
+    })?;
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
 }

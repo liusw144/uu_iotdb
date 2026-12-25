@@ -35,6 +35,7 @@ use crate::catalog::{
     normalize_ident, Catalog, ColumnCategory, ColumnSchema, TableMeta, INFORMATION_SCHEMA_DB,
 };
 use crate::guard::AuditLogger;
+use crate::ops_sql::try_execute_table_ops_sql;
 use crate::prepared::{bind_prepared_sql, prepare_sql_template};
 use crate::session::{ClientSession, SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
@@ -867,6 +868,11 @@ fn exec_ast(
                 auth,
                 is_table,
             )? {
+                return Ok(resp);
+            }
+            if let Some(resp) =
+                try_execute_table_ops_sql(raw, session, catalog, storage, auth, is_table)?
+            {
                 return Ok(resp);
             }
             Err(IoTDBError::status(

@@ -72,6 +72,10 @@ impl QueryManager {
             .store(threshold.as_millis() as u64, Ordering::Relaxed);
     }
 
+    pub fn slow_query_threshold_ms(&self) -> u64 {
+        self.slow_query_threshold_ms.load(Ordering::Relaxed)
+    }
+
     /// Configures maximum query execution / cursor lifetime (`Duration::ZERO` disables timeout).
     pub fn set_query_timeout(&self, timeout: Duration) {
         self.query_timeout_ms

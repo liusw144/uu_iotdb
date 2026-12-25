@@ -206,7 +206,9 @@ fn ensure_device_measurements(
         }
     };
 
-    // 1.5. Auto-activate a mounted Schema Template on this device if one is set at or above it.
+    // 1.5. Enforce per-database Space Quota before writing or activating schema.
+    // Note: checked by callers via storage.check_database_space_quota(&db).
+    // Auto-activate a mounted Schema Template on this device if one is set at or above it.
     let _ = schema.auto_activate_template_if_mounted(device_path)?;
 
     // 2. Check alignment conflict if device already exists.
@@ -365,6 +367,7 @@ pub fn write_tree_row(
         schemas,
         values: coerced,
     };
+    storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertRow(node))?;
     Ok(())
@@ -569,6 +572,7 @@ fn write_tree_string_row(
         schemas,
         values: typed_vals,
     };
+    storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertRow(node))?;
     Ok(())
@@ -690,6 +694,7 @@ fn write_tree_tablet_raw(
         schemas,
         columns,
     };
+    storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertTablet(node))?;
     Ok(())

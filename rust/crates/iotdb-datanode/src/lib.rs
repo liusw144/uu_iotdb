@@ -9,6 +9,7 @@ pub mod guard;
 pub mod load_export;
 pub mod metrics;
 pub mod mqtt;
+pub mod ops_sql;
 pub mod prepared;
 pub mod query_manager;
 pub mod region_migrate;
@@ -38,12 +39,14 @@ pub use cluster::{
 };
 pub use executor::{execute_statement, execute_statement_with_auth};
 pub use guard::{
-    detect_cgroup_memory_limit, parse_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
-    AuditEvent, AuditLogger, DiskSpaceProbe, DiskWatermarkMonitor, MemoryManager,
-    MemoryReservation, OsDiskSpaceProbe, DEFAULT_MEMORY_BUDGET_BYTES,
+    detect_cgroup_memory_limit, parse_cgroup_memory_limit, reload_runtime_configuration,
+    resolve_effective_memory_budget_bytes, AuditEvent, AuditLogger, DiskSpaceProbe,
+    DiskWatermarkMonitor, MemoryManager, MemoryReservation, OsDiskSpaceProbe, ReloadConfigReport,
+    DEFAULT_MEMORY_BUDGET_BYTES,
 };
 pub use load_export::{
-    export_tree_to_csv, import_tree_from_csv, load_tsfile_into_tree, LoadTsFileReport,
+    export_tree_to_csv, import_tree_from_csv, load_tsfile_into_table_with_options,
+    load_tsfile_into_tree, load_tsfile_into_tree_with_options, LoadTsFileOptions, LoadTsFileReport,
 };
 pub use metrics::{LatencyHistogram, MetricsRegistry, LATENCY_BUCKET_BOUNDS_SECS};
 pub use mqtt::{JsonPayloadFormatter, MqttBrokerServer, MqttMessage, PayloadFormatter};
@@ -61,7 +64,7 @@ pub use session::{
     ClientSession, PreparedStmtEntry, SessionManager, SqlDialect,
     MAX_PREPARED_STATEMENTS_PER_SESSION,
 };
-pub use storage_engine::StorageEngine;
+pub use storage_engine::{DiskUsageEntry, SpaceQuotaRule, StorageEngine};
 pub use tls::{build_tls_acceptor, build_tls_connector, TlsServerConfig};
 pub use tree_executor::execute_tree_statement;
 pub use tree_write::{

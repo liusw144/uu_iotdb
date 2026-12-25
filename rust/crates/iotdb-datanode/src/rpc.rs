@@ -47,7 +47,9 @@ use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege, TreePrivilege};
 use crate::catalog::{normalize_ident, Catalog};
 use crate::cluster::{encode_thrift_msg, ClusterRuntime};
 use crate::executor::execute_statement_with_auth;
-use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
+use crate::guard::{
+    reload_runtime_configuration, AuditLogger, DiskWatermarkMonitor, MemoryManager,
+};
 use crate::metrics::LatencyHistogram;
 use crate::prepared::{bind_prepared_sql, decode_prepared_parameters, prepare_sql_template};
 use crate::query_manager::QueryManager;
@@ -762,6 +764,9 @@ impl ClientRpcServer {
         if let Some(rest) = upper.strip_prefix("KILL QUERY ") {
             return self.handle_kill_query(&username, rest.trim(), &req.statement);
         }
+        if upper == "LOAD CONFIGURATION" || upper.starts_with("LOAD CONFIGURATION ") {
+            return self.handle_load_configuration(&username, &req.statement);
+        }
 
         let cluster_rt = self.cluster.read().clone();
         let mut resp = if let Some(rt) = cluster_rt {
@@ -885,6 +890,9 @@ impl ClientRpcServer {
         }
         if let Some(rest) = upper.strip_prefix("KILL QUERY ") {
             return self.handle_kill_query(&username, rest.trim(), &req.statement);
+        }
+        if upper == "LOAD CONFIGURATION" || upper.starts_with("LOAD CONFIGURATION ") {
+            return self.handle_load_configuration(&username, &req.statement);
         }
         if let Some(rt) = self.cluster.read().as_ref().cloned() {
             if let Some(ov) = rt.cached_overview() {
@@ -1011,6 +1019,70 @@ impl ClientRpcServer {
             );
         }
         resp
+    }
+
+    fn handle_load_configuration(&self, username: &str, raw_sql: &str) -> TsExecuteStatementResp {
+        let allowed = self
+            .auth
+            .check_system_privilege(username, SystemPrivilege::Maintain)
+            .is_ok()
+            || self
+                .auth
+                .check_system_privilege(username, SystemPrivilege::System)
+                .is_ok();
+        if !allowed {
+            self.audit.record(
+                username,
+                "LOAD_CONFIGURATION",
+                raw_sql,
+                TSStatusCode::NoPermission,
+            );
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::NoPermission,
+                    format!("User '{username}' lacks MAINTAIN / SYSTEM privilege for LOAD CONFIGURATION"),
+                ),
+                ..Default::default()
+            };
+        }
+        match reload_runtime_configuration(
+            self.storage.datanode_dir(),
+            &self.storage,
+            &self.memory,
+            &self.query_manager,
+        ) {
+            Ok(report) => {
+                self.audit.record(
+                    username,
+                    "LOAD_CONFIGURATION",
+                    raw_sql,
+                    TSStatusCode::SuccessStatus,
+                );
+                TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: Some(
+                            format!(
+                                "Reloaded {} ({} keys updated)",
+                                report.config_path.display(),
+                                report.updated_keys.len()
+                            )
+                            .into(),
+                        ),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }
+            Err(e) => {
+                self.audit
+                    .record(username, "LOAD_CONFIGURATION", raw_sql, e.status_code());
+                TsExecuteStatementResp {
+                    status: err_status(e.status_code(), e.to_string()),
+                    ..Default::default()
+                }
+            }
+        }
     }
 
     fn handle_show_queries(&self) -> TsExecuteStatementResp {

@@ -43,6 +43,7 @@ pub fn write_table_batch(
 ) -> Result<()> {
     storage.check_writable()?;
     let db_name = normalize_ident(database);
+    storage.check_database_space_quota(&db_name)?;
     let tbl_name = normalize_ident(table);
     let db_meta = catalog.get_database(&db_name).ok_or_else(|| {
         IoTDBError::status(
