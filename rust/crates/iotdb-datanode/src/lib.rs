@@ -29,8 +29,8 @@ pub use catalog::{Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEnt
 pub use cluster::{
     decode_thrift_msg, encode_thrift_msg, execute_tree_insert_tablet_local, route_data_write,
     spawn_datanode_cluster_loop, ClusterCacheBroadcaster, ClusterPartitionCache, ClusterRuntime,
-    DataNodeInternalRpcClient, DataNodeInternalRpcServer, DistributedQueryResult,
-    DistributedTcpExchange, InternalRpcCommand, InternalRpcResponse,
+    DataNodeInternalRpcClient, DataNodeInternalRpcServer, DataRegionConsensusManager,
+    DistributedQueryResult, DistributedTcpExchange, InternalRpcCommand, InternalRpcResponse,
 };
 pub use executor::{execute_statement, execute_statement_with_auth};
 pub use guard::{

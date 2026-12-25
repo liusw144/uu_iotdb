@@ -8,8 +8,9 @@ pub mod traits;
 pub mod types;
 
 pub use iot::{
-    InMemoryIoTRouter, IoTConsensusNode, IoTLogEntry, IoTRpcRequest, IoTRpcResponse, IoTTransport,
-    TcpIoTServer, TcpIoTTransport,
+    GroupScopedIoTTransport, InMemoryIoTRouter, IoTConsensusNode, IoTGroupResolver,
+    IoTGroupRpcRequest, IoTLogEntry, IoTRpcRequest, IoTRpcResponse, IoTTransport,
+    MultiGroupTcpIoTServer, TcpIoTServer, TcpIoTTransport,
 };
 pub use raft::{
     InMemoryRaftRouter, RaftLogEntry, RaftLogPayload, RaftNode, RaftRole, RaftRpcRequest,

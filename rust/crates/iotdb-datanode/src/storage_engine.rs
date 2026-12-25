@@ -339,4 +339,12 @@ impl StorageEngine {
         let key = normalize_ident(db_name);
         self.regions.write().remove(&key);
     }
+
+    /// Drops a cached `DataRegion` handle by exact key (both Tree `root.<db>` and normalized Table
+    /// keys) so the next access reloads TsFiles freshly from disk (e.g. after snapshot restore).
+    pub fn invalidate_region_handle(&self, db_key: &str) {
+        let mut guard = self.regions.write();
+        guard.remove(db_key);
+        guard.remove(&normalize_ident(db_key));
+    }
 }

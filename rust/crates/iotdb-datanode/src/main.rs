@@ -11,7 +11,8 @@ use iotdb_common::{IoTDBConfig, Properties};
 use iotdb_datanode::{
     build_tls_acceptor, detect_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
     spawn_datanode_cluster_loop, ClientRpcServer, ClusterPartitionCache, ClusterRuntime,
-    DataNodeInternalRpcServer, MetricsRegistry, MqttBrokerServer, RestServer, TlsServerConfig,
+    DataNodeInternalRpcServer, DataRegionConsensusManager, MetricsRegistry, MqttBrokerServer,
+    RestServer, TlsServerConfig,
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -71,6 +72,9 @@ struct Args {
     /// DataNode internal RPC port for cross-node forwarding & cache sync (0 disables; standard: 10730)
     #[arg(long, default_value_t = 0)]
     internal_port: u16,
+    /// DataRegion durable IoTConsensus replication port (0 disables; standard in cluster mode: 10760)
+    #[arg(long, default_value_t = 0)]
+    data_consensus_port: u16,
     /// Optional seed ConfigNode addresses (e.g. `confignode-1:10710,confignode-2:10710`) for cluster mode
     #[arg(long)]
     seed_config_node: Option<String>,
@@ -234,20 +238,31 @@ async fn main() -> Result<()> {
     } else {
         0
     };
+    let effective_data_consensus_port = if args.data_consensus_port > 0 {
+        args.data_consensus_port
+    } else if args.seed_config_node.is_some() {
+        10760
+    } else {
+        0
+    };
 
-    if effective_internal_port > 0 {
+    let internal_srv = if effective_internal_port > 0 {
         let i_addr = format!("{host}:{}", effective_internal_port);
         let i_listener = TcpListener::bind(&i_addr).await?;
-        let internal_srv = Arc::new(DataNodeInternalRpcServer::new(
+        let srv = Arc::new(DataNodeInternalRpcServer::new(
             Arc::clone(&server),
             Arc::clone(&partition_cache),
         ));
         let i_rx = rx.clone();
         info!("DataNode internal RPC service listening on {i_addr}");
+        let srv_serve = Arc::clone(&srv);
         tokio::spawn(async move {
-            let _ = internal_srv.serve(i_listener, i_rx).await;
+            let _ = srv_serve.serve(i_listener, i_rx).await;
         });
-    }
+        Some(srv)
+    } else {
+        None
+    };
 
     if let Some(ref seed) = args.seed_config_node {
         let seeds: Vec<String> = seed
@@ -264,19 +279,42 @@ async fn main() -> Result<()> {
                     host.clone()
                 }
             });
-            let runtime = Arc::new(ClusterRuntime::new(
-                args.node_id,
-                seeds.clone(),
-                advertise.clone(),
-                port,
-                effective_internal_port,
-                args.data_replication_factor,
-                data_dir.clone(),
-                Arc::clone(&partition_cache),
-            ));
+            let runtime = Arc::new(
+                ClusterRuntime::new(
+                    args.node_id,
+                    seeds.clone(),
+                    advertise.clone(),
+                    port,
+                    effective_internal_port,
+                    args.data_replication_factor,
+                    data_dir.clone(),
+                    Arc::clone(&partition_cache),
+                )
+                .with_data_consensus_port(effective_data_consensus_port),
+            );
+            if effective_data_consensus_port > 0 {
+                let c_addr = format!("{host}:{}", effective_data_consensus_port);
+                let c_listener = TcpListener::bind(&c_addr).await?;
+                let consensus_mgr = DataRegionConsensusManager::new(
+                    runtime.node_id(),
+                    data_dir.clone(),
+                    Arc::clone(&server),
+                    Arc::clone(&partition_cache),
+                );
+                runtime.attach_consensus(Arc::clone(&consensus_mgr));
+                if let Some(ref isrv) = internal_srv {
+                    isrv.attach_consensus(Arc::clone(&consensus_mgr));
+                }
+                let iot_srv = consensus_mgr.iot_server();
+                let c_rx = rx.clone();
+                info!("DataRegion IoTConsensus service listening on {c_addr}");
+                tokio::spawn(async move {
+                    let _ = iot_srv.serve(c_listener, c_rx).await;
+                });
+            }
             *server.cluster.write() = Some(Arc::clone(&runtime));
             info!(
-                "Cluster mode enabled with seed ConfigNodes {seeds:?} (advertise={advertise}, internal_port={effective_internal_port}, rf={})",
+                "Cluster mode enabled with seed ConfigNodes {seeds:?} (advertise={advertise}, internal_port={effective_internal_port}, data_consensus_port={effective_data_consensus_port}, rf={})",
                 args.data_replication_factor
             );
             spawn_datanode_cluster_loop(runtime, rx.clone());

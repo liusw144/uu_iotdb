@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use iotdb_common::{IoTDBError, Result, TSStatusCode, TimePartitionCalculator, IOTDB_VERSION};
@@ -16,11 +16,15 @@ use iotdb_confignode::{
     DataNodeLocation, DataNodeSyncHook, NodeStatus, PartitionManager, RegionReplicaSet,
     SeriesPartitionExecutor,
 };
-use iotdb_consensus::{ConsensusGroupId, ConsensusGroupType};
+use iotdb_consensus::{
+    ConsensusGroupId, ConsensusGroupType, ConsensusRequest, ConsensusResponse, IoTConsensusNode,
+    MultiGroupTcpIoTServer, StateMachine, TcpIoTTransport,
+};
 use iotdb_schema::SchemaRegion;
 use iotdb_sql::{
     parse_sql, parse_tree_sql, Statement, TableAuthStatement, TreeLiteral, TreeStatement,
 };
+use iotdb_storage::{SnapshotLoader, SnapshotTaker, SNAPSHOT_LOG_FILENAME};
 use iotdb_thrift::client::{
     TsExecuteStatementResp, TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq,
     TsInsertStringRecordReq, TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq,
@@ -220,6 +224,12 @@ pub enum InternalRpcCommand {
     ExecuteQueryFragment {
         sql: String,
         username: String,
+    },
+    /// Durable region-scoped write routed from a non-replica coordinator to a replica's
+    /// `IoTConsensusNode` so the replica persists the WAL entry and replicates to peers.
+    ReplicateInRegion {
+        region: RegionReplicaSet,
+        command: Box<InternalRpcCommand>,
     },
 }
 
@@ -469,6 +479,7 @@ pub fn route_data_write(
 pub struct DataNodeInternalRpcServer {
     server: Arc<ClientRpcServer>,
     partition_cache: Arc<ClusterPartitionCache>,
+    consensus: RwLock<Option<Arc<DataRegionConsensusManager>>>,
 }
 
 impl DataNodeInternalRpcServer {
@@ -476,222 +487,29 @@ impl DataNodeInternalRpcServer {
         Self {
             server,
             partition_cache,
+            consensus: RwLock::new(None),
         }
+    }
+
+    /// Attaches a durable [`DataRegionConsensusManager`] so `ReplicateInRegion` RPCs forwarded
+    /// from non-replica coordinators persist into the local replica's `IoTConsensusNode`.
+    pub fn attach_consensus(&self, consensus: Arc<DataRegionConsensusManager>) {
+        *self.consensus.write() = Some(consensus);
     }
 
     pub fn handle_command(&self, cmd: InternalRpcCommand) -> InternalRpcResponse {
         match cmd {
-            InternalRpcCommand::ForwardSqlWrite { sql, .. } => {
-                match execute_tree_ddl_or_insert_sql(
-                    &sql,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                ) {
-                    Ok(()) => InternalRpcResponse::ok(),
-                    Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
-                }
-            }
-            InternalRpcCommand::ForwardInsertTablet {
-                device,
-                timestamps,
-                measurements,
-                data_types,
-                values_json,
-                is_aligned,
-            } => {
-                match execute_tree_insert_tablet_local(
-                    &device,
-                    &timestamps,
-                    &measurements,
-                    &data_types,
-                    &values_json,
-                    is_aligned,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                ) {
-                    Ok(()) => InternalRpcResponse::ok(),
-                    Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
-                }
-            }
-            InternalRpcCommand::ExecuteQueryFragment { sql, username } => {
-                let sess = ClientSession {
-                    session_id: 0,
-                    username,
-                    zone_id: "UTC".to_string(),
-                    database: None,
-                    sql_dialect: SqlDialect::Tree,
-                    statement_ids: Default::default(),
-                };
-                let resp = execute_tree_statement(
-                    &sql,
-                    &sess,
-                    &self.server.auth,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                    &self.server.tree_last_cache,
-                );
-                InternalRpcResponse::from_ts_execute_resp(resp)
-            }
-            InternalRpcCommand::ForwardTableSql {
-                database,
-                sql,
-                username,
-            } => {
-                let sid = self.server.sessions.create_authenticated_session(
-                    &username,
-                    "UTC",
-                    SqlDialect::Table,
-                    database,
-                );
-                let stmt_id = self.server.sessions.request_statement_id(sid).unwrap_or(1);
-                let resp = execute_statement_with_auth(
-                    &sql,
-                    sid,
-                    stmt_id,
-                    &self.server.sessions,
-                    &self.server.catalog,
-                    &self.server.storage,
-                    Some(&self.server.auth),
-                    Some(&self.server.audit),
-                );
-                let _ = self.server.sessions.close_session(sid);
-                InternalRpcResponse::from_ts_execute_resp(resp)
-            }
-            InternalRpcCommand::ForwardThriftWrite {
-                method,
-                is_table,
-                database,
-                username,
-                thrift_bytes,
-            } => match self.handle_local_thrift_write(
-                &method,
-                is_table,
-                database,
-                &username,
-                thrift_bytes,
-            ) {
-                Ok(()) => InternalRpcResponse::ok(),
-                Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
-            },
-            InternalRpcCommand::InvalidateTableCache { database, table } => {
-                self.partition_cache.invalidate_table(&database, &table);
-                InternalRpcResponse::ok()
-            }
-            InternalRpcCommand::InvalidateDatabaseCache { database } => {
-                self.partition_cache.invalidate_database(&database);
-                InternalRpcResponse::ok()
-            }
-            InternalRpcCommand::CreateRegion { .. } | InternalRpcCommand::DropRegion { .. } => {
-                InternalRpcResponse::ok()
-            }
-        }
-    }
-
-    fn handle_local_thrift_write(
-        &self,
-        method: &str,
-        is_table: bool,
-        database: Option<String>,
-        username: &str,
-        thrift_bytes: Vec<u8>,
-    ) -> Result<()> {
-        match method {
-            "insertTablet" => {
-                let req: TsInsertTabletReq = decode_thrift_msg(thrift_bytes)?;
-                if is_table {
-                    let sess = ClientSession {
-                        session_id: 0,
-                        username: username.to_string(),
-                        zone_id: "UTC".to_string(),
-                        database,
-                        sql_dialect: SqlDialect::Table,
-                        statement_ids: Default::default(),
-                    };
-                    handle_insert_tablet_rpc(
-                        &req,
-                        &sess,
-                        &self.server.catalog,
-                        &self.server.storage,
-                    )
+            InternalRpcCommand::ReplicateInRegion { region, command } => {
+                if let Some(cm) = self.consensus.read().clone() {
+                    match cm.commit_data_region_sync(&region, *command) {
+                        Ok(resp) => resp,
+                        Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+                    }
                 } else {
-                    execute_tree_insert_tablet(
-                        &req,
-                        &self.server.tree_schema,
-                        &self.server.storage,
-                        &self.server.tree_write_config,
-                    )
+                    execute_local_internal_command(&self.server, &self.partition_cache, *command)
                 }
             }
-            "insertTablets" => {
-                let req: TsInsertTabletsReq = decode_thrift_msg(thrift_bytes)?;
-                execute_tree_insert_tablets(
-                    &req,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                )
-            }
-            "insertRecord" => {
-                let req: TsInsertRecordReq = decode_thrift_msg(thrift_bytes)?;
-                execute_tree_insert_record(
-                    &req,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                )
-            }
-            "insertRecords" => {
-                let req: TsInsertRecordsReq = decode_thrift_msg(thrift_bytes)?;
-                execute_tree_insert_records(
-                    &req,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                )
-            }
-            "insertRecordsOfOneDevice" => {
-                let req: TsInsertRecordsOfOneDeviceReq = decode_thrift_msg(thrift_bytes)?;
-                execute_tree_insert_records_of_one_device(
-                    &req,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                )
-            }
-            "insertStringRecord" => {
-                let req: TsInsertStringRecordReq = decode_thrift_msg(thrift_bytes)?;
-                execute_tree_insert_string_record(
-                    &req,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                )
-            }
-            "insertStringRecords" => {
-                let req: TsInsertStringRecordsReq = decode_thrift_msg(thrift_bytes)?;
-                execute_tree_insert_string_records(
-                    &req,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                )
-            }
-            "insertStringRecordsOfOneDevice" => {
-                let req: TsInsertStringRecordsOfOneDeviceReq = decode_thrift_msg(thrift_bytes)?;
-                execute_tree_insert_string_records_of_one_device(
-                    &req,
-                    &self.server.tree_schema,
-                    &self.server.storage,
-                    &self.server.tree_write_config,
-                )
-            }
-            other => Err(IoTDBError::status(
-                TSStatusCode::UnsupportedOperation,
-                format!("unsupported forwarded Thrift write method: {other}"),
-            )),
+            other => execute_local_internal_command(&self.server, &self.partition_cache, other),
         }
     }
 
@@ -762,6 +580,733 @@ impl DataNodeInternalRpcServer {
             }
         }
         Ok(())
+    }
+}
+
+/// Executes an [`InternalRpcCommand`] strictly locally against `server` and `partition_cache`.
+/// Shared by [`DataNodeInternalRpcServer`] and [`DataRegionIoTStateMachine`] to guarantee
+/// identical semantics across direct RPC and durable `IoTConsensus` WAL replay.
+fn execute_local_internal_command(
+    server: &ClientRpcServer,
+    partition_cache: &ClusterPartitionCache,
+    cmd: InternalRpcCommand,
+) -> InternalRpcResponse {
+    match cmd {
+        InternalRpcCommand::ForwardSqlWrite { sql, .. } => {
+            match execute_tree_ddl_or_insert_sql(
+                &sql,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            ) {
+                Ok(()) => InternalRpcResponse::ok(),
+                Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+            }
+        }
+        InternalRpcCommand::ForwardInsertTablet {
+            device,
+            timestamps,
+            measurements,
+            data_types,
+            values_json,
+            is_aligned,
+        } => {
+            match execute_tree_insert_tablet_local(
+                &device,
+                &timestamps,
+                &measurements,
+                &data_types,
+                &values_json,
+                is_aligned,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            ) {
+                Ok(()) => InternalRpcResponse::ok(),
+                Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+            }
+        }
+        InternalRpcCommand::ExecuteQueryFragment { sql, username } => {
+            let sess = ClientSession {
+                session_id: 0,
+                username,
+                zone_id: "UTC".to_string(),
+                database: None,
+                sql_dialect: SqlDialect::Tree,
+                statement_ids: Default::default(),
+            };
+            let resp = execute_tree_statement(
+                &sql,
+                &sess,
+                &server.auth,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+                &server.tree_last_cache,
+            );
+            InternalRpcResponse::from_ts_execute_resp(resp)
+        }
+        InternalRpcCommand::ForwardTableSql {
+            database,
+            sql,
+            username,
+        } => {
+            let sid = server.sessions.create_authenticated_session(
+                &username,
+                "UTC",
+                SqlDialect::Table,
+                database,
+            );
+            let stmt_id = server.sessions.request_statement_id(sid).unwrap_or(1);
+            let resp = execute_statement_with_auth(
+                &sql,
+                sid,
+                stmt_id,
+                &server.sessions,
+                &server.catalog,
+                &server.storage,
+                Some(&server.auth),
+                Some(&server.audit),
+            );
+            let _ = server.sessions.close_session(sid);
+            InternalRpcResponse::from_ts_execute_resp(resp)
+        }
+        InternalRpcCommand::ForwardThriftWrite {
+            method,
+            is_table,
+            database,
+            username,
+            thrift_bytes,
+        } => match handle_local_thrift_write_on_server(
+            server,
+            &method,
+            is_table,
+            database,
+            &username,
+            thrift_bytes,
+        ) {
+            Ok(()) => InternalRpcResponse::ok(),
+            Err(e) => InternalRpcResponse::err(e.status_code().code(), e.to_string()),
+        },
+        InternalRpcCommand::InvalidateTableCache { database, table } => {
+            partition_cache.invalidate_table(&database, &table);
+            InternalRpcResponse::ok()
+        }
+        InternalRpcCommand::InvalidateDatabaseCache { database } => {
+            partition_cache.invalidate_database(&database);
+            InternalRpcResponse::ok()
+        }
+        InternalRpcCommand::CreateRegion { .. } | InternalRpcCommand::DropRegion { .. } => {
+            InternalRpcResponse::ok()
+        }
+        InternalRpcCommand::ReplicateInRegion { command, .. } => {
+            execute_local_internal_command(server, partition_cache, *command)
+        }
+    }
+}
+
+fn handle_local_thrift_write_on_server(
+    server: &ClientRpcServer,
+    method: &str,
+    is_table: bool,
+    database: Option<String>,
+    username: &str,
+    thrift_bytes: Vec<u8>,
+) -> Result<()> {
+    match method {
+        "insertTablet" => {
+            let req: TsInsertTabletReq = decode_thrift_msg(thrift_bytes)?;
+            if is_table {
+                let sess = ClientSession {
+                    session_id: 0,
+                    username: username.to_string(),
+                    zone_id: "UTC".to_string(),
+                    database,
+                    sql_dialect: SqlDialect::Table,
+                    statement_ids: Default::default(),
+                };
+                handle_insert_tablet_rpc(&req, &sess, &server.catalog, &server.storage)
+            } else {
+                execute_tree_insert_tablet(
+                    &req,
+                    &server.tree_schema,
+                    &server.storage,
+                    &server.tree_write_config,
+                )
+            }
+        }
+        "insertTablets" => {
+            let req: TsInsertTabletsReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_insert_tablets(
+                &req,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            )
+        }
+        "insertRecord" => {
+            let req: TsInsertRecordReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_insert_record(
+                &req,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            )
+        }
+        "insertRecords" => {
+            let req: TsInsertRecordsReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_insert_records(
+                &req,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            )
+        }
+        "insertRecordsOfOneDevice" => {
+            let req: TsInsertRecordsOfOneDeviceReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_insert_records_of_one_device(
+                &req,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            )
+        }
+        "insertStringRecord" => {
+            let req: TsInsertStringRecordReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_insert_string_record(
+                &req,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            )
+        }
+        "insertStringRecords" => {
+            let req: TsInsertStringRecordsReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_insert_string_records(
+                &req,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            )
+        }
+        "insertStringRecordsOfOneDevice" => {
+            let req: TsInsertStringRecordsOfOneDeviceReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_insert_string_records_of_one_device(
+                &req,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            )
+        }
+        other => Err(IoTDBError::status(
+            TSStatusCode::UnsupportedOperation,
+            format!("unsupported forwarded Thrift write method: {other}"),
+        )),
+    }
+}
+
+/// Persisted payload wrapped inside each `IoTConsensus` WAL entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConsensusLogPayload {
+    origin_node_id: i32,
+    command: InternalRpcCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RegionMetaFile {
+    database: String,
+}
+
+fn is_idempotent_replay_code(code: i32) -> bool {
+    matches!(
+        TSStatusCode::from_code(code),
+        Some(
+            TSStatusCode::DatabaseAlreadyExists
+                | TSStatusCode::TimeseriesAlreadyExist
+                | TSStatusCode::PathAlreadyExist
+                | TSStatusCode::TableAlreadyExists
+                | TSStatusCode::ColumnAlreadyExists
+                | TSStatusCode::DatabaseNotExist
+                | TSStatusCode::TableNotExists
+                | TSStatusCode::UserAlreadyExist
+                | TSStatusCode::RoleAlreadyExist
+                | TSStatusCode::UserAlreadyHasRole
+                | TSStatusCode::UserNotExist
+                | TSStatusCode::RoleNotExist
+        )
+    )
+}
+
+/// `IoTConsensus` [`StateMachine`] for a single `DataRegion` (or `SchemaRegion`) group
+/// (`DataRegionStateMachine.java`).
+struct DataRegionIoTStateMachine {
+    local_node_id: i32,
+    server: Arc<ClientRpcServer>,
+    partition_cache: Arc<ClusterPartitionCache>,
+    database_hint: Arc<RwLock<Option<String>>>,
+}
+
+impl StateMachine for DataRegionIoTStateMachine {
+    fn write(&self, req: &ConsensusRequest) -> Result<ConsensusResponse> {
+        let payload: ConsensusLogPayload = serde_json::from_slice(req.as_bytes()).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("decode ConsensusLogPayload: {e}"),
+            )
+        })?;
+        let resp =
+            execute_local_internal_command(&self.server, &self.partition_cache, payload.command);
+        let is_remote_replay = payload.origin_node_id != self.local_node_id;
+        if resp.code == TSStatusCode::SuccessStatus.code()
+            || (is_remote_replay && is_idempotent_replay_code(resp.code))
+        {
+            let encoded = serde_json::to_vec(&resp).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("encode consensus reply: {e}"),
+                )
+            })?;
+            Ok(ConsensusResponse::ok(Some(encoded)))
+        } else {
+            Err(IoTDBError::status(
+                TSStatusCode::from_code(resp.code).unwrap_or(TSStatusCode::WriteProcessError),
+                resp.message,
+            ))
+        }
+    }
+
+    fn read(&self, _req: &ConsensusRequest) -> Result<ConsensusResponse> {
+        Ok(ConsensusResponse::ok(None))
+    }
+
+    fn take_snapshot(&self, snapshot_dir: &Path) -> Result<()> {
+        self.server.storage.flush_all()?;
+        let Some(db_key) = self.database_hint.read().clone() else {
+            return Ok(());
+        };
+        if let Some(table_db) = db_key.strip_prefix("table:") {
+            if let Some(db_meta) = self.server.catalog.get_database(table_db) {
+                let reg = self.server.storage.get_or_open_region(&db_meta)?;
+                let mut guard = reg.lock();
+                SnapshotTaker::take_snapshot(&mut guard, snapshot_dir)?;
+            }
+        } else if db_key.starts_with("root.") {
+            let reg = self.server.storage.get_or_open_tree_region(&db_key)?;
+            let mut guard = reg.lock();
+            SnapshotTaker::take_snapshot(&mut guard, snapshot_dir)?;
+        }
+        Ok(())
+    }
+
+    fn load_snapshot(&self, snapshot_dir: &Path) -> Result<()> {
+        if snapshot_dir.join(SNAPSHOT_LOG_FILENAME).exists() {
+            SnapshotLoader::load_snapshot(snapshot_dir, self.server.storage.datanode_dir())?;
+            if let Some(db_key) = self.database_hint.read().clone() {
+                let storage_key = db_key.strip_prefix("table:").unwrap_or(&db_key);
+                self.server.storage.invalidate_region_handle(storage_key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Durable per-DataNode `IoTConsensus` manager hosting persistent `iot_wal.redb` logs under
+/// `<data_dir>/consensus/{data_region,schema_region}/<id>/` and multiplexing all replication
+/// traffic over a single [`MultiGroupTcpIoTServer`] (`--data-consensus-port`).
+pub struct DataRegionConsensusManager {
+    node_id: RwLock<i32>,
+    data_dir: PathBuf,
+    server: Arc<ClientRpcServer>,
+    partition_cache: Arc<ClusterPartitionCache>,
+    transport: Arc<TcpIoTTransport>,
+    iot_server: Arc<MultiGroupTcpIoTServer>,
+    groups: RwLock<HashMap<ConsensusGroupId, Arc<IoTConsensusNode>>>,
+    group_db_hints: RwLock<HashMap<ConsensusGroupId, Arc<RwLock<Option<String>>>>>,
+    /// Tracks `peer_id -> backoff_until` so writes never block on dead peers on Windows/Linux TCP.
+    peer_backoff: RwLock<HashMap<i32, Instant>>,
+    /// Tracks last registered `peer_id -> endpoint` to clear backoff immediately on port/IP change.
+    peer_endpoints: RwLock<HashMap<i32, String>>,
+    sync_notify: Arc<tokio::sync::Notify>,
+}
+
+const IOT_PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
+const IOT_PEER_FAILURE_BACKOFF: Duration = Duration::from_millis(500);
+const IOT_SAFE_PURGE_MIN_RETAINED: usize = 64;
+
+impl DataRegionConsensusManager {
+    pub fn new(
+        initial_node_id: i32,
+        data_dir: PathBuf,
+        server: Arc<ClientRpcServer>,
+        partition_cache: Arc<ClusterPartitionCache>,
+    ) -> Arc<Self> {
+        let transport = Arc::new(TcpIoTTransport::new(IOT_PEER_CONNECT_TIMEOUT));
+        let iot_server = MultiGroupTcpIoTServer::new();
+        let mgr = Arc::new(Self {
+            node_id: RwLock::new(initial_node_id),
+            data_dir,
+            server,
+            partition_cache,
+            transport,
+            iot_server: Arc::clone(&iot_server),
+            groups: RwLock::new(HashMap::new()),
+            group_db_hints: RwLock::new(HashMap::new()),
+            peer_backoff: RwLock::new(HashMap::new()),
+            peer_endpoints: RwLock::new(HashMap::new()),
+            sync_notify: Arc::new(tokio::sync::Notify::new()),
+        });
+
+        let weak: Weak<Self> = Arc::downgrade(&mgr);
+        iot_server.set_resolver(Arc::new(move |gid| {
+            let Some(strong) = weak.upgrade() else {
+                return Err(IoTDBError::status(
+                    TSStatusCode::ShutDownError,
+                    "DataRegionConsensusManager shut down",
+                ));
+            };
+            strong.get_or_open_group(gid, &BTreeSet::new(), None)
+        }));
+
+        if initial_node_id > 0 {
+            mgr.reopen_persisted_groups();
+        }
+        mgr
+    }
+
+    pub fn iot_server(&self) -> Arc<MultiGroupTcpIoTServer> {
+        Arc::clone(&self.iot_server)
+    }
+
+    pub fn transport(&self) -> Arc<TcpIoTTransport> {
+        Arc::clone(&self.transport)
+    }
+
+    pub fn sync_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.sync_notify)
+    }
+
+    pub fn node_id(&self) -> i32 {
+        *self.node_id.read()
+    }
+
+    /// Updates the local DataNode ID (once assigned by ConfigNode) and re-opens any persisted
+    /// consensus groups on disk so catch-up replication resumes immediately after restart.
+    pub fn set_node_id(&self, new_id: i32) {
+        if new_id <= 0 {
+            return;
+        }
+        let changed = {
+            let mut guard = self.node_id.write();
+            let diff = *guard != new_id;
+            *guard = new_id;
+            diff
+        };
+        if changed {
+            self.reopen_persisted_groups();
+        }
+    }
+
+    fn group_storage_dir(&self, gid: ConsensusGroupId) -> PathBuf {
+        let sub = match gid.group_type {
+            ConsensusGroupType::DataRegion => "data_region",
+            ConsensusGroupType::SchemaRegion => "schema_region",
+            ConsensusGroupType::ConfigRegion => "config_region",
+        };
+        self.data_dir
+            .join("consensus")
+            .join(sub)
+            .join(gid.id.to_string())
+    }
+
+    /// Scans `<data_dir>/consensus/{schema_region,data_region}/*` and re-opens every persisted
+    /// `IoTConsensusNode` so un-replicated WAL entries immediately resume catching up peers.
+    pub fn reopen_persisted_groups(&self) {
+        let local_id = self.node_id();
+        if local_id <= 0 {
+            return;
+        }
+        for (sub, group_type) in [
+            ("schema_region", ConsensusGroupType::SchemaRegion),
+            ("data_region", ConsensusGroupType::DataRegion),
+        ] {
+            let base = self.data_dir.join("consensus").join(sub);
+            let Ok(entries) = fs::read_dir(&base) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() || !path.join("iot_wal.redb").exists() {
+                    continue;
+                }
+                let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<i32>().ok())
+                else {
+                    continue;
+                };
+                let db_hint = fs::read_to_string(path.join("region_meta.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<RegionMetaFile>(&raw).ok())
+                    .map(|m| m.database);
+                let gid = ConsensusGroupId { group_type, id };
+                let _ = self.get_or_open_group(gid, &BTreeSet::new(), db_hint.as_deref());
+            }
+        }
+    }
+
+    /// Updates dynamic peer `data_consensus_port` endpoints and active region memberships from
+    /// the latest ConfigNode [`ClusterOverview`].
+    pub fn sync_from_overview(&self, ov: &ClusterOverview) {
+        let self_id = self.node_id();
+        for dn in &ov.data_nodes {
+            let peer_id = dn.location.node_id;
+            if peer_id == self_id || peer_id <= 0 {
+                continue;
+            }
+            let port = if dn.location.data_consensus_port > 0 {
+                dn.location.data_consensus_port
+            } else {
+                dn.location.internal_port
+            };
+            if port == 0 {
+                continue;
+            }
+            let ep = format!("{}:{}", dn.location.internal_ip, port);
+            let endpoint_changed = {
+                let mut map = self.peer_endpoints.write();
+                let changed = map.get(&peer_id).map(String::as_str) != Some(ep.as_str());
+                if changed {
+                    map.insert(peer_id, ep.clone());
+                }
+                changed
+            };
+            if endpoint_changed {
+                self.transport.register_peer_endpoint(peer_id, ep);
+                self.peer_backoff.write().remove(&peer_id);
+                self.sync_notify.notify_one();
+            } else if dn.status == NodeStatus::Running {
+                // Node transitioned back to Running -> allow immediate retry on next tick.
+                self.peer_backoff.write().remove(&peer_id);
+            }
+        }
+
+        if self_id <= 0 {
+            return;
+        }
+        // Keep peer membership in sync for any already-open DataRegions owned by this DataNode.
+        let open_ids: Vec<ConsensusGroupId> = self.groups.read().keys().copied().collect();
+        for reg in &ov.regions {
+            if reg.data_node_ids.contains(&self_id) && open_ids.contains(&reg.region_id) {
+                let peers: BTreeSet<i32> = reg
+                    .data_node_ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != self_id)
+                    .collect();
+                if let Some(node) = self.groups.read().get(&reg.region_id).cloned() {
+                    let _ = node.ensure_remote_peers(&peers);
+                }
+                if let Some(hint) = self.group_db_hints.read().get(&reg.region_id).cloned() {
+                    *hint.write() = Some(reg.database.clone());
+                }
+            }
+        }
+    }
+
+    /// Returns (or lazily opens) the persistent [`IoTConsensusNode`] for `gid`.
+    pub fn get_or_open_group(
+        &self,
+        gid: ConsensusGroupId,
+        remote_peers: &BTreeSet<i32>,
+        database_hint: Option<&str>,
+    ) -> Result<Arc<IoTConsensusNode>> {
+        if let Some(existing) = self.groups.read().get(&gid).cloned() {
+            if !remote_peers.is_empty() {
+                existing.ensure_remote_peers(remote_peers)?;
+            }
+            if let Some(db) = database_hint {
+                if let Some(h) = self.group_db_hints.read().get(&gid) {
+                    *h.write() = Some(db.to_string());
+                }
+            }
+            return Ok(existing);
+        }
+
+        let mut guard = self.groups.write();
+        if let Some(existing) = guard.get(&gid).cloned() {
+            if !remote_peers.is_empty() {
+                existing.ensure_remote_peers(remote_peers)?;
+            }
+            return Ok(existing);
+        }
+
+        let local_id = self.node_id();
+        let dir = self.group_storage_dir(gid);
+        fs::create_dir_all(&dir)?;
+        if let Some(db) = database_hint {
+            let meta_path = dir.join("region_meta.json");
+            if let Ok(raw) = serde_json::to_vec(&RegionMetaFile {
+                database: db.to_string(),
+            }) {
+                let _ = fs::write(meta_path, raw);
+            }
+        }
+        let hint_cell = Arc::new(RwLock::new(database_hint.map(str::to_string)));
+        let sm = Arc::new(DataRegionIoTStateMachine {
+            local_node_id: local_id,
+            server: Arc::clone(&self.server),
+            partition_cache: Arc::clone(&self.partition_cache),
+            database_hint: Arc::clone(&hint_cell),
+        });
+        let scoped_transport = self.transport.scoped(gid);
+        let node = Arc::new(IoTConsensusNode::open(
+            local_id,
+            gid,
+            &dir,
+            remote_peers.clone(),
+            sm,
+            scoped_transport,
+        )?);
+        guard.insert(gid, Arc::clone(&node));
+        self.group_db_hints.write().insert(gid, hint_cell);
+        self.iot_server.register_group(Arc::clone(&node));
+        Ok(node)
+    }
+
+    fn sync_node_best_effort(&self, node: &IoTConsensusNode, respect_backoff: bool) {
+        let now = Instant::now();
+        let peers: Vec<i32> = node.peer_sync_snapshot().keys().copied().collect();
+        for peer_id in peers {
+            if respect_backoff {
+                if let Some(&until) = self.peer_backoff.read().get(&peer_id) {
+                    if now < until {
+                        continue;
+                    }
+                }
+            }
+            match node.sync_peer(peer_id) {
+                Ok(()) => {
+                    self.peer_backoff.write().remove(&peer_id);
+                }
+                Err(_) => {
+                    self.peer_backoff
+                        .write()
+                        .insert(peer_id, Instant::now() + IOT_PEER_FAILURE_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// Commits a write locally and durably appends it to the `DataRegion`'s `iot_wal.redb`,
+    /// then replicates immediately to healthy peers (non-blocking for backed-off dead peers)
+    /// and notifies the background catch-up loop.
+    pub fn commit_data_region_sync(
+        &self,
+        region: &RegionReplicaSet,
+        command: InternalRpcCommand,
+    ) -> Result<InternalRpcResponse> {
+        let self_id = self.node_id();
+        let remote_peers: BTreeSet<i32> = region
+            .data_node_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != self_id)
+            .collect();
+        let node =
+            self.get_or_open_group(region.region_id, &remote_peers, Some(&region.database))?;
+        let payload = serde_json::to_vec(&ConsensusLogPayload {
+            origin_node_id: self_id,
+            command,
+        })
+        .map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("encode ConsensusLogPayload: {e}"),
+            )
+        })?;
+        let (_idx, resp) = node.write_local_only(ConsensusRequest(payload))?;
+        self.sync_node_best_effort(&node, true);
+        self.sync_notify.notify_one();
+
+        match resp.payload {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("decode consensus reply: {e}"),
+                )
+            }),
+            None => Ok(InternalRpcResponse::ok()),
+        }
+    }
+
+    /// Commits a cluster DDL command durably into `SchemaRegion(0)` so offline DataNodes receive
+    /// schema changes before replaying `DataRegion` writes even after coordinator restarts.
+    pub fn commit_schema_ddl_sync(
+        &self,
+        all_peers: &BTreeSet<i32>,
+        command: InternalRpcCommand,
+    ) -> Result<InternalRpcResponse> {
+        let self_id = self.node_id();
+        let remote_peers: BTreeSet<i32> = all_peers
+            .iter()
+            .copied()
+            .filter(|&id| id != self_id)
+            .collect();
+        let node =
+            self.get_or_open_group(ConsensusGroupId::schema_region(0), &remote_peers, None)?;
+        let payload = serde_json::to_vec(&ConsensusLogPayload {
+            origin_node_id: self_id,
+            command,
+        })
+        .map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("encode schema ConsensusLogPayload: {e}"),
+            )
+        })?;
+        let (_idx, resp) = node.write_local_only(ConsensusRequest(payload))?;
+        self.sync_node_best_effort(&node, true);
+        self.sync_notify.notify_one();
+
+        match resp.payload {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("decode schema consensus reply: {e}"),
+                )
+            }),
+            None => Ok(InternalRpcResponse::ok()),
+        }
+    }
+
+    /// Background catch-up pass: replicates all pending `SchemaRegion` logs first, then all
+    /// `DataRegion` logs, and purges WAL entries safely acknowledged by every replica.
+    pub fn sync_all_groups(&self) {
+        let mut ordered: Vec<(ConsensusGroupId, Arc<IoTConsensusNode>)> = self
+            .groups
+            .read()
+            .iter()
+            .map(|(&gid, node)| (gid, Arc::clone(node)))
+            .collect();
+        // Always replay SchemaRegion DDL before DataRegion data writes.
+        ordered.sort_by_key(|(gid, _)| match gid.group_type {
+            ConsensusGroupType::SchemaRegion => (0u8, gid.id),
+            ConsensusGroupType::DataRegion => (1u8, gid.id),
+            ConsensusGroupType::ConfigRegion => (2u8, gid.id),
+        });
+
+        for (_, node) in ordered {
+            self.sync_node_best_effort(&node, false);
+            if node.retained_log_count() >= IOT_SAFE_PURGE_MIN_RETAINED {
+                let _ = node.purge_safe_logs();
+            }
+        }
+    }
+
+    /// Snapshot of currently open consensus group IDs (useful for diagnostics & tests).
+    pub fn open_group_ids(&self) -> Vec<ConsensusGroupId> {
+        self.groups.read().keys().copied().collect()
     }
 }
 
@@ -1009,11 +1554,13 @@ pub struct ClusterRuntime {
     pub advertise_host: String,
     pub client_rpc_port: u16,
     pub internal_port: u16,
+    pub data_consensus_port: u16,
     pub data_replication_factor: usize,
     pub data_dir: PathBuf,
     pub partition_cache: Arc<ClusterPartitionCache>,
     overview: RwLock<Option<ClusterOverview>>,
     pending_hints: RwLock<HashMap<i32, Vec<InternalRpcCommand>>>,
+    consensus: RwLock<Option<Arc<DataRegionConsensusManager>>>,
     series_exec: SeriesPartitionExecutor,
     time_calc: TimePartitionCalculator,
 }
@@ -1041,14 +1588,40 @@ impl ClusterRuntime {
             advertise_host,
             client_rpc_port,
             internal_port,
+            data_consensus_port: internal_port,
             data_replication_factor: data_replication_factor.max(1),
             data_dir,
             partition_cache,
             overview: RwLock::new(None),
             pending_hints: RwLock::new(HashMap::new()),
+            consensus: RwLock::new(None),
             series_exec: SeriesPartitionExecutor::default(),
             time_calc: TimePartitionCalculator::new(0, 604_800_000),
         }
+    }
+
+    /// Configures the advertised `--data-consensus-port` for durable `IoTConsensus` replication.
+    pub fn with_data_consensus_port(mut self, port: u16) -> Self {
+        if port > 0 {
+            self.data_consensus_port = port;
+        }
+        self
+    }
+
+    /// Attaches a durable [`DataRegionConsensusManager`] replacing volatile in-memory hints.
+    pub fn attach_consensus(&self, consensus: Arc<DataRegionConsensusManager>) {
+        let nid = self.node_id();
+        if nid > 0 {
+            consensus.set_node_id(nid);
+        }
+        if let Some(ov) = self.overview.read().as_ref() {
+            consensus.sync_from_overview(ov);
+        }
+        *self.consensus.write() = Some(consensus);
+    }
+
+    pub fn consensus_manager(&self) -> Option<Arc<DataRegionConsensusManager>> {
+        self.consensus.read().clone()
     }
 
     pub fn node_id(&self) -> i32 {
@@ -1085,8 +1658,8 @@ impl ClusterRuntime {
             internal_ip: self.advertise_host.clone(),
             internal_port: self.internal_port,
             mpp_port: self.internal_port,
-            data_consensus_port: self.internal_port,
-            schema_consensus_port: self.internal_port,
+            data_consensus_port: self.data_consensus_port,
+            schema_consensus_port: self.data_consensus_port,
         };
         let cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
@@ -1100,6 +1673,10 @@ impl ClusterRuntime {
             ConfigControlResponse::RegisteredDataNode { node_id, overview } => {
                 *self.node_id.write() = node_id;
                 self.persist_node_id(node_id);
+                if let Some(cm) = self.consensus_manager() {
+                    cm.set_node_id(node_id);
+                    cm.sync_from_overview(&overview);
+                }
                 *self.overview.write() = Some(overview);
                 Ok(node_id)
             }
@@ -1131,6 +1708,9 @@ impl ClusterRuntime {
         .await;
         match resp {
             Ok(ConfigControlResponse::Overview(ov)) => {
+                if let Some(cm) = self.consensus_manager() {
+                    cm.sync_from_overview(&ov);
+                }
                 *self.overview.write() = Some(ov);
             }
             Ok(ConfigControlResponse::Error { message, .. }) if message.contains("re-register") => {
@@ -1212,6 +1792,9 @@ impl ClusterRuntime {
         )
         .await
         {
+            if let Some(cm) = self.consensus_manager() {
+                cm.sync_from_overview(&ov);
+            }
             *self.overview.write() = Some(ov.clone());
             return Some(ov);
         }
@@ -1459,6 +2042,71 @@ impl ClusterRuntime {
             }),
         };
 
+        // Durable IoTConsensus path (M2.1): write into the owning DataRegion's persistent
+        // `iot_wal.redb` (directly if local is a replica, or routed to a healthy replica via
+        // `ReplicateInRegion` so non-replica coordinators never lose un-replicated writes).
+        if let Some(cm) = self.consensus_manager() {
+            cm.sync_from_overview(&ov);
+            if region.data_node_ids.contains(&self_id) {
+                let reg_clone = region.clone();
+                let resp = tokio::task::spawn_blocking(move || {
+                    cm.commit_data_region_sync(&reg_clone, remote_cmd)
+                })
+                .await
+                .map_err(|e| {
+                    IoTDBError::status(
+                        TSStatusCode::InternalServerError,
+                        format!("IoTConsensus write task join error: {e}"),
+                    )
+                })??;
+                if resp.code == TSStatusCode::SuccessStatus.code() {
+                    return Ok(());
+                }
+                return Err(IoTDBError::status(
+                    TSStatusCode::from_code(resp.code).unwrap_or(TSStatusCode::WriteProcessError),
+                    resp.message,
+                ));
+            }
+
+            let candidates = Self::pick_healthy_replicas_ordered(&ov, region);
+            let wrapped = InternalRpcCommand::ReplicateInRegion {
+                region: region.clone(),
+                command: Box::new(remote_cmd),
+            };
+            let mut last_err: Option<IoTDBError> = None;
+            for dn_id in candidates {
+                let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) else {
+                    continue;
+                };
+                match DataNodeInternalRpcClient::send_endpoint(&ep, &wrapped).await {
+                    Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => return Ok(()),
+                    Ok(r) => {
+                        let err = IoTDBError::status(
+                            TSStatusCode::from_code(r.code)
+                                .unwrap_or(TSStatusCode::WriteProcessError),
+                            r.message,
+                        );
+                        if r.code != TSStatusCode::InternalRequestTimeOut.code()
+                            && r.code != TSStatusCode::InternalServerError.code()
+                        {
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::WriteProcessError,
+                    format!(
+                        "no reachable replica accepted durable IoTConsensus write for region {}",
+                        region.region_id
+                    ),
+                )
+            }));
+        }
+
         let mut acks = 0usize;
         let mut last_err: Option<IoTDBError> = None;
 
@@ -1532,6 +2180,37 @@ impl ClusterRuntime {
     }
 
     async fn broadcast_ddl(&self, server: &ClientRpcServer, db: &str, sql: &str) -> Result<()> {
+        if let Some(cm) = self.consensus_manager() {
+            let ov = self.refresh_overview().await;
+            let all_peers: BTreeSet<i32> = ov
+                .as_ref()
+                .map(|o| {
+                    cm.sync_from_overview(o);
+                    o.data_nodes.iter().map(|d| d.location.node_id).collect()
+                })
+                .unwrap_or_default();
+            let cmd = InternalRpcCommand::ForwardSqlWrite {
+                database: db.to_string(),
+                sql: sql.to_string(),
+            };
+            let resp =
+                tokio::task::spawn_blocking(move || cm.commit_schema_ddl_sync(&all_peers, cmd))
+                    .await
+                    .map_err(|e| {
+                        IoTDBError::status(
+                            TSStatusCode::InternalServerError,
+                            format!("IoTConsensus DDL task join error: {e}"),
+                        )
+                    })??;
+            if resp.code == TSStatusCode::SuccessStatus.code() {
+                return Ok(());
+            }
+            return Err(IoTDBError::status(
+                TSStatusCode::from_code(resp.code).unwrap_or(TSStatusCode::ExecuteStatementError),
+                resp.message,
+            ));
+        }
+
         execute_tree_ddl_or_insert_sql(
             sql,
             &server.tree_schema,
@@ -2002,6 +2681,45 @@ impl ClusterRuntime {
         caller_session_id: Option<i64>,
         stmt_id: i64,
     ) -> TsExecuteStatementResp {
+        if let Some(cm) = self.consensus_manager() {
+            let ov = self.refresh_overview().await;
+            let all_peers: BTreeSet<i32> = ov
+                .as_ref()
+                .map(|o| {
+                    cm.sync_from_overview(o);
+                    o.data_nodes.iter().map(|d| d.location.node_id).collect()
+                })
+                .unwrap_or_default();
+            let cmd = InternalRpcCommand::ForwardTableSql {
+                database: session_db,
+                sql: sql.to_string(),
+                username: username.to_string(),
+            };
+            return match tokio::task::spawn_blocking(move || {
+                cm.commit_schema_ddl_sync(&all_peers, cmd)
+            })
+            .await
+            {
+                Ok(Ok(r)) => r.into_ts_execute_resp(),
+                Ok(Err(e)) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: e.status_code().code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Err(e) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: Some(format!("schema consensus task join error: {e}").into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            };
+        }
+
         let local_resp = Self::execute_local_table_sql(
             server,
             sql,
@@ -2076,6 +2794,85 @@ impl ClusterRuntime {
             sql: sql.to_string(),
             username: username.to_string(),
         };
+
+        // Durable IoTConsensus path (M2.1) for Table DML writes.
+        if let Some(cm) = self.consensus_manager() {
+            cm.sync_from_overview(&ov);
+            if region.data_node_ids.contains(&self_id) {
+                let reg_clone = region.clone();
+                return match tokio::task::spawn_blocking(move || {
+                    cm.commit_data_region_sync(&reg_clone, remote_cmd)
+                })
+                .await
+                {
+                    Ok(Ok(r)) => r.into_ts_execute_resp(),
+                    Ok(Err(e)) => TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: e.status_code().code(),
+                            message: Some(e.to_string().into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    Err(e) => TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: TSStatusCode::InternalServerError.code(),
+                            message: Some(format!("table consensus task join error: {e}").into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                };
+            }
+
+            let candidates = Self::pick_healthy_replicas_ordered(&ov, region);
+            let wrapped = InternalRpcCommand::ReplicateInRegion {
+                region: region.clone(),
+                command: Box::new(remote_cmd),
+            };
+            let mut last_err_resp: Option<TsExecuteStatementResp> = None;
+            for dn_id in candidates {
+                let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) else {
+                    continue;
+                };
+                match DataNodeInternalRpcClient::send_endpoint(&ep, &wrapped).await {
+                    Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => {
+                        return r.into_ts_execute_resp();
+                    }
+                    Ok(r)
+                        if r.code != TSStatusCode::InternalRequestTimeOut.code()
+                            && r.code != TSStatusCode::InternalServerError.code() =>
+                    {
+                        return r.into_ts_execute_resp();
+                    }
+                    Ok(r) => last_err_resp = Some(r.into_ts_execute_resp()),
+                    Err(e) => {
+                        last_err_resp = Some(TsExecuteStatementResp {
+                            status: TsStatus {
+                                code: e.status_code().code(),
+                                message: Some(e.to_string().into()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            return last_err_resp.unwrap_or_else(|| TsExecuteStatementResp {
+                status: TsStatus {
+                    code: TSStatusCode::WriteProcessError.code(),
+                    message: Some(
+                        format!(
+                            "no reachable replica accepted durable table write for region {}",
+                            region.region_id
+                        )
+                        .into(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
 
         let mut acks = 0usize;
         let mut ok_resp: Option<TsExecuteStatementResp> = None;
@@ -3045,7 +3842,8 @@ fn extract_tables_from_query(
     extract_tables_from_set_expr(&q.body, default_db, out);
 }
 
-/// Spawns the background DataNode registration + ConfigNode heartbeat + hint-replay task.
+/// Spawns the background DataNode registration + ConfigNode heartbeat + durable `IoTConsensus`
+/// catch-up / hint-replay task.
 pub fn spawn_datanode_cluster_loop(
     runtime: Arc<ClusterRuntime>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -3062,6 +3860,7 @@ pub fn spawn_datanode_cluster_loop(
                         node_id = id,
                         advertise = %runtime.advertise_host,
                         internal_port = runtime.internal_port,
+                        data_consensus_port = runtime.data_consensus_port,
                         "Registered DataNode with ConfigNode cluster"
                     );
                     break;
@@ -3072,6 +3871,38 @@ pub fn spawn_datanode_cluster_loop(
                 }
             }
         }
+
+        // Spawn dedicated background IoTConsensus catch-up & WAL GC task if attached.
+        let consensus_task = runtime.consensus_manager().map(|cm| {
+            let mut c_shutdown = shutdown.clone();
+            let c_runtime = Arc::clone(&runtime);
+            tokio::spawn(async move {
+                let notify = cm.sync_notify();
+                let mut sync_tick = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        _ = c_shutdown.changed() => {
+                            if *c_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = sync_tick.tick() => {}
+                        _ = notify.notified() => {}
+                    }
+                    if *c_shutdown.borrow() {
+                        break;
+                    }
+                    if let Some(ov) = c_runtime.cached_overview() {
+                        cm.sync_from_overview(&ov);
+                    }
+                    let cm_clone = Arc::clone(&cm);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cm_clone.sync_all_groups();
+                    })
+                    .await;
+                }
+            })
+        });
 
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -3085,6 +3916,9 @@ pub fn spawn_datanode_cluster_loop(
                     runtime.heartbeat_and_replay_hints().await;
                 }
             }
+        }
+        if let Some(h) = consensus_task {
+            let _ = h.await;
         }
     })
 }
