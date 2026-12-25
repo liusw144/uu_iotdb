@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use iotdb_common::{IoTDBConfig, Properties};
+use iotdb_common::{
+    default_advertise_host, format_host_port, strip_ipv6_brackets, IoTDBConfig, Properties,
+};
 use iotdb_datanode::{
     build_tls_acceptor, detect_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
     spawn_datanode_cluster_loop, ClientRpcServer, ClusterPartitionCache, ClusterRuntime,
@@ -127,7 +129,7 @@ async fn main() -> Result<()> {
     let port = args.port.unwrap_or(cfg_port);
     let data_dir = args.data_dir.unwrap_or_else(|| PathBuf::from("data"));
 
-    let addr = format!("{host}:{port}");
+    let addr = format_host_port(&host, port);
     let listener = TcpListener::bind(&addr).await?;
     let detected_cgroup = detect_cgroup_memory_limit();
     let (mem_bytes, capped_by_cgroup) =
@@ -195,7 +197,7 @@ async fn main() -> Result<()> {
     }
 
     if args.metrics_port > 0 {
-        let m_addr = format!("{host}:{}", args.metrics_port);
+        let m_addr = format_host_port(&host, args.metrics_port);
         let m_listener = TcpListener::bind(&m_addr).await?;
         let metrics = Arc::new(MetricsRegistry::from_server(Arc::clone(&server)));
         let m_rx = rx.clone();
@@ -205,7 +207,7 @@ async fn main() -> Result<()> {
     }
 
     if args.rest_port > 0 {
-        let r_addr = format!("{host}:{}", args.rest_port);
+        let r_addr = format_host_port(&host, args.rest_port);
         let r_listener = TcpListener::bind(&r_addr).await?;
         let rest = Arc::new(RestServer::new(Arc::clone(&server)));
         let r_rx = rx.clone();
@@ -218,7 +220,7 @@ async fn main() -> Result<()> {
     }
 
     if args.mqtt_port > 0 {
-        let q_addr = format!("{host}:{}", args.mqtt_port);
+        let q_addr = format_host_port(&host, args.mqtt_port);
         let q_listener = TcpListener::bind(&q_addr).await?;
         let mqtt = Arc::new(MqttBrokerServer::new(Arc::clone(&server)));
         let q_rx = rx.clone();
@@ -247,7 +249,7 @@ async fn main() -> Result<()> {
     };
 
     let internal_srv = if effective_internal_port > 0 {
-        let i_addr = format!("{host}:{}", effective_internal_port);
+        let i_addr = format_host_port(&host, effective_internal_port);
         let i_listener = TcpListener::bind(&i_addr).await?;
         let srv = Arc::new(DataNodeInternalRpcServer::new(
             Arc::clone(&server),
@@ -272,13 +274,11 @@ async fn main() -> Result<()> {
             .map(str::to_string)
             .collect();
         if !seeds.is_empty() {
-            let advertise = args.advertise_host.clone().unwrap_or_else(|| {
-                if host == "0.0.0.0" || host == "::" {
-                    "127.0.0.1".to_string()
-                } else {
-                    host.clone()
-                }
-            });
+            let advertise = args
+                .advertise_host
+                .as_deref()
+                .map(|h| strip_ipv6_brackets(h).to_string())
+                .unwrap_or_else(|| default_advertise_host(&host));
             let runtime = Arc::new(
                 ClusterRuntime::new(
                     args.node_id,
@@ -293,7 +293,7 @@ async fn main() -> Result<()> {
                 .with_data_consensus_port(effective_data_consensus_port),
             );
             if effective_data_consensus_port > 0 {
-                let c_addr = format!("{host}:{}", effective_data_consensus_port);
+                let c_addr = format_host_port(&host, effective_data_consensus_port);
                 let c_listener = TcpListener::bind(&c_addr).await?;
                 let consensus_mgr = DataRegionConsensusManager::new(
                     runtime.node_id(),

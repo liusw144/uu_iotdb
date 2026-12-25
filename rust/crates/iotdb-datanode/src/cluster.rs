@@ -10,7 +10,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use iotdb_common::{IoTDBError, Result, TSStatusCode, TimePartitionCalculator, IOTDB_VERSION};
+use iotdb_common::{
+    format_host_port, IoTDBError, Result, TSStatusCode, TimePartitionCalculator, IOTDB_VERSION,
+};
 use iotdb_confignode::{
     ClusterOverview, ConfigControlClient, ConfigControlRequest, ConfigControlResponse,
     CreateDbStep, CreateTableStep, DataNodeLocation, DataNodeSyncHook, DropDbStep, DropTableStep,
@@ -1297,7 +1299,7 @@ impl DataRegionConsensusManager {
             if port == 0 {
                 continue;
             }
-            let ep = format!("{}:{}", dn.location.internal_ip, port);
+            let ep = format_host_port(&dn.location.internal_ip, port);
             let endpoint_changed = {
                 let mut map = self.peer_endpoints.write();
                 let changed = map.get(&peer_id).map(String::as_str) != Some(ep.as_str());
@@ -1626,24 +1628,40 @@ impl DataNodeInternalRpcClient {
         Self::exchange_on_stream(stream, cmd).await
     }
 
-    /// Resolves `endpoint` (`host:port`) dynamically via DNS and sends `cmd` over TCP.
+    /// Resolves `endpoint` (`host:port` or `[ipv6]:port`) dynamically via DNS and sends `cmd`
+    /// over TCP, probing all resolved addresses for dual-stack IPv6/IPv4 compatibility.
     pub async fn send_endpoint(
         endpoint: &str,
         cmd: &InternalRpcCommand,
     ) -> Result<InternalRpcResponse> {
-        let mut addrs = tokio::net::lookup_host(endpoint).await.map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::InternalRequestTimeOut,
-                format!("resolve DataNode internal endpoint {endpoint}: {e}"),
-            )
-        })?;
-        let sock = addrs.next().ok_or_else(|| {
-            IoTDBError::status(
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(endpoint)
+            .await
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("resolve DataNode internal endpoint {endpoint}: {e}"),
+                )
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(IoTDBError::status(
                 TSStatusCode::InternalRequestTimeOut,
                 format!("no socket address for DataNode endpoint {endpoint}"),
+            ));
+        }
+        let mut last_err: Option<IoTDBError> = None;
+        for sock in addrs {
+            match Self::send(sock, cmd).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::InternalRequestTimeOut,
+                format!("no reachable address for DataNode endpoint {endpoint}"),
             )
-        })?;
-        Self::send(sock, cmd).await
+        }))
     }
 
     async fn exchange_on_stream(
@@ -2491,9 +2509,9 @@ impl ClusterRuntime {
                         if !cmds.is_empty() {
                             ready.push((
                                 id,
-                                format!(
-                                    "{}:{}",
-                                    dn.location.internal_ip, dn.location.internal_port
+                                format_host_port(
+                                    &dn.location.internal_ip,
+                                    dn.location.internal_port,
                                 ),
                                 cmds,
                             ));
@@ -2559,7 +2577,7 @@ impl ClusterRuntime {
         ov.data_nodes
             .iter()
             .find(|d| d.location.node_id == node_id)
-            .map(|d| format!("{}:{}", d.location.internal_ip, d.location.internal_port))
+            .map(|d| format_host_port(&d.location.internal_ip, d.location.internal_port))
     }
 
     fn dn_iot_endpoint_from_overview(ov: &ClusterOverview, node_id: i32) -> Option<String> {
@@ -2572,7 +2590,7 @@ impl ClusterRuntime {
                 } else {
                     d.location.internal_port
                 };
-                format!("{}:{}", d.location.internal_ip, p)
+                format_host_port(&d.location.internal_ip, p)
             })
     }
 
@@ -2616,7 +2634,7 @@ impl ClusterRuntime {
             if dn.location.node_id == self_id || dn.status != NodeStatus::Running {
                 continue;
             }
-            let ep = format!("{}:{}", dn.location.internal_ip, dn.location.internal_port);
+            let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
             tasks.push(tokio::spawn(async move {
                 let _ = DataNodeInternalRpcClient::send_endpoint(
                     &ep,
@@ -3726,7 +3744,7 @@ impl ClusterRuntime {
             if dn.location.node_id == self_id {
                 continue;
             }
-            let ep = format!("{}:{}", dn.location.internal_ip, dn.location.internal_port);
+            let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
             if DataNodeInternalRpcClient::send_endpoint(&ep, &cmd)
                 .await
                 .is_err()
@@ -4335,7 +4353,7 @@ impl ClusterRuntime {
                 continue;
             }
             let dn_id = dn.location.node_id;
-            let ep = format!("{}:{}", dn.location.internal_ip, dn.location.internal_port);
+            let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
             let cmd_clone = cmd.clone();
             tasks.push((
                 dn_id,

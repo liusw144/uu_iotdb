@@ -70,6 +70,11 @@ impl EndPoint {
             port,
         }
     }
+
+    /// Formats this endpoint as an IPv4/IPv6/hostname `host:port` string (`[::1]:10720` for IPv6).
+    pub fn to_host_port(&self) -> String {
+        iotdb_common::format_host_port(&self.ip, self.port)
+    }
 }
 
 /// One replica peer belonging to a consensus group (`Peer.java`).

@@ -1038,15 +1038,13 @@ impl TcpRaftTransport {
         self.peers.write().insert(node_id, addr);
     }
 
-    /// Register a `host:port` endpoint string that is lazily / dynamically resolved via DNS
-    /// (supports staggered container startup and IP changes after Docker network reconnects).
+    /// Register a `host:port` or `[ipv6]:port` endpoint string that is lazily / dynamically
+    /// resolved via DNS (supports staggered container startup, dual-stack IPv6/IPv4, and IP
+    /// changes after Docker network reconnects).
     pub fn register_peer_endpoint(&self, node_id: i32, endpoint: impl Into<String>) {
         let ep = endpoint.into();
-        if let Ok(mut addrs) = ep.to_socket_addrs() {
-            if let Some(sock) = addrs.next() {
-                self.peers.write().insert(node_id, sock);
-            }
-        }
+        // Drop any stale cached SocketAddr so `connect_peer` probes all fresh resolved addresses.
+        self.peers.write().remove(&node_id);
         self.endpoints.write().insert(node_id, ep);
     }
 
@@ -1063,17 +1061,22 @@ impl TcpRaftTransport {
             }
         }
         if let Some(ep) = self.endpoints.read().get(&to).cloned() {
-            if let Ok(mut addrs) = ep.to_socket_addrs() {
-                if let Some(fresh) = addrs.next() {
-                    self.peers.write().insert(to, fresh);
-                    return std::net::TcpStream::connect_timeout(&fresh, self.timeout).map_err(
-                        |e| {
-                            IoTDBError::status(
-                                TSStatusCode::InternalRequestTimeOut,
-                                format!("connect Raft peer {to} ({fresh}): {e}"),
-                            )
-                        },
-                    );
+            if let Ok(addrs) = ep.to_socket_addrs() {
+                let mut last_err: Option<(SocketAddr, std::io::Error)> = None;
+                for fresh in addrs {
+                    match std::net::TcpStream::connect_timeout(&fresh, self.timeout) {
+                        Ok(s) => {
+                            self.peers.write().insert(to, fresh);
+                            return Ok(s);
+                        }
+                        Err(e) => last_err = Some((fresh, e)),
+                    }
+                }
+                if let Some((fresh, e)) = last_err {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::InternalRequestTimeOut,
+                        format!("connect Raft peer {to} ({fresh}): {e}"),
+                    ));
                 }
             }
         }

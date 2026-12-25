@@ -664,34 +664,53 @@ impl ConfigControlClient {
         endpoint: &str,
         req: &ConfigControlRequest,
     ) -> Result<ConfigControlResponse> {
-        let mut addrs = endpoint.to_socket_addrs().map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::InternalRequestTimeOut,
-                format!("resolve ConfigNode {endpoint}: {e}"),
-            )
-        })?;
-        let sock = addrs.next().ok_or_else(|| {
-            IoTDBError::status(
+        let addrs: Vec<std::net::SocketAddr> = endpoint
+            .to_socket_addrs()
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("resolve ConfigNode {endpoint}: {e}"),
+                )
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(IoTDBError::status(
                 TSStatusCode::InternalRequestTimeOut,
                 format!("no address resolved for ConfigNode {endpoint}"),
-            )
-        })?;
+            ));
+        }
 
-        let mut stream =
-            tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(sock))
-                .await
-                .map_err(|_| {
-                    IoTDBError::status(
+        let mut connected: Option<TcpStream> = None;
+        let mut last_err: Option<IoTDBError> = None;
+        for sock in addrs {
+            match tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(sock)).await
+            {
+                Ok(Ok(s)) => {
+                    connected = Some(s);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(IoTDBError::status(
                         TSStatusCode::InternalRequestTimeOut,
-                        format!("connect timeout to ConfigNode {endpoint}"),
-                    )
-                })?
-                .map_err(|e| {
-                    IoTDBError::status(
+                        format!("connect ConfigNode {endpoint} ({sock}): {e}"),
+                    ));
+                }
+                Err(_) => {
+                    last_err = Some(IoTDBError::status(
                         TSStatusCode::InternalRequestTimeOut,
-                        format!("connect ConfigNode {endpoint}: {e}"),
-                    )
-                })?;
+                        format!("connect timeout to ConfigNode {endpoint} ({sock})"),
+                    ));
+                }
+            }
+        }
+        let mut stream = connected.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::InternalRequestTimeOut,
+                    format!("unable to connect to ConfigNode {endpoint}"),
+                )
+            })
+        })?;
         let _ = stream.set_nodelay(true);
         let payload = serde_json::to_vec(req).map_err(|e| {
             IoTDBError::status(TSStatusCode::InternalServerError, format!("encode: {e}"))

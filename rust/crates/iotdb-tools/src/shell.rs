@@ -352,14 +352,14 @@ fn http_request(
     body: Option<&str>,
     auth: Option<&str>,
 ) -> Result<(u16, String)> {
+    let endpoint = iotdb_common::format_host_port(host, port);
     let mut stream =
-        TcpStream::connect((host, port)).with_context(|| format!("connect to {host}:{port}"))?;
+        TcpStream::connect(&endpoint).with_context(|| format!("connect to {endpoint}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
     let payload = body.unwrap_or("");
-    let mut req =
-        format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n");
     if let Some(a) = auth {
         req.push_str(&format!("Authorization: {a}\r\n"));
     }

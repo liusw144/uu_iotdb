@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use iotdb_common::{
+    default_advertise_host, format_host_port, parse_host_port, strip_ipv6_brackets,
+};
 use iotdb_confignode::{
     spawn_confignode_background_tasks, ConfigControlServer, ConfigNodeLocation,
     ConfigNodeStateMachine, NodeManager, NoopDataNodeSyncHook, PartitionManager, ProcedureExecutor,
@@ -74,13 +77,11 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let advertise_host = args.advertise_host.clone().unwrap_or_else(|| {
-        if args.host == "0.0.0.0" || args.host == "::" {
-            "127.0.0.1".to_string()
-        } else {
-            args.host.clone()
-        }
-    });
+    let advertise_host = args
+        .advertise_host
+        .as_deref()
+        .map(|h| strip_ipv6_brackets(h).to_string())
+        .unwrap_or_else(|| default_advertise_host(&args.host));
 
     let raft_peers = parse_peer_map(args.peers.as_deref());
     let mut control_peers = parse_peer_map(args.control_peers.as_deref());
@@ -94,16 +95,15 @@ async fn main() -> Result<()> {
             transport.register_peer_endpoint(peer_id, addr_str.clone());
         }
         control_peers.entry(peer_id).or_insert_with(|| {
-            let host_only = addr_str
-                .rsplit_once(':')
+            let host_only = parse_host_port(addr_str)
                 .map(|(h, _)| h)
-                .unwrap_or(addr_str.as_str());
-            format!("{host_only}:{}", args.control_port)
+                .unwrap_or_else(|_| strip_ipv6_brackets(addr_str).to_string());
+            format_host_port(&host_only, args.control_port)
         });
     }
     control_peers
         .entry(args.node_id)
-        .or_insert_with(|| format!("{advertise_host}:{}", args.control_port));
+        .or_insert_with(|| format_host_port(&advertise_host, args.control_port));
 
     let configured_cns: Vec<ConfigNodeLocation> = members
         .iter()
@@ -111,14 +111,12 @@ async fn main() -> Result<()> {
             let ctrl_addr = control_peers
                 .get(&id)
                 .cloned()
-                .unwrap_or_else(|| format!("{advertise_host}:{}", args.control_port));
-            let (internal_ip, internal_port) = ctrl_addr
-                .rsplit_once(':')
-                .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
-                .unwrap_or_else(|| (advertise_host.clone(), args.control_port));
+                .unwrap_or_else(|| format_host_port(&advertise_host, args.control_port));
+            let (internal_ip, internal_port) = parse_host_port(&ctrl_addr)
+                .unwrap_or_else(|_| (advertise_host.clone(), args.control_port));
             let cons_port = raft_peers
                 .get(&id)
-                .and_then(|a| a.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()))
+                .and_then(|a| parse_host_port(a).ok().map(|(_, p)| p))
                 .unwrap_or(args.consensus_port);
             ConfigNodeLocation {
                 node_id: id,
@@ -168,9 +166,9 @@ async fn main() -> Result<()> {
     )?);
     control_srv.attach_procedure_executor(proc_exec);
 
-    let raft_addr = format!("{}:{}", args.host, args.consensus_port);
+    let raft_addr = format_host_port(&args.host, args.consensus_port);
     let raft_listener = TcpListener::bind(&raft_addr).await?;
-    let ctrl_addr = format!("{}:{}", args.host, args.control_port);
+    let ctrl_addr = format_host_port(&args.host, args.control_port);
     let ctrl_listener = TcpListener::bind(&ctrl_addr).await?;
 
     info!(

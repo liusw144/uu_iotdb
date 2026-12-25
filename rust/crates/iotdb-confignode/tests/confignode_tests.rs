@@ -1,11 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
+use iotdb_common::{format_host_port, parse_host_port};
 use iotdb_confignode::{
-    ConfigNodeLocation, ConfigNodeStateMachine, DataNodeLocation, NodeManager, NodeStatus,
+    spawn_confignode_background_tasks, ConfigControlClient, ConfigControlRequest,
+    ConfigControlResponse, ConfigControlServer, ConfigNodeLocation, ConfigNodeStateMachine,
+    DataNodeLocation, NodeManager, NodeStatus, PartitionManager, DEFAULT_SERIES_PARTITION_SLOT_NUM,
 };
-use iotdb_consensus::{ConsensusGroupId, InMemoryRaftRouter, RaftNode, StateMachine};
+use iotdb_consensus::{
+    ConsensusGroupId, InMemoryRaftRouter, RaftNode, StateMachine, TcpRaftServer, TcpRaftTransport,
+};
 use tempfile::tempdir;
+use tokio::net::TcpListener;
 
 #[test]
 fn confignode_3node_raft_registration_heartbeat_and_failover() {
@@ -89,4 +96,178 @@ fn confignode_3node_raft_registration_heartbeat_and_failover() {
         .list_data_nodes()
         .iter()
         .all(|d| d.status == NodeStatus::Running));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confignode_3node_ipv6_loopback_raft_and_control_rpc_interop() {
+    let ipv6_bind = format_host_port("::1", 0);
+    assert_eq!(ipv6_bind, "[::1]:0");
+
+    // Verify OS supports IPv6 loopback; skip only on IPv4-only environments where `[::1]` is disabled.
+    let Ok(probe) = TcpListener::bind(&ipv6_bind).await else {
+        return;
+    };
+    assert!(probe.local_addr().unwrap().is_ipv6());
+    drop(probe);
+
+    let dir = tempdir().unwrap();
+    let gid = ConsensusGroupId::config_region(0);
+    let members: BTreeSet<i32> = [1, 2, 3].into_iter().collect();
+
+    let mut raft_listeners = Vec::new();
+    let mut ctrl_listeners = Vec::new();
+    let mut raft_endpoints = BTreeMap::new();
+    let mut ctrl_endpoints = BTreeMap::new();
+    for id in 1..=3i32 {
+        let rl = TcpListener::bind(&ipv6_bind).await.unwrap();
+        let cl = TcpListener::bind(&ipv6_bind).await.unwrap();
+        let r_ep = format_host_port("::1", rl.local_addr().unwrap().port());
+        let c_ep = format_host_port("::1", cl.local_addr().unwrap().port());
+        assert!(r_ep.starts_with("[::1]:"));
+        assert!(c_ep.starts_with("[::1]:"));
+        raft_endpoints.insert(id, r_ep);
+        ctrl_endpoints.insert(id, c_ep);
+        raft_listeners.push((id, rl));
+        ctrl_listeners.push((id, cl));
+    }
+
+    let configured_cns: Vec<ConfigNodeLocation> = (1..=3i32)
+        .map(|id| {
+            let (host, c_port) = parse_host_port(&ctrl_endpoints[&id]).unwrap();
+            let (_, r_port) = parse_host_port(&raft_endpoints[&id]).unwrap();
+            assert_eq!(host, "::1");
+            ConfigNodeLocation {
+                node_id: id,
+                internal_ip: host,
+                internal_port: c_port,
+                consensus_port: r_port,
+            }
+        })
+        .collect();
+
+    let mut shutdowns = BTreeMap::new();
+    for ((id, rl), (_, cl)) in raft_listeners.into_iter().zip(ctrl_listeners.into_iter()) {
+        let transport = Arc::new(TcpRaftTransport::new(Duration::from_millis(900)));
+        for (&pid, rep) in &raft_endpoints {
+            if pid != id {
+                transport.register_peer_endpoint(pid, rep.clone());
+            }
+        }
+        let sm = Arc::new(ConfigNodeStateMachine::default());
+        let raft = Arc::new(
+            RaftNode::open(
+                id,
+                gid,
+                dir.path().join(format!("cn6_{id}")),
+                members.clone(),
+                Arc::clone(&sm) as Arc<dyn StateMachine>,
+                transport,
+            )
+            .unwrap(),
+        );
+        let nm = Arc::new(NodeManager::new(Arc::clone(&raft), Arc::clone(&sm), 5000));
+        let pm = Arc::new(PartitionManager::new(
+            Arc::clone(&raft),
+            Arc::clone(&sm),
+            DEFAULT_SERIES_PARTITION_SLOT_NUM,
+            604_800_000,
+        ));
+        let ctrl = Arc::new(ConfigControlServer::new(
+            id,
+            Arc::clone(&raft),
+            Arc::clone(&sm),
+            nm,
+            pm,
+            ctrl_endpoints.clone(),
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(TcpRaftServer::serve(rl, Arc::clone(&raft), rx.clone()));
+        tokio::spawn(Arc::clone(&ctrl).serve(cl, rx.clone()));
+        spawn_confignode_background_tasks(
+            Arc::clone(&ctrl),
+            configured_cns.clone(),
+            Duration::from_millis(150),
+            Duration::from_millis(900),
+            Duration::from_millis(2400),
+            rx,
+        );
+        shutdowns.insert(id, tx);
+    }
+
+    let seeds: Vec<String> = ctrl_endpoints.values().cloned().collect();
+    let mut elected_leader = None;
+    for _ in 0..80 {
+        if let Ok(ConfigControlResponse::Overview(ov)) =
+            ConfigControlClient::call_any(&seeds, &ConfigControlRequest::GetClusterOverview).await
+        {
+            if let Some(lid) = ov.leader_id {
+                elected_leader = Some(lid);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        elected_leader.is_some(),
+        "3-node IPv6 [::1] ConfigNode cluster must auto-elect Raft Leader"
+    );
+
+    // Register an IPv6 DataNode over `[::1]` Control RPC and allocate a DataPartition!
+    let reg = ConfigControlClient::call_any(
+        &seeds,
+        &ConfigControlRequest::RegisterDataNode {
+            location: DataNodeLocation {
+                node_id: 101,
+                client_rpc_ip: "::1".into(),
+                client_rpc_port: 6667,
+                internal_ip: "::1".into(),
+                internal_port: 10730,
+                mpp_port: 10740,
+                data_consensus_port: 10760,
+                schema_consensus_port: 10750,
+            },
+            cpu_cores: 4,
+            max_memory_bytes: 2 * 1024 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+    match reg {
+        ConfigControlResponse::RegisteredDataNode { node_id, overview } => {
+            assert_eq!(node_id, 101);
+            assert_eq!(overview.data_nodes.len(), 1);
+            assert_eq!(overview.data_nodes[0].location.internal_ip, "::1");
+            assert_eq!(
+                format_host_port(
+                    &overview.data_nodes[0].location.internal_ip,
+                    overview.data_nodes[0].location.data_consensus_port
+                ),
+                "[::1]:10760"
+            );
+        }
+        other => panic!("unexpected IPv6 RegisterDataNode response: {other:?}"),
+    }
+
+    let part = ConfigControlClient::call_any(
+        &seeds,
+        &ConfigControlRequest::GetOrCreateDataPartition {
+            database: "root.v6".into(),
+            device_id: "root.v6.d1".into(),
+            timestamp: 1000,
+            replication_factor: 1,
+        },
+    )
+    .await
+    .unwrap();
+    match part {
+        ConfigControlResponse::Partition { region } => {
+            assert_eq!(region.database, "root.v6");
+            assert_eq!(region.data_node_ids, vec![101]);
+        }
+        other => panic!("unexpected IPv6 partition response: {other:?}"),
+    }
+
+    for (_, tx) in shutdowns {
+        let _ = tx.send(true);
+    }
 }

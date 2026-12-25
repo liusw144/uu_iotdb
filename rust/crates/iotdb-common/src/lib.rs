@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod fs_util;
+pub mod net_addr;
 pub mod path;
 pub mod properties;
 pub mod status;
@@ -10,6 +11,9 @@ pub mod time_partition;
 
 pub use config::{CompactionPriority, IoTDBConfig, TimestampPrecision, WalMode};
 pub use fs_util::{atomic_write_synced, sync_parent_dir};
+pub use net_addr::{
+    default_advertise_host, format_host_port, is_ipv6_literal, parse_host_port, strip_ipv6_brackets,
+};
 pub use path::PartialPath;
 pub use properties::Properties;
 pub use status::{IoTDBError, Result, TSStatusCode};
