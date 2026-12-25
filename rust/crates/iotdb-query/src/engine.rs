@@ -20,6 +20,7 @@ use tsfile::utils::Binary;
 use crate::functions::register_iotdb_functions;
 use crate::postprocess::{apply_fill, strip_fill_clause};
 use crate::provider::{IoTDBTableProvider, IOTDB_TYPE_META_KEY};
+use crate::signal::{fft, high_pass, low_pass, parse_signal_call, xcorr, SignalCall};
 
 /// One materialized column in a query result set.
 #[derive(Debug, Clone)]
@@ -71,6 +72,12 @@ pub async fn execute_query_with_providers(
     }
 
     let (base_sql, fill_method) = strip_fill_clause(sql)?;
+    if let Some(mut sig_result) = try_execute_table_signal_query(&ctx, &base_sql).await? {
+        if let Some(method) = fill_method {
+            apply_fill(&mut sig_result, &method)?;
+        }
+        return Ok(sig_result);
+    }
     let rewritten = rewrite_iotdb_query_sql(&base_sql);
     let df = ctx.sql(&rewritten).await.map_err(df_err)?;
     let schema = df.schema().as_arrow().clone();
@@ -108,6 +115,232 @@ pub async fn explain_query_sql(
     let df = ctx.sql(&rewritten).await.map_err(df_err)?;
     let plan_str = df.logical_plan().display_indent().to_string();
     Ok(plan_str.lines().map(|l| l.to_string()).collect())
+}
+
+/// Intercepts Table-model signal-processing queries of the form
+/// `SELECT FFT|HIGHPASS|LOWPASS|XCORR(...) [AS alias] FROM <tbl> [WHERE ...] [LIMIT n] [OFFSET m]`
+/// and executes the underlying scan via DataFusion before running the pure-Rust signal operator.
+async fn try_execute_table_signal_query(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<Option<QueryResultSet>> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("SELECT ") {
+        return Ok(None);
+    }
+    let after_select = trimmed[7..].trim();
+    let Some((select_part, from_part)) = split_top_level_keyword(after_select, "FROM") else {
+        return Ok(None);
+    };
+    let select_part = select_part.trim();
+    let (expr_str, alias_opt) = split_optional_alias(select_part);
+    let Some(call) = parse_signal_call(expr_str)? else {
+        return Ok(None);
+    };
+    let col_label = alias_opt.unwrap_or_else(|| expr_str.to_string());
+
+    // Strip optional trailing LIMIT / OFFSET from the FROM/WHERE clause to apply after transform.
+    let (from_where_base, limit_opt, offset_opt) = strip_trailing_limit_offset(from_part.trim());
+
+    let (source_cols, is_xcorr) = match &call {
+        SignalCall::Fft { series, .. }
+        | SignalCall::HighPass { series, .. }
+        | SignalCall::LowPass { series, .. } => (vec![series.clone()], false),
+        SignalCall::XCorr { series1, series2 } => (vec![series1.clone(), series2.clone()], true),
+    };
+
+    let fetch_sql = format!(
+        "SELECT time, {} FROM {} ORDER BY time ASC",
+        source_cols.join(", "),
+        from_where_base
+    );
+    let rewritten = rewrite_iotdb_query_sql(&fetch_sql);
+    let df = ctx.sql(&rewritten).await.map_err(df_err)?;
+    let schema = df.schema().as_arrow().clone();
+    let batches = df.collect().await.map_err(df_err)?;
+    let raw = record_batches_to_result_set(&schema, &batches)?;
+
+    let ts_col = raw.columns.first();
+    let v1_col = raw.columns.get(1);
+    let v2_col = raw.columns.get(2);
+
+    let out_pts: Vec<(i64, f64)> = if is_xcorr {
+        let mut s1 = Vec::with_capacity(raw.row_count);
+        let mut s2 = Vec::with_capacity(raw.row_count);
+        for i in 0..raw.row_count {
+            let a = v1_col
+                .and_then(|c| c.values.get(i))
+                .and_then(|v| v.as_ref())
+                .and_then(ts_val_to_f64)
+                .unwrap_or(f64::NAN);
+            let b = v2_col
+                .and_then(|c| c.values.get(i))
+                .and_then(|v| v.as_ref())
+                .and_then(ts_val_to_f64)
+                .unwrap_or(f64::NAN);
+            s1.push(a);
+            s2.push(b);
+        }
+        xcorr(&s1, &s2)
+    } else {
+        let mut pts = Vec::with_capacity(raw.row_count);
+        for i in 0..raw.row_count {
+            let t = ts_col
+                .and_then(|c| c.values.get(i))
+                .and_then(|v| v.as_ref())
+                .and_then(|v| match v {
+                    TsValue::Timestamp(t) | TsValue::Int64(t) => Some(*t),
+                    TsValue::Int32(t) => Some(*t as i64),
+                    _ => None,
+                })
+                .unwrap_or(i as i64);
+            if let Some(f) = v1_col
+                .and_then(|c| c.values.get(i))
+                .and_then(|v| v.as_ref())
+                .and_then(ts_val_to_f64)
+            {
+                pts.push((t, f));
+            }
+        }
+        match call {
+            SignalCall::Fft { mode, compress, .. } => {
+                let vals: Vec<f64> = pts.into_iter().map(|(_, v)| v).collect();
+                fft(&vals, mode, compress)?
+            }
+            SignalCall::HighPass { wpass, .. } => high_pass(&pts, wpass)?,
+            SignalCall::LowPass { wpass, .. } => low_pass(&pts, wpass)?,
+            SignalCall::XCorr { .. } => unreachable!(),
+        }
+    };
+
+    let mut slice = out_pts;
+    if let Some(off) = offset_opt {
+        if off >= slice.len() {
+            slice.clear();
+        } else {
+            slice.drain(0..off);
+        }
+    }
+    if let Some(lim) = limit_opt {
+        slice.truncate(lim);
+    }
+
+    let row_count = slice.len();
+    let mut times = Vec::with_capacity(row_count);
+    let mut vals = Vec::with_capacity(row_count);
+    for (t, v) in slice {
+        times.push(Some(TsValue::Timestamp(t)));
+        vals.push(Some(TsValue::Double(v)));
+    }
+    Ok(Some(QueryResultSet {
+        columns: vec![
+            QueryResultColumn {
+                name: "time".to_string(),
+                data_type: TSDataType::Timestamp,
+                values: times,
+            },
+            QueryResultColumn {
+                name: col_label,
+                data_type: TSDataType::Double,
+                values: vals,
+            },
+        ],
+        row_count,
+    }))
+}
+
+fn ts_val_to_f64(v: &TsValue) -> Option<f64> {
+    match v {
+        TsValue::Int32(i) | TsValue::Date(i) => Some(*i as f64),
+        TsValue::Int64(i) | TsValue::Timestamp(i) => Some(*i as f64),
+        TsValue::Float(f) => Some(*f as f64),
+        TsValue::Double(d) => Some(*d),
+        _ => None,
+    }
+}
+
+fn split_top_level_keyword<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let kw_len = kw.len();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i + kw_len <= bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => {
+                if depth == 0 && s[i..i + kw_len].eq_ignore_ascii_case(kw) {
+                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                    let next_ok =
+                        i + kw_len == bytes.len() || bytes[i + kw_len].is_ascii_whitespace();
+                    if prev_ok && next_ok {
+                        return Some((&s[..i], &s[i + kw_len..]));
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn split_optional_alias(s: &str) -> (&str, Option<String>) {
+    if let Some((lhs, rhs)) = split_top_level_keyword(s, "AS") {
+        let alias = rhs
+            .trim()
+            .trim_matches('"')
+            .trim_matches('`')
+            .trim_matches('\'')
+            .to_string();
+        if !alias.is_empty() {
+            return (lhs.trim(), Some(alias));
+        }
+    }
+    (s.trim(), None)
+}
+
+fn strip_trailing_limit_offset(s: &str) -> (&str, Option<usize>, Option<usize>) {
+    let mut cur = s.trim();
+    let mut limit = None;
+    let mut offset = None;
+    if let Some((before, after)) = split_top_level_keyword(cur, "OFFSET") {
+        if let Ok(v) = after.trim().parse::<usize>() {
+            offset = Some(v);
+            cur = before.trim();
+        }
+    }
+    if let Some((before, after)) = split_top_level_keyword(cur, "LIMIT") {
+        let parts: Vec<&str> = after.split_whitespace().collect();
+        if let Some(first) = parts.first().and_then(|p| p.parse::<usize>().ok()) {
+            limit = Some(first);
+            if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("OFFSET") {
+                if let Ok(off) = parts[2].parse::<usize>() {
+                    offset = Some(off);
+                }
+            }
+            cur = before.trim();
+        }
+    }
+    (cur, limit, offset)
 }
 
 /// Rewrite IoTDB-specific query syntax (bare duration literals like `5s`, `100ms` and

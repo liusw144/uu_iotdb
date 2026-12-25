@@ -19,6 +19,7 @@ use tsfile::DeviceID;
 
 use crate::engine::QueryResultSet;
 use crate::functions::parse_iotdb_duration_ms;
+use crate::signal::{fft, high_pass, low_pass, parse_signal_call, xcorr, SignalCall};
 
 use super::planner::{
     compute_agg, execute_tree_plan, plan_tree_select, rows_to_result_set, ts_value_to_f64, AggFunc,
@@ -113,6 +114,18 @@ pub fn execute_tree_advanced_query_sql(
         ));
     };
 
+    if let Some(sig_result) = try_execute_tree_signal_query(&sel, schema, source)? {
+        let mut result = sig_result;
+        if let Some(ref fill_clause) = sel.fill {
+            let mode = parse_tree_fill(fill_clause)?;
+            apply_tree_fill(&mut result, &mode);
+        }
+        if let Some(ref into_clause) = sel.into_clause {
+            execute_select_into(into_clause, &result, schema, source)?;
+        }
+        return Ok(result);
+    }
+
     let plan = plan_tree_select(&sel, schema)?;
 
     let mut result = if sel.is_last {
@@ -133,6 +146,122 @@ pub fn execute_tree_advanced_query_sql(
     }
 
     Ok(result)
+}
+
+/// Evaluates Tree SQL queries invoking 2.0.12 signal-processing UDFs (`FFT`, `HighPass`,
+/// `LowPass`, `XCorr`) when at least one `SELECT` item is a recognized [`SignalCall`].
+fn try_execute_tree_signal_query(
+    sel: &TreeSelectStatement,
+    schema: &SchemaRegion,
+    source: &dyn TreeDataSource,
+) -> Result<Option<QueryResultSet>> {
+    let mut parsed_calls: Vec<(SignalCall, String)> = Vec::new();
+    for item in &sel.select_items {
+        if let Some(call) = parse_signal_call(&item.expr)? {
+            let label = item.alias.clone().unwrap_or_else(|| item.expr.clone());
+            parsed_calls.push((call, label));
+        }
+    }
+    if parsed_calls.is_empty() {
+        return Ok(None);
+    }
+
+    let load_series_pts = |series_expr: &str| -> Result<Vec<(i64, f64)>> {
+        let mut sub_sel = sel.clone();
+        sub_sel.select_items = vec![iotdb_sql::TreeSelectItem {
+            expr: series_expr.to_string(),
+            alias: None,
+        }];
+        sub_sel.group_by = None;
+        sub_sel.limit = None;
+        sub_sel.offset = None;
+        let sub_plan = plan_tree_select(&sub_sel, schema)?;
+        let Some(first_series) = sub_plan.series.first() else {
+            return Ok(Vec::new());
+        };
+        let raw_pts = scan_series(first_series, sub_plan.time_filter.as_ref(), source)?;
+        let mut out = Vec::with_capacity(raw_pts.len());
+        for (t, v) in raw_pts {
+            if let Some(f) = ts_value_to_f64(&v) {
+                out.push((t, f));
+            }
+        }
+        Ok(out)
+    };
+
+    let mut col_defs: Vec<(String, TSDataType)> = vec![("Time".to_string(), TSDataType::Timestamp)];
+    let mut merged: BTreeMap<i64, Vec<Option<TsValue>>> = BTreeMap::new();
+    let num_cols = parsed_calls.len();
+
+    for (col_idx, (call, label)) in parsed_calls.into_iter().enumerate() {
+        col_defs.push((label, TSDataType::Double));
+        let out_pts: Vec<(i64, f64)> = match call {
+            SignalCall::Fft {
+                series,
+                mode,
+                compress,
+            } => {
+                let pts = load_series_pts(&series)?;
+                let vals: Vec<f64> = pts.into_iter().map(|(_, v)| v).collect();
+                fft(&vals, mode, compress)?
+            }
+            SignalCall::HighPass { series, wpass } => {
+                let pts = load_series_pts(&series)?;
+                high_pass(&pts, wpass)?
+            }
+            SignalCall::LowPass { series, wpass } => {
+                let pts = load_series_pts(&series)?;
+                low_pass(&pts, wpass)?
+            }
+            SignalCall::XCorr { series1, series2 } => {
+                let p1 = load_series_pts(&series1)?;
+                let p2 = load_series_pts(&series2)?;
+                let mut aligned: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+                for (t, v) in p1 {
+                    aligned.entry(t).or_insert((f64::NAN, f64::NAN)).0 = v;
+                }
+                for (t, v) in p2 {
+                    aligned.entry(t).or_insert((f64::NAN, f64::NAN)).1 = v;
+                }
+                let mut v1 = Vec::with_capacity(aligned.len());
+                let mut v2 = Vec::with_capacity(aligned.len());
+                for (_, (a, b)) in aligned {
+                    v1.push(a);
+                    v2.push(b);
+                }
+                xcorr(&v1, &v2)
+            }
+        };
+
+        for (t, v) in out_pts {
+            let row = merged.entry(t).or_insert_with(|| vec![None; num_cols]);
+            row[col_idx] = Some(TsValue::Double(v));
+        }
+    }
+
+    let mut rows: Vec<Vec<Option<TsValue>>> = merged
+        .into_iter()
+        .map(|(t, vals)| {
+            let mut r = Vec::with_capacity(vals.len() + 1);
+            r.push(Some(TsValue::Timestamp(t)));
+            r.extend(vals);
+            r
+        })
+        .collect();
+
+    if let Some(off) = sel.offset.filter(|&o| o > 0) {
+        let off = off as usize;
+        if off >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(0..off);
+        }
+    }
+    if let Some(lim) = sel.limit.filter(|&l| l >= 0) {
+        rows.truncate(lim as usize);
+    }
+
+    Ok(Some(rows_to_result_set(col_defs, rows)))
 }
 
 /// 1. `SELECT LAST ...` with `TreeLastCache` acceleration & backfill.

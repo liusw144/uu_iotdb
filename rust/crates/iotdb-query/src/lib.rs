@@ -8,6 +8,7 @@ pub mod functions;
 pub mod last_cache;
 pub mod postprocess;
 pub mod provider;
+pub mod signal;
 pub mod tree;
 
 pub use engine::{
@@ -20,6 +21,10 @@ pub use last_cache::{LastCacheEntry, TableDeviceLastCache};
 pub use postprocess::{apply_fill, strip_fill_clause, FillMethod};
 pub use provider::{
     IoTDBTableProvider, QueryColumnCategory, QueryColumnSpec, QueryDeviceSpec, IOTDB_TYPE_META_KEY,
+};
+pub use signal::{
+    fft, fft_forward, fft_inverse, high_pass, low_pass, parse_signal_call, xcorr, Complex64,
+    FftResultMode, SignalCall,
 };
 pub use tree::operators::{
     apply_tree_fill, execute_tree_advanced_query_sql, parse_tree_fill, TreeFillMode, TreeLastCache,

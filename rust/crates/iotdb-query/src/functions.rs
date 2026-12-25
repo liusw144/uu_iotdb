@@ -3,17 +3,22 @@
 // - iotdb-core/node-commons/src/main/java/org/apache/iotdb/commons/udf/builtin/relational/TableBuiltinScalarFunction.java
 // - iotdb-core/node-commons/src/main/java/org/apache/iotdb/commons/udf/builtin/relational/TableBuiltinAggregationFunction.java
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow_array::builder::Int64Builder;
-use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, StringArray,
+};
 use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DfResult};
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
-    create_udaf, create_udf, Accumulator, ColumnarValue, Signature, Volatility,
+    create_udaf, create_udf, Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Signature,
+    TypeSignature, Volatility,
 };
 use datafusion::prelude::SessionContext;
 
@@ -34,6 +39,20 @@ pub fn register_iotdb_functions(ctx: &SessionContext) {
     ctx.register_udaf(make_first_last_by_udaf("last", false));
     ctx.register_udaf(make_first_last_by_udaf("first_by", true));
     ctx.register_udaf(make_first_last_by_udaf("last_by", false));
+
+    // IoTDB 2.0.12 rate / counter / gauge aggregation UDAFs (M3.1)
+    ctx.register_udaf(AggregateUDF::from(RateCounterUdaf::new(
+        RateCounterKind::Rate,
+    )));
+    ctx.register_udaf(AggregateUDF::from(RateCounterUdaf::new(
+        RateCounterKind::IRate,
+    )));
+    ctx.register_udaf(AggregateUDF::from(RateCounterUdaf::new(
+        RateCounterKind::Increase,
+    )));
+    ctx.register_udaf(AggregateUDF::from(RateCounterUdaf::new(
+        RateCounterKind::Delta,
+    )));
 }
 
 /// Parse an IoTDB duration literal such as `"5s"`, `"100ms"`, `"1h30m"`, `"1d"`, `"1w"` into milliseconds.
@@ -617,6 +636,289 @@ fn make_first_last_by_udaf(name: &str, is_first: bool) -> datafusion::logical_ex
         Arc::new(move |_| Ok(Box::new(FirstLastByAcc::new(is_first)))),
         Arc::new(vec![DataType::Float64, DataType::Int64]),
     )
+}
+
+// ---------------------------------------------------------------------------
+// IoTDB 2.0.12 Rate / Counter / Gauge UDAFs: rate, irate, increase, delta (M3.1)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateCounterKind {
+    Rate,
+    IRate,
+    Increase,
+    Delta,
+}
+
+impl RateCounterKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rate => "rate",
+            Self::IRate => "irate",
+            Self::Increase => "increase",
+            Self::Delta => "delta",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RateCounterUdaf {
+    kind: RateCounterKind,
+    signature: Signature,
+}
+
+impl RateCounterUdaf {
+    fn new(kind: RateCounterKind) -> Self {
+        let signatures = match kind {
+            RateCounterKind::IRate => vec![TypeSignature::Exact(vec![
+                DataType::Float64,
+                DataType::Int64,
+            ])],
+            RateCounterKind::Rate | RateCounterKind::Increase | RateCounterKind::Delta => vec![
+                TypeSignature::Exact(vec![DataType::Float64, DataType::Int64]),
+                TypeSignature::Exact(vec![
+                    DataType::Float64,
+                    DataType::Int64,
+                    DataType::Int64,
+                    DataType::Int64,
+                ]),
+            ],
+        };
+        Self {
+            kind,
+            signature: Signature::one_of(signatures, Volatility::Immutable),
+        }
+    }
+}
+
+impl AggregateUDFImpl for RateCounterUdaf {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.kind.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+        Ok(DataType::Float64)
+    }
+
+    fn accumulator(&self, _acc_args: AccumulatorArgs) -> DfResult<Box<dyn Accumulator>> {
+        Ok(Box::new(RateCounterAcc::new(self.kind)))
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> DfResult<Vec<arrow_schema::Field>> {
+        Ok(vec![
+            arrow_schema::Field::new(format!("{}_points", args.name), DataType::Binary, true),
+            arrow_schema::Field::new(format!("{}_wstart", args.name), DataType::Int64, true),
+            arrow_schema::Field::new(format!("{}_wend", args.name), DataType::Int64, true),
+        ])
+    }
+}
+
+#[derive(Debug)]
+struct RateCounterAcc {
+    kind: RateCounterKind,
+    points: Vec<(i64, f64)>,
+    window_start: Option<i64>,
+    window_end: Option<i64>,
+}
+
+impl RateCounterAcc {
+    fn new(kind: RateCounterKind) -> Self {
+        Self {
+            kind,
+            points: Vec::new(),
+            window_start: None,
+            window_end: None,
+        }
+    }
+
+    fn encode_points(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.points.len() * 16);
+        for &(t, v) in &self.points {
+            buf.extend_from_slice(&t.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf
+    }
+
+    fn decode_and_extend(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks_exact(16) {
+            let t = i64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let v = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            self.points.push((t, v));
+        }
+    }
+
+    fn evaluate_sorted(&self) -> Option<f64> {
+        if self.points.len() < 2 {
+            return None;
+        }
+        let mut pts = self.points.clone();
+        pts.sort_by_key(|&(t, _)| t);
+
+        let n = pts.len();
+        let (t_first, v_first) = pts[0];
+        let (t_last, v_last) = pts[n - 1];
+
+        match self.kind {
+            RateCounterKind::IRate => {
+                let (t_prev, v_prev) = pts[n - 2];
+                let dt_ms = t_last.saturating_sub(t_prev);
+                if dt_ms <= 0 {
+                    return None;
+                }
+                // Monotonic non-negative counter reset: if v_last < v_prev, counter reset to 0.
+                let dv = if v_last >= v_prev {
+                    v_last - v_prev
+                } else {
+                    v_last.max(0.0)
+                };
+                Some(dv / (dt_ms as f64 / 1000.0))
+            }
+            RateCounterKind::Increase | RateCounterKind::Rate => {
+                let mut total_inc = 0.0;
+                for w in pts.windows(2) {
+                    let v_prev = w[0].1;
+                    let v_cur = w[1].1;
+                    if v_cur >= v_prev {
+                        total_inc += v_cur - v_prev;
+                    } else {
+                        // Monotonic non-negative counter reset: add post-reset value.
+                        total_inc += v_cur.max(0.0);
+                    }
+                }
+                let dt_ms = t_last.saturating_sub(t_first);
+                if let (Some(ws), Some(we)) = (self.window_start, self.window_end) {
+                    let win_ms = we.saturating_sub(ws);
+                    if win_ms <= 0 || dt_ms <= 0 {
+                        return None;
+                    }
+                    let scaled_inc = total_inc * (win_ms as f64 / dt_ms as f64);
+                    if self.kind == RateCounterKind::Increase {
+                        Some(scaled_inc)
+                    } else {
+                        Some(scaled_inc / (win_ms as f64 / 1000.0))
+                    }
+                } else if self.kind == RateCounterKind::Increase {
+                    Some(total_inc)
+                } else {
+                    if dt_ms <= 0 {
+                        return None;
+                    }
+                    Some(total_inc / (dt_ms as f64 / 1000.0))
+                }
+            }
+            RateCounterKind::Delta => {
+                let raw_delta = v_last - v_first;
+                if let (Some(ws), Some(we)) = (self.window_start, self.window_end) {
+                    let win_ms = we.saturating_sub(ws);
+                    let dt_ms = t_last.saturating_sub(t_first);
+                    if win_ms <= 0 || dt_ms <= 0 {
+                        return None;
+                    }
+                    Some(raw_delta * (win_ms as f64 / dt_ms as f64))
+                } else {
+                    Some(raw_delta)
+                }
+            }
+        }
+    }
+}
+
+impl Accumulator for RateCounterAcc {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> DfResult<()> {
+        let vals = &values[0];
+        let times = &values[1];
+        for i in 0..vals.len() {
+            if let (Some(v), Some(t)) = (
+                array_elem_as_f64(vals.as_ref(), i)?,
+                array_elem_as_i64(times.as_ref(), i)?,
+            ) {
+                if v.is_finite() {
+                    self.points.push((t, v));
+                }
+            }
+            if values.len() >= 4 {
+                if self.window_start.is_none() {
+                    self.window_start = array_elem_as_i64(values[2].as_ref(), i)?;
+                }
+                if self.window_end.is_none() {
+                    self.window_end = array_elem_as_i64(values[3].as_ref(), i)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> DfResult<ScalarValue> {
+        Ok(ScalarValue::Float64(self.evaluate_sorted()))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self) + self.points.len() * std::mem::size_of::<(i64, f64)>()
+    }
+
+    fn state(&mut self) -> DfResult<Vec<ScalarValue>> {
+        Ok(vec![
+            ScalarValue::Binary(Some(self.encode_points())),
+            ScalarValue::Int64(self.window_start),
+            ScalarValue::Int64(self.window_end),
+        ])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> DfResult<()> {
+        let pts_arr = states[0]
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| DataFusionError::Execution("invalid rate state binary".into()))?;
+        let ws_arr = states[1].as_any().downcast_ref::<Int64Array>().unwrap();
+        let we_arr = states[2].as_any().downcast_ref::<Int64Array>().unwrap();
+        for i in 0..pts_arr.len() {
+            if !pts_arr.is_null(i) {
+                self.decode_and_extend(pts_arr.value(i));
+            }
+            if self.window_start.is_none() && !ws_arr.is_null(i) {
+                self.window_start = Some(ws_arr.value(i));
+            }
+            if self.window_end.is_none() && !we_arr.is_null(i) {
+                self.window_end = Some(we_arr.value(i));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn array_elem_as_i64(arr: &dyn Array, i: usize) -> DfResult<Option<i64>> {
+    if arr.is_null(i) {
+        return Ok(None);
+    }
+    match arr.data_type() {
+        DataType::Int64 => Ok(Some(
+            arr.as_any().downcast_ref::<Int64Array>().unwrap().value(i),
+        )),
+        DataType::Int32 => Ok(Some(
+            arr.as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .unwrap()
+                .value(i) as i64,
+        )),
+        DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, _) => Ok(Some(
+            arr.as_any()
+                .downcast_ref::<arrow_array::TimestampMillisecondArray>()
+                .unwrap()
+                .value(i),
+        )),
+        other => Err(DataFusionError::Execution(format!(
+            "expected Int64/TIMESTAMP column, got {other:?}"
+        ))),
+    }
 }
 
 fn scalar_to_i64(sv: &ScalarValue) -> DfResult<Option<i64>> {
