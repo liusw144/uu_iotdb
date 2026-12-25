@@ -5,14 +5,19 @@
 
 use std::sync::Arc;
 
-use iotdb_common::TSStatusCode;
+use bytes::{BufMut, BytesMut};
+use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
+use iotdb_thrift::client::TsInsertTabletReq;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 
+use crate::auth::TablePrivilege;
+use crate::catalog::normalize_ident;
 use crate::cluster::execute_tree_insert_tablet_local;
 use crate::executor::execute_statement_with_auth;
 use crate::rpc::ClientRpcServer;
@@ -20,12 +25,17 @@ use crate::session::{ClientSession, SqlDialect};
 use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::execute_tree_ddl_or_insert_sql;
 use crate::tsblock::TsBlock;
+use crate::write::handle_insert_tablet_rpc;
 
 #[derive(Debug, Deserialize)]
 struct SqlReq {
     sql: String,
     #[serde(default)]
     database: Option<String>,
+    #[serde(default)]
+    time_zone: Option<String>,
+    #[serde(default)]
+    time_format: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +47,48 @@ struct TreeInsertTabletJson {
     values: Vec<Vec<Value>>,
     #[serde(default)]
     is_aligned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TableInsertTabletJson {
+    database: String,
+    table: String,
+    timestamps: Vec<i64>,
+    column_names: Vec<String>,
+    #[serde(default, alias = "column_catogories")]
+    column_categories: Vec<String>,
+    data_types: Vec<String>,
+    values: Vec<Vec<Value>>,
+    #[serde(default)]
+    time_zone: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GrafanaQueryReq {
+    #[serde(default)]
+    sql: Option<String>,
+    #[serde(default)]
+    expression: Vec<String>,
+    #[serde(default)]
+    prefix_path: Vec<String>,
+    #[serde(default)]
+    condition: Option<String>,
+    #[serde(default)]
+    control: Option<String>,
+    #[serde(default)]
+    start_time: Option<i64>,
+    #[serde(default)]
+    end_time: Option<i64>,
+    #[serde(default)]
+    time_zone: Option<String>,
+    #[serde(default)]
+    time_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GrafanaVariablesReq {
+    #[serde(default)]
+    sql: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,6 +197,7 @@ impl RestServer {
             let mut content_len = 0usize;
             let mut is_chunked = false;
             let mut auth_header: Option<String> = None;
+            let mut tz_header: Option<String> = None;
             let mut client_wants_close = http_ver.eq_ignore_ascii_case("HTTP/1.0");
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
@@ -157,6 +210,10 @@ impl RestServer {
                         is_chunked = true;
                     } else if k.eq_ignore_ascii_case("authorization") {
                         auth_header = Some(val.to_string());
+                    } else if k.eq_ignore_ascii_case("time-zone")
+                        || k.eq_ignore_ascii_case("x-time-zone")
+                    {
+                        tz_header = Some(val.to_string());
                     } else if k.eq_ignore_ascii_case("connection") {
                         if val.eq_ignore_ascii_case("close") {
                             client_wants_close = true;
@@ -206,7 +263,13 @@ impl RestServer {
             raw.drain(..consumed_bytes);
 
             let (status_code, status_text, resp_json) = self
-                .dispatch(&method, &path, auth_header.as_deref(), &body_vec)
+                .dispatch(
+                    &method,
+                    &path,
+                    auth_header.as_deref(),
+                    tz_header.as_deref(),
+                    &body_vec,
+                )
                 .await;
             let resp_body = serde_json::to_vec(&resp_json)?;
             let conn_hdr = if client_wants_close {
@@ -233,13 +296,18 @@ impl RestServer {
     async fn dispatch(
         &self,
         method: &str,
-        path: &str,
+        raw_path: &str,
         auth_header: Option<&str>,
+        tz_header: Option<&str>,
         body: &[u8],
     ) -> (u16, &'static str, Value) {
         self.server
             .rest_requests_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (path, query_str) = match raw_path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (raw_path, None),
+        };
         if method == "GET" && path == "/ping" {
             return (
                 200,
@@ -293,7 +361,7 @@ impl RestServer {
                 r
             }
             ("POST", "/rest/v1/query") | ("POST", "/rest/v2/query") => {
-                let r = self.handle_tree_query(&username, body).await;
+                let r = self.handle_tree_query(&username, tz_header, body).await;
                 self.server.query_latency.observe(t0.elapsed());
                 r
             }
@@ -302,17 +370,51 @@ impl RestServer {
                 self.server.write_latency.observe(t0.elapsed());
                 r
             }
+            ("POST", "/rest/table/v1/insertTablet") => {
+                let r = self
+                    .handle_table_insert_tablet(&username, tz_header, body)
+                    .await;
+                self.server.write_latency.observe(t0.elapsed());
+                r
+            }
             ("POST", "/rest/table/v1/nonQuery") => {
                 let r = self
-                    .handle_table_sql(&username, &password, body, false)
+                    .handle_table_sql(&username, &password, tz_header, body, false)
                     .await;
                 self.server.write_latency.observe(t0.elapsed());
                 r
             }
             ("POST", "/rest/table/v1/query") => {
                 let r = self
-                    .handle_table_sql(&username, &password, body, true)
+                    .handle_table_sql(&username, &password, tz_header, body, true)
                     .await;
+                self.server.query_latency.observe(t0.elapsed());
+                r
+            }
+            ("GET", "/grafana/v2/login") | ("GET", "/rest/v2/grafana/login") => (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    message: "SUCCESS_STATUS".to_string(),
+                }),
+            ),
+            ("GET", "/rest/v2/grafana/variables")
+            | ("POST", "/rest/v2/grafana/variables")
+            | ("POST", "/grafana/v2/variable") => {
+                let r = self
+                    .handle_grafana_variables(&username, tz_header, query_str, body)
+                    .await;
+                self.server.query_latency.observe(t0.elapsed());
+                r
+            }
+            ("POST", "/rest/v2/grafana/query") | ("POST", "/grafana/v2/query/expression") => {
+                let r = self.handle_grafana_query(&username, tz_header, body).await;
+                self.server.query_latency.observe(t0.elapsed());
+                r
+            }
+            ("POST", "/grafana/v2/node") => {
+                let r = self.handle_grafana_node(body);
                 self.server.query_latency.observe(t0.elapsed());
                 r
             }
@@ -371,7 +473,12 @@ impl RestServer {
         }
     }
 
-    async fn handle_tree_query(&self, username: &str, body: &[u8]) -> (u16, &'static str, Value) {
+    async fn handle_tree_query(
+        &self,
+        username: &str,
+        tz_header: Option<&str>,
+        body: &[u8],
+    ) -> (u16, &'static str, Value) {
         let req: SqlReq = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => {
@@ -385,30 +492,65 @@ impl RestServer {
                 );
             }
         };
+        let (zone_id, offset_secs) = match resolve_timezone(req.time_zone.as_deref(), tz_header) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    }),
+                );
+            }
+        };
+        let iso_time = req.time_format.as_deref().is_some_and(|f| {
+            f.eq_ignore_ascii_case("iso8601") || f.eq_ignore_ascii_case("rfc3339")
+        });
+        self.execute_tree_query_sql(username, &req.sql, &zone_id, offset_secs, iso_time)
+            .await
+    }
+
+    async fn execute_tree_query_sql(
+        &self,
+        username: &str,
+        sql: &str,
+        zone_id: &str,
+        offset_secs: i32,
+        iso_time: bool,
+    ) -> (u16, &'static str, Value) {
         let cluster_rt = self.server.cluster.read().clone();
         if let Some(rt) = cluster_rt {
-            let r = rt
-                .execute_tree_query(&self.server, &req.sql, username)
-                .await;
-            return Self::render_tree_frames_resp(
-                r.code,
-                &r.message,
-                r.columns,
-                r.ignore_time_stamp,
-                r.tsblock_frames,
-            );
+            if !sql
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .eq_ignore_ascii_case("SHOW TIMEZONE")
+            {
+                let r = rt.execute_tree_query(&self.server, sql, username).await;
+                return Self::render_tree_frames_resp(
+                    r.code,
+                    &r.message,
+                    r.columns,
+                    r.ignore_time_stamp,
+                    r.tsblock_frames,
+                    offset_secs,
+                    iso_time,
+                );
+            }
         }
 
         let sess = ClientSession {
             session_id: 0,
             username: username.to_string(),
-            zone_id: "UTC".to_string(),
+            zone_id: zone_id.to_string(),
             database: None,
             sql_dialect: SqlDialect::Tree,
             statement_ids: Default::default(),
         };
         let resp = execute_tree_statement(
-            &req.sql,
+            sql,
             &sess,
             &self.server.auth,
             &self.server.tree_schema,
@@ -439,6 +581,8 @@ impl RestServer {
             cols,
             resp.ignore_time_stamp.unwrap_or(false),
             frames,
+            offset_secs,
+            iso_time,
         )
     }
 
@@ -448,6 +592,8 @@ impl RestServer {
         expressions: Vec<String>,
         ignore_time_stamp: bool,
         frames: Vec<Vec<u8>>,
+        offset_secs: i32,
+        iso_time: bool,
     ) -> (u16, &'static str, Value) {
         if code != TSStatusCode::SuccessStatus.code() {
             return (
@@ -473,12 +619,22 @@ impl RestServer {
                 }
             }
         }
+        let ts_json = if iso_time {
+            Value::Array(
+                timestamps
+                    .iter()
+                    .map(|&t| Value::String(format_epoch_ms_iso8601(t, offset_secs)))
+                    .collect(),
+            )
+        } else {
+            json!(timestamps)
+        };
         (
             200,
             "OK",
             json!({
                 "expressions": expressions,
-                "timestamps": timestamps,
+                "timestamps": ts_json,
                 "values": values,
             }),
         )
@@ -544,10 +700,316 @@ impl RestServer {
         }
     }
 
+    async fn handle_table_insert_tablet(
+        &self,
+        username: &str,
+        tz_header: Option<&str>,
+        body: &[u8],
+    ) -> (u16, &'static str, Value) {
+        let req: TableInsertTabletJson = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: TSStatusCode::IllegalParameter.code(),
+                        message: format!("invalid JSON: {e}"),
+                    }),
+                );
+            }
+        };
+        let (zone_id, _) = match resolve_timezone(req.time_zone.as_deref(), tz_header) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    }),
+                );
+            }
+        };
+        let db_norm = normalize_ident(&req.database);
+        let tbl_norm = normalize_ident(&req.table);
+        if let Err(e) = self.server.auth.check_table_privilege(
+            username,
+            &db_norm,
+            Some(&tbl_norm),
+            TablePrivilege::Insert,
+        ) {
+            self.server.audit.record(
+                username,
+                "TABLE_AUTH_DENIED",
+                &format!("REST insertTablet {db_norm}.{tbl_norm}"),
+                e.status_code(),
+            );
+            return (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: e.status_code().code(),
+                    message: e.to_string(),
+                }),
+            );
+        }
+
+        let thrift_req = match build_table_thrift_tablet_req(&req) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    200,
+                    "OK",
+                    json!(ExecutionStatusResp {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    }),
+                );
+            }
+        };
+        let sess = ClientSession {
+            session_id: 0,
+            username: username.to_string(),
+            zone_id,
+            database: Some(db_norm),
+            sql_dialect: SqlDialect::Table,
+            statement_ids: Default::default(),
+        };
+        let cluster_rt = self.server.cluster.read().clone();
+        let res = match cluster_rt {
+            Some(rt) => {
+                rt.execute_thrift_insert_tablet(&self.server, &thrift_req, &sess)
+                    .await
+            }
+            None => handle_insert_tablet_rpc(
+                &thrift_req,
+                &sess,
+                &self.server.catalog,
+                &self.server.storage,
+            ),
+        };
+        match res {
+            Ok(()) => (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
+                }),
+            ),
+            Err(e) => (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: e.status_code().code(),
+                    message: e.to_string(),
+                }),
+            ),
+        }
+    }
+
+    async fn handle_grafana_variables(
+        &self,
+        username: &str,
+        tz_header: Option<&str>,
+        query_str: Option<&str>,
+        body: &[u8],
+    ) -> (u16, &'static str, Value) {
+        let sql_from_body = if !body.is_empty() {
+            serde_json::from_slice::<GrafanaVariablesReq>(body)
+                .ok()
+                .and_then(|r| r.sql)
+        } else {
+            None
+        };
+        let sql_from_qs = query_str.and_then(|qs| {
+            qs.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k.eq_ignore_ascii_case("sql") {
+                    Some(percent_decode(v))
+                } else {
+                    None
+                }
+            })
+        });
+        let sql = sql_from_body
+            .or(sql_from_qs)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "SHOW DATABASES".to_string());
+
+        let (zone_id, offset_secs) = match resolve_timezone(None, tz_header) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    }),
+                );
+            }
+        };
+        let (st, text, val) = self
+            .execute_tree_query_sql(username, &sql, &zone_id, offset_secs, false)
+            .await;
+        if val.get("code").is_some() {
+            return (st, text, val);
+        }
+        let mut vars: Vec<Value> = Vec::new();
+        if let Some(first_col) = val
+            .get("values")
+            .and_then(|v| v.as_array())
+            .and_then(|cols| cols.first())
+            .and_then(|c| c.as_array())
+        {
+            for item in first_col {
+                if !item.is_null() {
+                    vars.push(item.clone());
+                }
+            }
+        }
+        (200, "OK", Value::Array(vars))
+    }
+
+    async fn handle_grafana_query(
+        &self,
+        username: &str,
+        tz_header: Option<&str>,
+        body: &[u8],
+    ) -> (u16, &'static str, Value) {
+        let req: GrafanaQueryReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: TSStatusCode::IllegalParameter.code(),
+                        message: format!("invalid JSON: {e}"),
+                    }),
+                );
+            }
+        };
+        let (zone_id, offset_secs) = match resolve_timezone(req.time_zone.as_deref(), tz_header) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    }),
+                );
+            }
+        };
+        let iso_time = req.time_format.as_deref().is_some_and(|f| {
+            f.eq_ignore_ascii_case("iso8601") || f.eq_ignore_ascii_case("rfc3339")
+        });
+
+        let sql = if let Some(raw_sql) = req.sql.filter(|s| !s.trim().is_empty()) {
+            raw_sql
+        } else {
+            if req.expression.is_empty() || req.prefix_path.is_empty() {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: TSStatusCode::IllegalParameter.code(),
+                        message:
+                            "Grafana query requires either 'sql' or 'expression' + 'prefix_path'"
+                                .to_string(),
+                    }),
+                );
+            }
+            let exprs = req.expression.join(", ");
+            let froms = req.prefix_path.join(", ");
+            let mut where_parts = Vec::new();
+            if let Some(st) = req.start_time {
+                where_parts.push(format!("time >= {st}"));
+            }
+            if let Some(et) = req.end_time {
+                where_parts.push(format!("time <= {et}"));
+            }
+            if let Some(cond) = req
+                .condition
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                where_parts.push(format!("({cond})"));
+            }
+            let mut s = format!("SELECT {exprs} FROM {froms}");
+            if !where_parts.is_empty() {
+                s.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
+            }
+            if let Some(ctrl) = req
+                .control
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                s.push(' ');
+                s.push_str(ctrl);
+            }
+            s
+        };
+
+        self.execute_tree_query_sql(username, &sql, &zone_id, offset_secs, iso_time)
+            .await
+    }
+
+    fn handle_grafana_node(&self, body: &[u8]) -> (u16, &'static str, Value) {
+        let segs: Vec<String> = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: TSStatusCode::IllegalParameter.code(),
+                        message: format!("invalid JSON array of path segments: {e}"),
+                    }),
+                );
+            }
+        };
+        let prefix = if segs.is_empty() {
+            "root".to_string()
+        } else {
+            segs.join(".")
+        };
+        let pat_str = format!("{prefix}.*");
+        let Ok(pat) = PartialPath::parse(&pat_str) else {
+            return (200, "OK", json!([]));
+        };
+        let mut children = std::collections::BTreeSet::new();
+        let depth = prefix.split('.').count();
+        for ts in self
+            .server
+            .tree_schema
+            .show_timeseries(
+                &PartialPath::parse(&format!("{prefix}.**")).unwrap_or(pat),
+                false,
+                None,
+            )
+            .unwrap_or_default()
+        {
+            if let Some(node) = ts.full_path.split('.').nth(depth) {
+                children.insert(node.to_string());
+            }
+        }
+        let arr: Vec<Value> = children.into_iter().map(Value::String).collect();
+        (200, "OK", Value::Array(arr))
+    }
+
     async fn handle_table_sql(
         &self,
         username: &str,
         password: &str,
+        tz_header: Option<&str>,
         body: &[u8],
         is_query: bool,
     ) -> (u16, &'static str, Value) {
@@ -564,22 +1026,65 @@ impl RestServer {
                 );
             }
         };
+        let (zone_id, offset_secs) = match resolve_timezone(req.time_zone.as_deref(), tz_header) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!(ExecutionStatusResp {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    }),
+                );
+            }
+        };
+        let iso_time = req.time_format.as_deref().is_some_and(|f| {
+            f.eq_ignore_ascii_case("iso8601") || f.eq_ignore_ascii_case("rfc3339")
+        });
         let _ = password;
         let cluster_rt = self.server.cluster.read().clone();
         let resp = if let Some(rt) = cluster_rt {
-            rt.execute_table_sql(
-                &self.server,
-                &req.sql,
-                username,
-                req.database.clone(),
-                None,
-                1,
-            )
-            .await
+            if req
+                .sql
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .eq_ignore_ascii_case("SHOW TIMEZONE")
+            {
+                let session_id = self.server.sessions.create_authenticated_session(
+                    username,
+                    &zone_id,
+                    SqlDialect::Table,
+                    req.database.clone(),
+                );
+                let r = execute_statement_with_auth(
+                    &req.sql,
+                    session_id,
+                    1,
+                    &self.server.sessions,
+                    &self.server.catalog,
+                    &self.server.storage,
+                    Some(&self.server.auth),
+                    Some(&self.server.audit),
+                );
+                let _ = self.server.sessions.close_session(session_id);
+                r
+            } else {
+                rt.execute_table_sql(
+                    &self.server,
+                    &req.sql,
+                    username,
+                    req.database.clone(),
+                    None,
+                    1,
+                )
+                .await
+            }
         } else {
             let session_id = self.server.sessions.create_authenticated_session(
                 username,
-                "UTC",
+                &zone_id,
                 SqlDialect::Table,
                 req.database.clone(),
             );
@@ -647,7 +1152,17 @@ impl RestServer {
                     for r in 0..blk.position_count() {
                         let mut row = Vec::with_capacity(blk.columns.len());
                         for c in &blk.columns {
-                            row.push(opt_ts_value_to_json(&c.values[r]));
+                            let val = if iso_time && c.data_type == TSDataType::Timestamp {
+                                match c.values[r] {
+                                    Some(TsValue::Timestamp(ms) | TsValue::Int64(ms)) => {
+                                        Value::String(format_epoch_ms_iso8601(ms, offset_secs))
+                                    }
+                                    _ => opt_ts_value_to_json(&c.values[r]),
+                                }
+                            } else {
+                                opt_ts_value_to_json(&c.values[r])
+                            };
+                            row.push(val);
                         }
                         dataset.push(row);
                     }
@@ -745,4 +1260,354 @@ fn try_decode_chunked(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
         out.extend_from_slice(&buf[pos..pos + chunk_len]);
         pos += chunk_len + 2;
     }
+}
+
+fn resolve_timezone(body_tz: Option<&str>, header_tz: Option<&str>) -> Result<(String, i32)> {
+    let raw = body_tz
+        .or(header_tz)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("UTC");
+    let offset = parse_timezone_offset_secs(raw).ok_or_else(|| {
+        IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            format!("invalid time_zone '{raw}'"),
+        )
+    })?;
+    Ok((raw.to_string(), offset))
+}
+
+fn parse_timezone_offset_secs(tz: &str) -> Option<i32> {
+    let s = tz.trim();
+    if s.eq_ignore_ascii_case("UTC") || s.eq_ignore_ascii_case("GMT") || s.eq_ignore_ascii_case("Z")
+    {
+        return Some(0);
+    }
+    if let Some(rest) = s
+        .strip_prefix("UTC")
+        .or_else(|| s.strip_prefix("GMT"))
+        .or_else(|| s.strip_prefix("utc"))
+        .or_else(|| s.strip_prefix("gmt"))
+    {
+        return parse_timezone_offset_secs(rest);
+    }
+    if s.starts_with('+') || s.starts_with('-') {
+        let sign = if s.starts_with('-') { -1 } else { 1 };
+        let body = &s[1..];
+        let (h, m) = if let Some((hs, ms)) = body.split_once(':') {
+            (hs.parse::<i32>().ok()?, ms.parse::<i32>().ok()?)
+        } else if body.len() == 4 {
+            (
+                body[..2].parse::<i32>().ok()?,
+                body[2..].parse::<i32>().ok()?,
+            )
+        } else if body.len() == 1 || body.len() == 2 {
+            (body.parse::<i32>().ok()?, 0)
+        } else {
+            return None;
+        };
+        if (0..=18).contains(&h) && (0..=59).contains(&m) {
+            return Some(sign * (h * 3600 + m * 60));
+        }
+        return None;
+    }
+    match s {
+        "Asia/Shanghai" | "Asia/Taipei" | "Asia/Hong_Kong" | "Asia/Singapore"
+        | "Asia/Chongqing" | "PRC" => Some(8 * 3600),
+        "Asia/Tokyo" | "Asia/Seoul" => Some(9 * 3600),
+        "Asia/Kolkata" | "Asia/Calcutta" => Some(5 * 3600 + 30 * 60),
+        "Asia/Bangkok" | "Asia/Jakarta" => Some(7 * 3600),
+        "Europe/London" => Some(0),
+        "Europe/Berlin" | "Europe/Paris" | "Europe/Amsterdam" | "Europe/Zurich" => Some(3600),
+        "Europe/Moscow" => Some(3 * 3600),
+        "America/New_York" => Some(-5 * 3600),
+        "America/Chicago" => Some(-6 * 3600),
+        "America/Denver" => Some(-7 * 3600),
+        "America/Los_Angeles" => Some(-8 * 3600),
+        "Australia/Sydney" => Some(10 * 3600),
+        _ => None,
+    }
+}
+
+/// Formats `epoch_ms` in ISO-8601 with the given UTC offset (e.g. `1970-01-01T08:00:01.000+08:00`).
+fn format_epoch_ms_iso8601(epoch_ms: i64, offset_secs: i32) -> String {
+    let shifted_ms = epoch_ms.saturating_add((offset_secs as i64) * 1000);
+    let secs = shifted_ms.div_euclid(1000);
+    let millis = shifted_ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    if offset_secs == 0 {
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    } else {
+        let sign = if offset_secs < 0 { '-' } else { '+' };
+        let abs = offset_secs.unsigned_abs();
+        let oh = abs / 3600;
+        let om = (abs % 3600) / 60;
+        format!(
+            "{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}{sign}{oh:02}:{om:02}"
+        )
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_rest_data_type(name: &str) -> Result<TSDataType> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "BOOLEAN" => Ok(TSDataType::Boolean),
+        "INT32" => Ok(TSDataType::Int32),
+        "INT64" => Ok(TSDataType::Int64),
+        "FLOAT" => Ok(TSDataType::Float),
+        "DOUBLE" => Ok(TSDataType::Double),
+        "TEXT" => Ok(TSDataType::Text),
+        "STRING" => Ok(TSDataType::String),
+        "BLOB" => Ok(TSDataType::Blob),
+        "TIMESTAMP" => Ok(TSDataType::Timestamp),
+        "DATE" => Ok(TSDataType::Date),
+        other => Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            format!("unsupported data_type '{other}' in table insertTablet"),
+        )),
+    }
+}
+
+fn parse_table_column_category(name: &str) -> Result<i8> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "TAG" | "ID" => Ok(0),
+        "FIELD" | "MEASUREMENT" => Ok(1),
+        "ATTRIBUTE" => Ok(2),
+        "TIME" => Ok(3),
+        other => Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            format!("unsupported column_category '{other}' in table insertTablet"),
+        )),
+    }
+}
+
+/// Converts a Table REST v1 row-major `TableInsertTabletJson` into a Thrift `TsInsertTabletReq`
+/// (`write_to_table = Some(true)`) so standalone and clustered execution share one exact write path.
+fn build_table_thrift_tablet_req(req: &TableInsertTabletJson) -> Result<TsInsertTabletReq> {
+    let row_count = req.timestamps.len();
+    let col_count = req.column_names.len();
+    if req.data_types.len() != col_count {
+        return Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            format!(
+                "table insertTablet column_names len ({col_count}) != data_types len ({})",
+                req.data_types.len()
+            ),
+        ));
+    }
+    if !req.column_categories.is_empty() && req.column_categories.len() != col_count {
+        return Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            format!(
+                "table insertTablet column_names len ({col_count}) != column_categories len ({})",
+                req.column_categories.len()
+            ),
+        ));
+    }
+    if req.values.len() != row_count {
+        return Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            format!(
+                "table insertTablet values row count ({}) != timestamps len ({row_count})",
+                req.values.len()
+            ),
+        ));
+    }
+    for (r, row) in req.values.iter().enumerate() {
+        if row.len() != col_count {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!(
+                    "table insertTablet values[{r}] len ({}) != column_names len ({col_count})",
+                    row.len()
+                ),
+            ));
+        }
+    }
+
+    let mut dts = Vec::with_capacity(col_count);
+    let mut type_codes = Vec::with_capacity(col_count);
+    for dt_name in &req.data_types {
+        let dt = parse_rest_data_type(dt_name)?;
+        type_codes.push(dt.serialize() as i32);
+        dts.push(dt);
+    }
+
+    let cats = if req.column_categories.is_empty() {
+        None
+    } else {
+        let mut c = Vec::with_capacity(col_count);
+        for cat in &req.column_categories {
+            c.push(parse_table_column_category(cat)?);
+        }
+        Some(c)
+    };
+
+    let mut ts_buf = BytesMut::with_capacity(row_count * 8);
+    for &ts in &req.timestamps {
+        ts_buf.put_i64(ts);
+    }
+
+    let bitmap_len = row_count.div_ceil(8);
+    let mut val_buf = BytesMut::with_capacity(row_count * col_count * 8);
+    let mut null_bitmaps: Vec<(bool, Vec<u8>)> = Vec::with_capacity(col_count);
+
+    for (c, &dt) in dts.iter().enumerate() {
+        let mut has_null = false;
+        let mut bm = vec![0u8; bitmap_len];
+        for r in 0..row_count {
+            let cell = &req.values[r][c];
+            if cell.is_null() {
+                has_null = true;
+                bm[r / 8] |= 1u8 << (r % 8);
+                match dt {
+                    TSDataType::Boolean => val_buf.put_u8(0),
+                    TSDataType::Int32 | TSDataType::Date => val_buf.put_i32(0),
+                    TSDataType::Float => val_buf.put_f32(0.0),
+                    TSDataType::Int64 | TSDataType::Timestamp => val_buf.put_i64(0),
+                    TSDataType::Double => val_buf.put_f64(0.0),
+                    TSDataType::Text | TSDataType::String | TSDataType::Blob => val_buf.put_i32(0),
+                    _ => {}
+                }
+                continue;
+            }
+            match dt {
+                TSDataType::Boolean => {
+                    let b = cell
+                        .as_bool()
+                        .or_else(|| cell.as_i64().map(|n| n != 0))
+                        .or_else(|| {
+                            cell.as_str()
+                                .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+                        })
+                        .ok_or_else(|| {
+                            IoTDBError::status(
+                                TSStatusCode::IllegalParameter,
+                                format!("invalid BOOLEAN value {cell} at row {r} col {c}"),
+                            )
+                        })?;
+                    val_buf.put_u8(u8::from(b));
+                }
+                TSDataType::Int32 | TSDataType::Date => {
+                    let v = cell
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            IoTDBError::status(
+                                TSStatusCode::IllegalParameter,
+                                format!("invalid INT32 value {cell} at row {r} col {c}"),
+                            )
+                        })?;
+                    val_buf.put_i32(v);
+                }
+                TSDataType::Int64 | TSDataType::Timestamp => {
+                    let v = cell.as_i64().ok_or_else(|| {
+                        IoTDBError::status(
+                            TSStatusCode::IllegalParameter,
+                            format!("invalid INT64 value {cell} at row {r} col {c}"),
+                        )
+                    })?;
+                    val_buf.put_i64(v);
+                }
+                TSDataType::Float => {
+                    let v = cell.as_f64().ok_or_else(|| {
+                        IoTDBError::status(
+                            TSStatusCode::IllegalParameter,
+                            format!("invalid FLOAT value {cell} at row {r} col {c}"),
+                        )
+                    })? as f32;
+                    val_buf.put_f32(v);
+                }
+                TSDataType::Double => {
+                    let v = cell.as_f64().ok_or_else(|| {
+                        IoTDBError::status(
+                            TSStatusCode::IllegalParameter,
+                            format!("invalid DOUBLE value {cell} at row {r} col {c}"),
+                        )
+                    })?;
+                    val_buf.put_f64(v);
+                }
+                TSDataType::Text | TSDataType::String | TSDataType::Blob => {
+                    let s = match cell {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    val_buf.put_i32(s.len() as i32);
+                    val_buf.put_slice(s.as_bytes());
+                }
+                other => {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::UnsupportedOperation,
+                        format!("unsupported table insertTablet data type {other:?}"),
+                    ));
+                }
+            }
+        }
+        null_bitmaps.push((has_null, bm));
+    }
+
+    if null_bitmaps.iter().any(|(h, _)| *h) {
+        for (has_null, bm) in null_bitmaps {
+            val_buf.put_u8(u8::from(has_null));
+            if has_null {
+                val_buf.put_slice(&bm);
+            }
+        }
+    }
+
+    Ok(TsInsertTabletReq {
+        session_id: 0,
+        prefix_path: format!("{}.{}", req.database, req.table).into(),
+        measurements: req.column_names.iter().cloned().map(Into::into).collect(),
+        values: val_buf.freeze(),
+        timestamps: ts_buf.freeze(),
+        types: type_codes,
+        size: row_count as i32,
+        is_aligned: None,
+        write_to_table: Some(true),
+        column_categories: cats,
+        ..Default::default()
+    })
 }

@@ -28,7 +28,7 @@
 
 | 里程碑 | 主题 | 优先级 | 核心价值 | 进度 |
 |---|---|---|---|---|
-| **M1** | 生产核心短板补齐（集群全协议路由、表 RBAC、Session 直调 RPC、`PreparedStatement`） | **P0** | 消除存量 Java/Python 客户端接入与权限/路由盲区 | `4 / 5` |
+| **M1** | 生产核心短板补齐（集群全协议路由、表 RBAC、Session 直调 RPC、`PreparedStatement`） | **P0** | 消除存量 Java/Python 客户端接入与权限/路由盲区 | `5 / 5` ✅ |
 | **M2** | 分布式存储与集群高可用深化（DataRegion 持久化共识、在线迁移搬迁、分布式 DDL/聚合、IPv6） | **P0** | 从“提示移交集群”升级为“强持久化生产集群” | `0 / 4` |
 | **M3** | IoTDB 2.0.12 高级 SQL、时序函数、TVF 与运维语法 | **P1** | 对齐 2.0.12 分析能力（FFT/M4/`read_tsfile`/`ASOF JOIN`/速率函数/模板与视图） | `0 / 5` |
 | **M4** | AINode 全链路打通与官方 Python 实机联调 | **P1** | 原生支持时序大模型与统计预测（含零依赖纯 Rust 兜底） | `0 / 4` |
@@ -107,7 +107,7 @@
 - **验收标准**：
   - 新增 `rust/crates/iotdb-datanode/tests/prepared_statement_tests.rs`：覆盖位置参数 `?` 绑定、恶意注入载荷拒绝破坏语义、Thrift & SQL 双路径及会话关闭释放。
 
-#### - [ ] **M1.5 补齐 REST 表模型 `insertTablet`、客户端时区设置（2.0.12）与 Grafana 适配**
+#### - [x] **M1.5 补齐 REST 表模型 `insertTablet`、客户端时区设置（2.0.12）与 Grafana 适配**
 - **上游参考**：
   - `external-service-impl/rest/src/main/java/org/apache/iotdb/rest/protocol/v2/impl/RestApiServiceImpl.java`
   - `external-service-impl/rest/src/main/java/org/apache/iotdb/rest/protocol/table/v1/`

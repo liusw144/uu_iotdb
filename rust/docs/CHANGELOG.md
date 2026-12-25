@@ -4,6 +4,11 @@ All notable changes to **UU-IoTDB** are documented in this file.
 
 ## [Unreleased]
 
+### Table REST `insertTablet`, Client TimeZone & Grafana v2 Endpoints (M1.5)
+- **Table REST v1 `POST /rest/table/v1/insertTablet` (`iotdb-datanode`)**: Added row-major Table `insertTablet` endpoint supporting both `column_categories` and legacy `column_catogories`, null bitmaps, `TablePrivilege::Insert` RBAC enforcement + audit logging, and transparent cluster routing via `ClusterRuntime::execute_thrift_insert_tablet`.
+- **REST Client `time_zone` Propagation & ISO-8601 Formatting (`iotdb-datanode`, `iotdb-sql`)**: Added `time_zone` body field and `Time-Zone` / `X-Time-Zone` HTTP header parsing with offset/IANA validation, propagation into `ClientSession.zone_id`, `SHOW TIMEZONE` support across Tree and Table SQL, and `time_format: "iso8601"` timestamp formatting.
+- **Grafana v2 REST Adapter (`iotdb-datanode`)**: Added `GET /grafana/v2/login` (`/rest/v2/grafana/login`), `GET/POST /rest/v2/grafana/variables` (`/grafana/v2/variable`), `POST /rest/v2/grafana/query` (`/grafana/v2/query/expression`), and `POST /grafana/v2/node`. Verified in `rest_service_tests.rs`.
+
 ### Server-Side `PreparedStatement` & Anti-SQL-Injection Binding (M1.4)
 - **PreparedStatement SQL Grammar & AST (`iotdb-sql`)**: Added structured `Statement::Prepare`, `Statement::ExecutePrepared`, `Statement::ExecuteImmediate`, `Statement::DeallocatePrepare`, and typed `PreparedLiteral` parsing (`PREPARE <name> FROM <sql>`, `EXECUTE <name> [USING ...]`, `EXECUTE IMMEDIATE '<sql>' [USING ...]`, `DEALLOCATE PREPARE <name>`).
 - **AST-Level Safe Parameter Binding, Binary Codec & Thrift RPCs (`iotdb-datanode`)**: Added `prepared.rs` (`prepare_sql_template`, `bind_prepared_sql` replacing `?` `Value::Placeholder` AST nodes with typed/escaped AST literals without raw string interpolation, plus Java `PreparedParameterSerde`-compatible `encode_prepared_parameters`/`decode_prepared_parameters`), session-scoped storage in `SessionManager` with `MAX_PREPARED_STATEMENTS_PER_SESSION = 256` quota and automatic `closeSession` cleanup, and wired `prepareStatement` / `executePreparedStatement` / `deallocatePreparedStatement` across Thrift Binary/Compact, SQL executor (preserving RBAC), and `ClusterRuntime`. Verified in `prepared_statement_tests.rs`.

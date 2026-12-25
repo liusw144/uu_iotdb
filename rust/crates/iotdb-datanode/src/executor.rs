@@ -834,6 +834,12 @@ fn exec_ast(
                 is_table,
             )
         }
+        Statement::IoTDBAdmin { ref kind, .. } if kind == "SHOW_TIMEZONE" => build_query_resp(
+            statement_id,
+            is_table,
+            vec![("CurrentTimeZone", TSDataType::String)],
+            vec![vec![Some(string_val(&session.zone_id))]],
+        ),
         Statement::IoTDBAdmin { ref kind, .. } if kind == "IOTDB_QUERY_EXT" => {
             let trimmed = raw_sql
                 .trim_start_matches('\u{feff}')

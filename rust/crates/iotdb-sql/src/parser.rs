@@ -1483,6 +1483,7 @@ fn parse_with_sqlparser_or_iotdb_admin(tokens: &[Token], raw: &str) -> Result<St
                 | "VIEWS"
                 | "TIMESERIES"
                 | "SCHEMA"
+                | "TIMEZONE"
         ) | ("GRANT" | "REVOKE" | "LIST", _)
             | (
                 "SET" | "UNSET",

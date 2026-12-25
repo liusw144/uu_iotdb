@@ -63,6 +63,14 @@ fn execute_tree_statement_inner(
 
     // Upstream #19522: `SHOW CREATE DATABASE <db>` and `SHOW CREATE TIMESERIES <path>`.
     let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.eq_ignore_ascii_case("SHOW TIMEZONE") {
+        let cols = vec![(
+            "CurrentTimeZone",
+            TSDataType::Text,
+            vec![Some(TsValue::Text(Binary::from_str_utf8(&session.zone_id)))],
+        )];
+        return build_dataset_resp(cols, true);
+    }
     if let Some(resp) = try_execute_show_create(trimmed, user, auth, schema)? {
         return Ok(resp);
     }
