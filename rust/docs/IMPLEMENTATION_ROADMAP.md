@@ -28,7 +28,7 @@
 
 | 里程碑 | 主题 | 优先级 | 核心价值 | 进度 |
 |---|---|---|---|---|
-| **M1** | 生产核心短板补齐（集群全协议路由、表 RBAC、Session 直调 RPC、`PreparedStatement`） | **P0** | 消除存量 Java/Python 客户端接入与权限/路由盲区 | `2 / 5` |
+| **M1** | 生产核心短板补齐（集群全协议路由、表 RBAC、Session 直调 RPC、`PreparedStatement`） | **P0** | 消除存量 Java/Python 客户端接入与权限/路由盲区 | `3 / 5` |
 | **M2** | 分布式存储与集群高可用深化（DataRegion 持久化共识、在线迁移搬迁、分布式 DDL/聚合、IPv6） | **P0** | 从“提示移交集群”升级为“强持久化生产集群” | `0 / 4` |
 | **M3** | IoTDB 2.0.12 高级 SQL、时序函数、TVF 与运维语法 | **P1** | 对齐 2.0.12 分析能力（FFT/M4/`read_tsfile`/`ASOF JOIN`/速率函数/模板与视图） | `0 / 5` |
 | **M4** | AINode 全链路打通与官方 Python 实机联调 | **P1** | 原生支持时序大模型与统计预测（含零依赖纯 Rust 兜底） | `0 / 4` |
@@ -75,7 +75,7 @@
 - **验收标准**：
   - 新增 `rust/crates/iotdb-datanode/tests/table_rbac_tests.rs`：普通用户无权建表/查表返回 `NoPermission (803)`；授权特定表 `SELECT` 后仅能查该表不能写/删；撤销权限后立即失效。
 
-#### - [ ] **M1.3 补齐 Thrift `IClientRPCService` 高频直调方法（Java/Python/Go `Session` 全面兼容）**
+#### - [x] **M1.3 补齐 Thrift `IClientRPCService` 高频直调方法（Java/Python/Go `Session` 全面兼容）**
 - **背景差距**：`client.thrift` 共 63 个方法，当前 `rpc.rs` 已实现 20 个，存量官方 `Session` 代码调用原生非 SQL DDL/查询接口会失败。
 - **上游参考**：
   - `iotdb-protocol/thrift-datanode/src/main/thrift/client.thrift`

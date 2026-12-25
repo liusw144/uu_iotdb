@@ -9,18 +9,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use iotdb_common::{TSStatusCode, IOTDB_VERSION};
+use iotdb_common::{PartialPath, TSStatusCode, IOTDB_VERSION};
 use iotdb_query::TreeLastCache;
 use iotdb_schema::SchemaRegion;
 use iotdb_thrift::client::{
-    ServerProperties, TsCloseOperationReq, TsCloseSessionReq, TsExecuteBatchStatementReq,
-    TsExecuteStatementReq, TsExecuteStatementResp, TsFetchMetadataReq, TsFetchMetadataResp,
-    TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp, TsInsertRecordReq,
-    TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
+    ServerProperties, TsAggregationQueryReq, TsBackupConfigurationResp, TsCloseOperationReq,
+    TsCloseSessionReq, TsConnectionInfo, TsConnectionInfoResp, TsConnectionType,
+    TsCreateAlignedTimeseriesReq, TsCreateMultiTimeseriesReq, TsCreateTimeseriesReq,
+    TsDeleteDataReq, TsExecuteBatchStatementReq, TsExecuteStatementReq, TsExecuteStatementResp,
+    TsFastLastDataQueryForOneDeviceReq, TsFastLastDataQueryForOnePrefixPathReq, TsFetchMetadataReq,
+    TsFetchMetadataResp, TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp,
+    TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
     TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
-    TsInsertTabletsReq, TsOpenSessionReq, TsOpenSessionResp, TsProtocolVersion, TsSetTimeZoneReq,
+    TsInsertTabletsReq, TsLastDataQueryReq, TsOpenSessionReq, TsOpenSessionResp, TsProtocolVersion,
+    TsRawDataQueryReq, TsSetTimeZoneReq,
 };
-use iotdb_thrift::common::TsStatus;
+use iotdb_thrift::common::{TAggregationType, TsStatus};
 use iotdb_thrift::pilota::thrift::binary::TBinaryProtocol;
 use iotdb_thrift::pilota::thrift::compact::TCompactOutputProtocol;
 use iotdb_thrift::pilota::thrift::{
@@ -35,21 +39,23 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege};
+use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege, TreePrivilege};
 use crate::catalog::{normalize_ident, Catalog};
 use crate::cluster::{encode_thrift_msg, ClusterRuntime};
 use crate::executor::execute_statement_with_auth;
 use crate::guard::{AuditLogger, DiskWatermarkMonitor, MemoryManager};
 use crate::metrics::LatencyHistogram;
 use crate::query_manager::QueryManager;
-use crate::session::{SessionManager, SqlDialect};
+use crate::session::{ClientSession, SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::{
-    execute_tree_insert_record, execute_tree_insert_records,
-    execute_tree_insert_records_of_one_device, execute_tree_insert_string_record,
-    execute_tree_insert_string_records, execute_tree_insert_string_records_of_one_device,
-    execute_tree_insert_tablet, execute_tree_insert_tablets, TreeWriteConfig,
+    execute_tree_create_aligned_timeseries, execute_tree_create_multi_timeseries,
+    execute_tree_create_timeseries, execute_tree_delete_data, execute_tree_insert_record,
+    execute_tree_insert_records, execute_tree_insert_records_of_one_device,
+    execute_tree_insert_string_record, execute_tree_insert_string_records,
+    execute_tree_insert_string_records_of_one_device, execute_tree_insert_tablet,
+    execute_tree_insert_tablets, TreeWriteConfig,
 };
 use crate::tsblock::{TsBlock, TsColumn};
 use crate::write::handle_insert_tablet_rpc;
@@ -383,6 +389,58 @@ impl ClientRpcServer {
                 self.handle_insert_string_records_of_one_device_async(req)
                     .await,
             ),
+            DecodedRpcCall::SetStorageGroup {
+                session_id,
+                storage_group,
+            } => RpcReply::Status(
+                self.handle_set_storage_group_async(session_id, storage_group)
+                    .await,
+            ),
+            DecodedRpcCall::DeleteStorageGroups {
+                session_id,
+                storage_groups,
+            } => RpcReply::Status(
+                self.handle_delete_storage_groups_async(session_id, storage_groups)
+                    .await,
+            ),
+            DecodedRpcCall::CreateTimeseries(req) => {
+                RpcReply::Status(self.handle_create_timeseries_async(req).await)
+            }
+            DecodedRpcCall::CreateAlignedTimeseries(req) => {
+                RpcReply::Status(self.handle_create_aligned_timeseries_async(req).await)
+            }
+            DecodedRpcCall::CreateMultiTimeseries(req) => {
+                RpcReply::Status(self.handle_create_multi_timeseries_async(req).await)
+            }
+            DecodedRpcCall::DeleteTimeseries { session_id, paths } => {
+                RpcReply::Status(self.handle_delete_timeseries_async(session_id, paths).await)
+            }
+            DecodedRpcCall::DeleteData(req) => RpcReply::Status(self.handle_delete_data(req)),
+            DecodedRpcCall::ExecuteRawDataQuery(req) => RpcReply::ExecuteStatement(Box::new(
+                self.handle_execute_raw_data_query_async(req).await,
+            )),
+            DecodedRpcCall::ExecuteLastDataQuery(req) => RpcReply::ExecuteStatement(Box::new(
+                self.handle_execute_last_data_query_async(req).await,
+            )),
+            DecodedRpcCall::ExecuteFastLastDataQueryForOnePrefixPath(req) => {
+                RpcReply::ExecuteStatement(Box::new(
+                    self.handle_execute_fast_last_prefix_async(req).await,
+                ))
+            }
+            DecodedRpcCall::ExecuteFastLastDataQueryForOneDevice(req) => {
+                RpcReply::ExecuteStatement(Box::new(
+                    self.handle_execute_fast_last_device_async(req).await,
+                ))
+            }
+            DecodedRpcCall::ExecuteAggregationQuery(req) => RpcReply::ExecuteStatement(Box::new(
+                self.handle_execute_aggregation_query_async(req).await,
+            )),
+            DecodedRpcCall::FetchAllConnectionsInfo => {
+                RpcReply::ConnectionInfo(self.handle_fetch_all_connections_info())
+            }
+            DecodedRpcCall::GetBackupConfiguration => {
+                RpcReply::BackupConfiguration(self.handle_get_backup_configuration())
+            }
             DecodedRpcCall::Unknown(name) => {
                 warn!("unimplemented RPC method: {name}");
                 RpcReply::AppException(format!("Unknown or unimplemented method: {name}"))
@@ -1368,6 +1426,517 @@ impl ClientRpcServer {
         }
     }
 
+    async fn handle_set_storage_group_async(
+        &self,
+        session_id: i64,
+        storage_group: String,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not logged in"),
+            );
+        };
+        let pat = match PartialPath::parse(&storage_group) {
+            Ok(p) => p,
+            Err(e) => return err_status(e.status_code(), e.to_string()),
+        };
+        if let Err(e) =
+            self.auth
+                .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteSchema)
+        {
+            return err_status(e.status_code(), e.to_string());
+        }
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            rt.execute_tree_non_query(self, &format!("CREATE DATABASE {storage_group}"))
+                .await
+        } else {
+            self.tree_schema.create_database(&pat, None)
+        };
+        match res {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    async fn handle_delete_storage_groups_async(
+        &self,
+        session_id: i64,
+        storage_groups: Vec<String>,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not logged in"),
+            );
+        };
+        if storage_groups.is_empty() {
+            return ok_status();
+        }
+        for db in &storage_groups {
+            let pat = match PartialPath::parse(db) {
+                Ok(p) => p,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            if let Err(e) =
+                self.auth
+                    .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteSchema)
+            {
+                return err_status(e.status_code(), e.to_string());
+            }
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let sql = format!("DELETE DATABASE {}", storage_groups.join(", "));
+            match rt.execute_tree_non_query(self, &sql).await {
+                Ok(()) => {
+                    for db in &storage_groups {
+                        self.storage.drop_database_region(db);
+                    }
+                    ok_status()
+                }
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            }
+        } else {
+            for db in &storage_groups {
+                let pat = match PartialPath::parse(db) {
+                    Ok(p) => p,
+                    Err(e) => return err_status(e.status_code(), e.to_string()),
+                };
+                if let Err(e) = self.tree_schema.delete_databases(&pat) {
+                    return err_status(e.status_code(), e.to_string());
+                }
+                self.storage.drop_database_region(db);
+            }
+            ok_status()
+        }
+    }
+
+    async fn handle_create_timeseries_async(&self, req: TsCreateTimeseriesReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let pat = match PartialPath::parse(req.path.as_str()) {
+            Ok(p) => p,
+            Err(e) => return err_status(e.status_code(), e.to_string()),
+        };
+        if let Err(e) =
+            self.auth
+                .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteSchema)
+        {
+            return err_status(e.status_code(), e.to_string());
+        }
+        match execute_tree_create_timeseries(&req, &self.tree_schema) {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    async fn handle_create_aligned_timeseries_async(
+        &self,
+        req: TsCreateAlignedTimeseriesReq,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let pat = match PartialPath::parse(req.prefix_path.as_str()) {
+            Ok(p) => p,
+            Err(e) => return err_status(e.status_code(), e.to_string()),
+        };
+        if let Err(e) =
+            self.auth
+                .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteSchema)
+        {
+            return err_status(e.status_code(), e.to_string());
+        }
+        match execute_tree_create_aligned_timeseries(&req, &self.tree_schema) {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    async fn handle_create_multi_timeseries_async(
+        &self,
+        req: TsCreateMultiTimeseriesReq,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        for p in &req.paths {
+            let pat = match PartialPath::parse(p.as_str()) {
+                Ok(p) => p,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            if let Err(e) =
+                self.auth
+                    .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteSchema)
+            {
+                return err_status(e.status_code(), e.to_string());
+            }
+        }
+        match execute_tree_create_multi_timeseries(&req, &self.tree_schema) {
+            Ok((true, sub)) => TsStatus {
+                code: TSStatusCode::SuccessStatus.code(),
+                sub_status: Some(sub),
+                ..Default::default()
+            },
+            Ok((false, sub)) => TsStatus {
+                code: TSStatusCode::MultipleError.code(),
+                message: Some("One or more timeseries creations failed".into()),
+                sub_status: Some(sub),
+                ..Default::default()
+            },
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    async fn handle_delete_timeseries_async(
+        &self,
+        session_id: i64,
+        paths: Vec<String>,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not logged in"),
+            );
+        };
+        if paths.is_empty() {
+            return ok_status();
+        }
+        for p in &paths {
+            let pat = match PartialPath::parse(p) {
+                Ok(p) => p,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            if let Err(e) =
+                self.auth
+                    .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteSchema)
+            {
+                return err_status(e.status_code(), e.to_string());
+            }
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let sql = format!("DELETE TIMESERIES {}", paths.join(", "));
+            match rt.execute_tree_non_query(self, &sql).await {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            }
+        } else {
+            for p in &paths {
+                let pat = match PartialPath::parse(p) {
+                    Ok(p) => p,
+                    Err(e) => return err_status(e.status_code(), e.to_string()),
+                };
+                if let Err(e) = self.tree_schema.delete_timeseries(&pat) {
+                    return err_status(e.status_code(), e.to_string());
+                }
+            }
+            ok_status()
+        }
+    }
+
+    fn handle_delete_data(&self, req: TsDeleteDataReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let paths: Vec<String> = req.paths.iter().map(|s| s.to_string()).collect();
+        for p in &paths {
+            let pat = match PartialPath::parse(p) {
+                Ok(p) => p,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            if let Err(e) =
+                self.auth
+                    .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteData)
+            {
+                return err_status(e.status_code(), e.to_string());
+            }
+        }
+        let res = execute_tree_delete_data(
+            &paths,
+            req.start_time,
+            req.end_time,
+            &self.tree_schema,
+            &self.storage,
+            &self.tree_last_cache,
+        );
+        self.write_latency.observe(t0.elapsed());
+        match res {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    async fn execute_native_tree_query_async(
+        &self,
+        session_id: i64,
+        fetch_size: Option<i32>,
+        sql: &str,
+    ) -> TsExecuteStatementResp {
+        let started = std::time::Instant::now();
+        let Some(session) = self.sessions.get_session(session_id) else {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::NotLogin,
+                    format!("session {session_id} is not logged in"),
+                ),
+                ..Default::default()
+            };
+        };
+        let tree_sess = ClientSession {
+            sql_dialect: SqlDialect::Tree,
+            ..session
+        };
+        let cluster_rt = self.cluster.read().clone();
+        let mut resp = if let Some(rt) = cluster_rt {
+            rt.execute_tree_statement_clustered(self, sql, &tree_sess)
+                .await
+        } else {
+            execute_tree_statement(
+                sql,
+                &tree_sess,
+                &self.auth,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_write_config,
+                &self.tree_last_cache,
+            )
+        };
+        self.finalize_execute_statement_resp(
+            session_id,
+            &tree_sess.username,
+            sql,
+            fetch_size,
+            started,
+            &mut resp,
+        )
+        .unwrap_or(resp)
+    }
+
+    async fn handle_execute_raw_data_query_async(
+        &self,
+        req: TsRawDataQueryReq,
+    ) -> TsExecuteStatementResp {
+        if req.paths.is_empty() {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::IllegalParameter,
+                    "executeRawDataQuery paths cannot be empty".to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        let suffixes: Vec<&str> = req
+            .paths
+            .iter()
+            .map(|p| strip_root_prefix(p.as_str()))
+            .collect();
+        let mut conds = Vec::new();
+        if req.start_time > i64::MIN {
+            conds.push(format!("time >= {}", req.start_time));
+        }
+        if req.end_time < i64::MAX {
+            conds.push(format!("time < {}", req.end_time));
+        }
+        let sql = if conds.is_empty() {
+            format!("SELECT {} FROM root", suffixes.join(", "))
+        } else {
+            format!(
+                "SELECT {} FROM root WHERE {}",
+                suffixes.join(", "),
+                conds.join(" AND ")
+            )
+        };
+        self.execute_native_tree_query_async(req.session_id, req.fetch_size, &sql)
+            .await
+    }
+
+    async fn handle_execute_last_data_query_async(
+        &self,
+        req: TsLastDataQueryReq,
+    ) -> TsExecuteStatementResp {
+        if req.paths.is_empty() {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::IllegalParameter,
+                    "executeLastDataQuery paths cannot be empty".to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        let suffixes: Vec<&str> = req
+            .paths
+            .iter()
+            .map(|p| strip_root_prefix(p.as_str()))
+            .collect();
+        let sql = if req.time != i64::MIN {
+            format!(
+                "SELECT LAST {} FROM root WHERE time >= {}",
+                suffixes.join(", "),
+                req.time
+            )
+        } else {
+            format!("SELECT LAST {} FROM root", suffixes.join(", "))
+        };
+        self.execute_native_tree_query_async(req.session_id, req.fetch_size, &sql)
+            .await
+    }
+
+    async fn handle_execute_fast_last_prefix_async(
+        &self,
+        req: TsFastLastDataQueryForOnePrefixPathReq,
+    ) -> TsExecuteStatementResp {
+        if req.prefixes.is_empty() {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::IllegalParameter,
+                    "executeFastLastDataQueryForOnePrefixPath prefixes cannot be empty".to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        let prefix = req
+            .prefixes
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        let sql = format!("SELECT LAST ** FROM {prefix}");
+        self.execute_native_tree_query_async(req.session_id, req.fetch_size, &sql)
+            .await
+    }
+
+    async fn handle_execute_fast_last_device_async(
+        &self,
+        req: TsFastLastDataQueryForOneDeviceReq,
+    ) -> TsExecuteStatementResp {
+        if req.sensors.is_empty() {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::IllegalParameter,
+                    "executeFastLastDataQueryForOneDeviceV2 sensors cannot be empty".to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        let dev_path = if req.device_id.starts_with("root.") {
+            req.device_id.to_string()
+        } else if req.db.starts_with("root.") {
+            format!("{}.{}", req.db, req.device_id)
+        } else if req.db.is_empty() {
+            format!("root.{}", req.device_id)
+        } else {
+            format!("root.{}.{}", req.db, req.device_id)
+        };
+        let sensors = req
+            .sensors
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT LAST {sensors} FROM {dev_path}");
+        self.execute_native_tree_query_async(req.session_id, req.fetch_size, &sql)
+            .await
+    }
+
+    async fn handle_execute_aggregation_query_async(
+        &self,
+        req: TsAggregationQueryReq,
+    ) -> TsExecuteStatementResp {
+        if req.paths.is_empty() || req.paths.len() != req.aggregations.len() {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::IllegalParameter,
+                    "executeAggregationQuery paths and aggregations must be non-empty and equal length"
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        let mut items = Vec::with_capacity(req.paths.len());
+        for (p, agg) in req.paths.iter().zip(req.aggregations.iter()) {
+            let Some(fn_name) = aggregation_type_sql_name(*agg) else {
+                return TsExecuteStatementResp {
+                    status: err_status(
+                        TSStatusCode::UnsupportedOperation,
+                        format!("unsupported TAggregationType: {agg:?}"),
+                    ),
+                    ..Default::default()
+                };
+            };
+            items.push(format!("{fn_name}({})", strip_root_prefix(p.as_str())));
+        }
+        let mut sql = format!("SELECT {} FROM root", items.join(", "));
+        if let Some(iv) = req.interval.filter(|&v| v > 0) {
+            let start = req.start_time.unwrap_or(0);
+            let end = req.end_time.unwrap_or(start.saturating_add(iv));
+            if let Some(step) = req.sliding_step.filter(|&v| v > 0 && v != iv) {
+                sql.push_str(&format!(" GROUP BY ([{start}, {end}), {iv}ms, {step}ms)"));
+            } else {
+                sql.push_str(&format!(" GROUP BY ([{start}, {end}), {iv}ms)"));
+            }
+        } else {
+            let mut conds = Vec::new();
+            if let Some(st) = req.start_time.filter(|&v| v > i64::MIN) {
+                conds.push(format!("time >= {st}"));
+            }
+            if let Some(et) = req.end_time.filter(|&v| v < i64::MAX) {
+                conds.push(format!("time < {et}"));
+            }
+            if !conds.is_empty() {
+                sql.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+            }
+        }
+        self.execute_native_tree_query_async(req.session_id, req.fetch_size, &sql)
+            .await
+    }
+
+    fn handle_fetch_all_connections_info(&self) -> TsConnectionInfoResp {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let list = self
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .map(|s| TsConnectionInfo {
+                user_name: s.username.into(),
+                log_in_time: now_ms,
+                connection_id: format!("session-{}", s.session_id).into(),
+                r#type: TsConnectionType::THRIFT_BASED,
+            })
+            .collect();
+        TsConnectionInfoResp {
+            connection_info_list: list,
+        }
+    }
+
+    fn handle_get_backup_configuration(&self) -> TsBackupConfigurationResp {
+        TsBackupConfigurationResp {
+            status: ok_status(),
+            enable_operation_sync: Some(false),
+            secondary_address: None,
+            secondary_port: None,
+        }
+    }
+
     fn handle_get_properties(&self) -> ServerProperties {
         ServerProperties {
             version: IOTDB_VERSION.into(),
@@ -1452,6 +2021,84 @@ fn read_single_i64_arg<I: TInputProtocol>(iprot: &mut I) -> anyhow::Result<i64> 
     }
     iprot.read_struct_end()?;
     Ok(val)
+}
+
+fn read_i64_and_string_args<I: TInputProtocol>(iprot: &mut I) -> anyhow::Result<(i64, String)> {
+    iprot.read_struct_begin()?;
+    let mut sid = 0i64;
+    let mut text = String::new();
+    loop {
+        let field = iprot.read_field_begin()?;
+        if field.field_type == TType::Stop {
+            break;
+        }
+        match (field.id, field.field_type) {
+            (Some(1), TType::I64) => sid = iprot.read_i64()?,
+            (Some(2), TType::Binary) => text = iprot.read_string()?,
+            _ => {
+                iprot.skip(field.field_type)?;
+            }
+        }
+        iprot.read_field_end()?;
+    }
+    iprot.read_struct_end()?;
+    Ok((sid, text))
+}
+
+fn read_i64_and_string_list_args<I: TInputProtocol>(
+    iprot: &mut I,
+) -> anyhow::Result<(i64, Vec<String>)> {
+    iprot.read_struct_begin()?;
+    let mut sid = 0i64;
+    let mut list = Vec::new();
+    loop {
+        let field = iprot.read_field_begin()?;
+        if field.field_type == TType::Stop {
+            break;
+        }
+        match (field.id, field.field_type) {
+            (Some(1), TType::I64) => sid = iprot.read_i64()?,
+            (Some(2), TType::List) => {
+                let ident = iprot.read_list_begin()?;
+                list.reserve(ident.size.min(4096));
+                for _ in 0..ident.size {
+                    list.push(iprot.read_string()?);
+                }
+                iprot.read_list_end()?;
+            }
+            _ => {
+                iprot.skip(field.field_type)?;
+            }
+        }
+        iprot.read_field_end()?;
+    }
+    iprot.read_struct_end()?;
+    Ok((sid, list))
+}
+
+fn strip_root_prefix(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed.eq_ignore_ascii_case("root") {
+        return "**";
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("root.") {
+        &trimmed[5..]
+    } else {
+        trimmed
+    }
+}
+
+fn aggregation_type_sql_name(agg: TAggregationType) -> Option<&'static str> {
+    match agg {
+        TAggregationType::COUNT => Some("count"),
+        TAggregationType::AVG => Some("avg"),
+        TAggregationType::SUM => Some("sum"),
+        TAggregationType::FIRST_VALUE | TAggregationType::FIRST => Some("first_value"),
+        TAggregationType::LAST_VALUE | TAggregationType::LAST => Some("last_value"),
+        TAggregationType::MIN_VALUE => Some("min_value"),
+        TAggregationType::MAX_VALUE => Some("max_value"),
+        _ => None,
+    }
 }
 
 fn skip_args_struct<I: TInputProtocol>(iprot: &mut I) -> anyhow::Result<()> {
@@ -1562,6 +2209,29 @@ enum DecodedRpcCall {
     InsertStringRecord(TsInsertStringRecordReq),
     InsertStringRecords(TsInsertStringRecordsReq),
     InsertStringRecordsOfOneDevice(TsInsertStringRecordsOfOneDeviceReq),
+    SetStorageGroup {
+        session_id: i64,
+        storage_group: String,
+    },
+    DeleteStorageGroups {
+        session_id: i64,
+        storage_groups: Vec<String>,
+    },
+    CreateTimeseries(TsCreateTimeseriesReq),
+    CreateAlignedTimeseries(TsCreateAlignedTimeseriesReq),
+    CreateMultiTimeseries(TsCreateMultiTimeseriesReq),
+    DeleteTimeseries {
+        session_id: i64,
+        paths: Vec<String>,
+    },
+    DeleteData(TsDeleteDataReq),
+    ExecuteRawDataQuery(TsRawDataQueryReq),
+    ExecuteLastDataQuery(TsLastDataQueryReq),
+    ExecuteFastLastDataQueryForOnePrefixPath(TsFastLastDataQueryForOnePrefixPathReq),
+    ExecuteFastLastDataQueryForOneDevice(TsFastLastDataQueryForOneDeviceReq),
+    ExecuteAggregationQuery(TsAggregationQueryReq),
+    FetchAllConnectionsInfo,
+    GetBackupConfiguration,
     Unknown(String),
 }
 
@@ -1574,6 +2244,8 @@ enum RpcReply {
     FetchResults(TsFetchResultsResp),
     FetchMetadata(TsFetchMetadataResp),
     ExecuteStatement(Box<TsExecuteStatementResp>),
+    ConnectionInfo(TsConnectionInfoResp),
+    BackupConfiguration(TsBackupConfigurationResp),
     AppException(String),
 }
 
@@ -1593,7 +2265,15 @@ fn decode_rpc_call_sync<I: TInputProtocol>(
             skip_args_struct(iprot)?;
             DecodedRpcCall::GetProperties
         }
-        "testConnectionEmptyRPC" | "cancelOperation" => {
+        "testConnectionEmptyRPC"
+        | "cancelOperation"
+        | "testInsertTablet"
+        | "testInsertTablets"
+        | "testInsertRecord"
+        | "testInsertStringRecord"
+        | "testInsertRecords"
+        | "testInsertRecordsOfOneDevice"
+        | "testInsertStringRecords" => {
             skip_args_struct(iprot)?;
             DecodedRpcCall::EmptyOk
         }
@@ -1627,6 +2307,55 @@ fn decode_rpc_call_sync<I: TInputProtocol>(
         "insertStringRecordsOfOneDevice" => {
             DecodedRpcCall::InsertStringRecordsOfOneDevice(read_single_struct_arg(iprot)?)
         }
+        "setStorageGroup" => {
+            let (session_id, storage_group) = read_i64_and_string_args(iprot)?;
+            DecodedRpcCall::SetStorageGroup {
+                session_id,
+                storage_group,
+            }
+        }
+        "deleteStorageGroups" => {
+            let (session_id, storage_groups) = read_i64_and_string_list_args(iprot)?;
+            DecodedRpcCall::DeleteStorageGroups {
+                session_id,
+                storage_groups,
+            }
+        }
+        "createTimeseries" => DecodedRpcCall::CreateTimeseries(read_single_struct_arg(iprot)?),
+        "createAlignedTimeseries" => {
+            DecodedRpcCall::CreateAlignedTimeseries(read_single_struct_arg(iprot)?)
+        }
+        "createMultiTimeseries" => {
+            DecodedRpcCall::CreateMultiTimeseries(read_single_struct_arg(iprot)?)
+        }
+        "deleteTimeseries" => {
+            let (session_id, paths) = read_i64_and_string_list_args(iprot)?;
+            DecodedRpcCall::DeleteTimeseries { session_id, paths }
+        }
+        "deleteData" => DecodedRpcCall::DeleteData(read_single_struct_arg(iprot)?),
+        "executeRawDataQuery" | "executeRawDataQueryV2" => {
+            DecodedRpcCall::ExecuteRawDataQuery(read_single_struct_arg(iprot)?)
+        }
+        "executeLastDataQuery" | "executeLastDataQueryV2" => {
+            DecodedRpcCall::ExecuteLastDataQuery(read_single_struct_arg(iprot)?)
+        }
+        "executeFastLastDataQueryForOnePrefixPath" => {
+            DecodedRpcCall::ExecuteFastLastDataQueryForOnePrefixPath(read_single_struct_arg(iprot)?)
+        }
+        "executeFastLastDataQueryForOneDeviceV2" => {
+            DecodedRpcCall::ExecuteFastLastDataQueryForOneDevice(read_single_struct_arg(iprot)?)
+        }
+        "executeAggregationQuery" | "executeAggregationQueryV2" => {
+            DecodedRpcCall::ExecuteAggregationQuery(read_single_struct_arg(iprot)?)
+        }
+        "fetchAllConnectionsInfo" => {
+            skip_args_struct(iprot)?;
+            DecodedRpcCall::FetchAllConnectionsInfo
+        }
+        "getBackupConfiguration" => {
+            skip_args_struct(iprot)?;
+            DecodedRpcCall::GetBackupConfiguration
+        }
         other => {
             skip_args_struct(iprot)?;
             DecodedRpcCall::Unknown(other.to_string())
@@ -1651,6 +2380,8 @@ fn encode_rpc_reply<O: TOutputProtocol>(
         RpcReply::FetchResults(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::FetchMetadata(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::ExecuteStatement(r) => write_struct_reply(oprot, method, seq_id, r.as_ref()),
+        RpcReply::ConnectionInfo(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::BackupConfiguration(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::AppException(msg) => write_application_exception(oprot, method, seq_id, msg),
     }
 }
@@ -2049,5 +2780,81 @@ impl TInputProtocol for CompactInputProtocol<'_> {
 
     fn buf(&mut self) -> &mut Self::Buf {
         self.buf
+    }
+
+    fn skip_till_depth(&mut self, field_type: TType, depth: i8) -> Result<usize, ThriftException> {
+        if depth <= 0 {
+            return Err(new_protocol_exception(
+                ProtocolExceptionKind::DepthLimit,
+                "cannot parse past maximum recursion depth in compact protocol",
+            ));
+        }
+        match field_type {
+            TType::Bool => {
+                let _ = self.read_bool()?;
+            }
+            TType::I8 => {
+                let _ = self.read_i8()?;
+            }
+            TType::I16 => {
+                let _ = self.read_i16()?;
+            }
+            TType::I32 => {
+                let _ = self.read_i32()?;
+            }
+            TType::I64 => {
+                let _ = self.read_i64()?;
+            }
+            TType::Double => {
+                let _ = self.read_double()?;
+            }
+            TType::Binary => {
+                let _ = self.read_bytes()?;
+            }
+            TType::Uuid => {
+                let _ = self.read_uuid()?;
+            }
+            TType::Struct => {
+                self.read_struct_begin()?;
+                loop {
+                    let f = self.read_field_begin()?;
+                    if f.field_type == TType::Stop {
+                        break;
+                    }
+                    self.skip_till_depth(f.field_type, depth - 1)?;
+                    self.read_field_end()?;
+                }
+                self.read_struct_end()?;
+            }
+            TType::List => {
+                let list_ident = self.read_list_begin()?;
+                for _ in 0..list_ident.size {
+                    self.skip_till_depth(list_ident.element_type, depth - 1)?;
+                }
+                self.read_list_end()?;
+            }
+            TType::Set => {
+                let set_ident = self.read_set_begin()?;
+                for _ in 0..set_ident.size {
+                    self.skip_till_depth(set_ident.element_type, depth - 1)?;
+                }
+                self.read_set_end()?;
+            }
+            TType::Map => {
+                let map_ident = self.read_map_begin()?;
+                for _ in 0..map_ident.size {
+                    self.skip_till_depth(map_ident.key_type, depth - 1)?;
+                    self.skip_till_depth(map_ident.value_type, depth - 1)?;
+                }
+                self.read_map_end()?;
+            }
+            other => {
+                return Err(new_protocol_exception(
+                    ProtocolExceptionKind::InvalidData,
+                    format!("cannot skip compact field type {other:?}"),
+                ));
+            }
+        }
+        Ok(0)
     }
 }

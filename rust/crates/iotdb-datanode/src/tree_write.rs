@@ -6,14 +6,17 @@
 use std::collections::BTreeMap;
 
 use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
-use iotdb_plan_serde::{InsertRowNode, InsertTabletNode, WritePlanNode};
+use iotdb_plan_serde::{DeleteDataNode, InsertRowNode, InsertTabletNode, WritePlanNode};
+use iotdb_query::TreeLastCache;
 use iotdb_schema::{AlterTimeseriesOp, MeasurementSpec, SchemaRegion};
 use iotdb_sql::{parse_tree_sql, TreeAlterTimeseriesOp, TreeLiteral, TreeStatement};
 use iotdb_thrift::client::{
+    TsCreateAlignedTimeseriesReq, TsCreateMultiTimeseriesReq, TsCreateTimeseriesReq,
     TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
     TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
     TsInsertTabletsReq,
 };
+use iotdb_thrift::common::TsStatus;
 use tsfile::enums::{CompressionType, TSDataType, TSEncoding};
 use tsfile::metadata::MeasurementSchema;
 use tsfile::reader::TsValue;
@@ -969,6 +972,168 @@ pub fn execute_tree_ddl_or_insert_sql(
             format!("statement is not a tree DDL/INSERT statement: {sql}"),
         )),
     }
+}
+
+/// Native Thrift `createTimeseries` RPC helper (reusing `SchemaRegion`).
+pub fn execute_tree_create_timeseries(
+    req: &TsCreateTimeseriesReq,
+    schema: &SchemaRegion,
+) -> Result<()> {
+    let path = PartialPath::parse(req.path.as_str())?;
+    let dt = TSDataType::deserialize(req.data_type as u8)?;
+    let enc = TSEncoding::deserialize(req.encoding as u8)?;
+    let comp = CompressionType::deserialize(req.compressor as u8)?;
+    let mut spec = MeasurementSpec::new(path.measurement().to_string(), dt, enc, comp);
+    spec.alias = req.measurement_alias.as_ref().map(|s| s.to_string());
+    if let Some(ref tags) = req.tags {
+        spec.tags = tags
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+    }
+    if let Some(ref attrs) = req.attributes {
+        spec.attributes = attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+    }
+    schema.create_timeseries(&path, spec)
+}
+
+/// Native Thrift `createAlignedTimeseries` RPC helper (reusing `SchemaRegion`).
+pub fn execute_tree_create_aligned_timeseries(
+    req: &TsCreateAlignedTimeseriesReq,
+    schema: &SchemaRegion,
+) -> Result<()> {
+    let n = req.measurements.len();
+    if req.data_types.len() != n || req.encodings.len() != n || req.compressors.len() != n {
+        return Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            "createAlignedTimeseries measurements/dataTypes/encodings/compressors length mismatch",
+        ));
+    }
+    let dev = PartialPath::parse(req.prefix_path.as_str())?;
+    let mut specs = Vec::with_capacity(n);
+    for i in 0..n {
+        let dt = TSDataType::deserialize(req.data_types[i] as u8)?;
+        let enc = TSEncoding::deserialize(req.encodings[i] as u8)?;
+        let comp = CompressionType::deserialize(req.compressors[i] as u8)?;
+        let mut spec = MeasurementSpec::new(req.measurements[i].to_string(), dt, enc, comp);
+        if let Some(ref aliases) = req.measurement_alias {
+            spec.alias = aliases
+                .get(i)
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(ref tags_list) = req.tags_list {
+            if let Some(tags) = tags_list.get(i) {
+                spec.tags = tags
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+            }
+        }
+        if let Some(ref attrs_list) = req.attributes_list {
+            if let Some(attrs) = attrs_list.get(i) {
+                spec.attributes = attrs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+            }
+        }
+        specs.push(spec);
+    }
+    schema.create_aligned_timeseries(&dev, specs)
+}
+
+/// Native Thrift `createMultiTimeseries` RPC helper returning per-series statuses.
+pub fn execute_tree_create_multi_timeseries(
+    req: &TsCreateMultiTimeseriesReq,
+    schema: &SchemaRegion,
+) -> Result<(bool, Vec<TsStatus>)> {
+    let n = req.paths.len();
+    if req.data_types.len() != n || req.encodings.len() != n || req.compressors.len() != n {
+        return Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            "createMultiTimeseries paths/dataTypes/encodings/compressors length mismatch",
+        ));
+    }
+    let mut all_ok = true;
+    let mut sub = Vec::with_capacity(n);
+    for i in 0..n {
+        let single = TsCreateTimeseriesReq {
+            session_id: req.session_id,
+            path: req.paths[i].clone(),
+            data_type: req.data_types[i],
+            encoding: req.encodings[i],
+            compressor: req.compressors[i],
+            props: req.props_list.as_ref().and_then(|v| v.get(i).cloned()),
+            tags: req.tags_list.as_ref().and_then(|v| v.get(i).cloned()),
+            attributes: req.attributes_list.as_ref().and_then(|v| v.get(i).cloned()),
+            measurement_alias: req
+                .measurement_alias_list
+                .as_ref()
+                .and_then(|v| v.get(i).cloned()),
+        };
+        match execute_tree_create_timeseries(&single, schema) {
+            Ok(()) => sub.push(TsStatus {
+                code: TSStatusCode::SuccessStatus.code(),
+                ..Default::default()
+            }),
+            Err(e) => {
+                all_ok = false;
+                sub.push(TsStatus {
+                    code: e.status_code().code(),
+                    message: Some(e.to_string().into()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    Ok((all_ok, sub))
+}
+
+/// Native Thrift `deleteData` RPC helper (writes `DeleteDataNode` to matching tree `DataRegion`s
+/// and invalidates `TreeLastCache`).
+pub fn execute_tree_delete_data(
+    paths: &[String],
+    start_time: i64,
+    end_time: i64,
+    schema: &SchemaRegion,
+    storage: &StorageEngine,
+    last_cache: &TreeLastCache,
+) -> Result<()> {
+    storage.check_writable()?;
+    let mut by_db: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for raw in paths {
+        let pat = PartialPath::parse(raw)?;
+        let matched = schema.show_timeseries(&pat, false, None)?;
+        if matched.is_empty() {
+            if let Some(db) = schema.find_database_for_path(&pat) {
+                by_db.entry(db).or_default().push(raw.clone());
+            }
+        } else {
+            for ts_info in matched {
+                last_cache.invalidate(&ts_info.full_path);
+                by_db
+                    .entry(ts_info.database)
+                    .or_default()
+                    .push(ts_info.full_path);
+            }
+        }
+    }
+    for (db, db_paths) in by_db {
+        let node = DeleteDataNode {
+            plan_node_id: "0".to_string(),
+            search_index: 0,
+            paths: db_paths,
+            start_time,
+            end_time,
+        };
+        let region = storage.get_or_open_tree_region(&db)?;
+        region.lock().write(&WritePlanNode::DeleteData(node))?;
+    }
+    Ok(())
 }
 
 fn parse_data_type_name(name: &str) -> Result<TSDataType> {

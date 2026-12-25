@@ -189,4 +189,8 @@ impl SessionManager {
     pub fn active_session_count(&self) -> usize {
         self.sessions.read().len()
     }
+
+    pub fn list_sessions(&self) -> Vec<ClientSession> {
+        self.sessions.read().values().cloned().collect()
+    }
 }
