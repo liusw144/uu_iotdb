@@ -43,6 +43,10 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use crate::ainode_ops::{
+    try_execute_ainode_sql_async, try_execute_ainode_sql_sync,
+    try_execute_standalone_show_cluster_with_ainode, LocalAINodeRegistry,
+};
 use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege, TreePrivilege};
 use crate::catalog::{normalize_ident, Catalog};
 use crate::cluster::{encode_thrift_msg, ClusterRuntime};
@@ -97,6 +101,7 @@ pub struct ClientRpcServer {
     pub ainode_inference_total: Arc<AtomicU64>,
     pub ainode_inference_latency: Arc<LatencyHistogram>,
     pub ainode_endpoint: RwLock<Option<String>>,
+    pub local_ainode: Arc<LocalAINodeRegistry>,
     pub active_connections: Arc<AtomicU64>,
     pub cluster: RwLock<Option<Arc<ClusterRuntime>>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
@@ -181,6 +186,7 @@ impl ClientRpcServer {
             ainode_inference_total: Arc::new(AtomicU64::new(0)),
             ainode_inference_latency: Arc::new(LatencyHistogram::new()),
             ainode_endpoint: RwLock::new(None),
+            local_ainode: Arc::new(LocalAINodeRegistry::open(root)),
             active_connections: Arc::new(AtomicU64::new(0)),
             cluster: RwLock::new(None),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
@@ -816,6 +822,42 @@ impl ClientRpcServer {
             return self.handle_load_configuration(&username, &req.statement);
         }
 
+        let is_table_dialect = session
+            .as_ref()
+            .map(|s| s.sql_dialect == SqlDialect::Table)
+            .unwrap_or(true);
+        if let Some(mut ai_resp) =
+            try_execute_ainode_sql_async(self, &req.statement, &username, is_table_dialect).await
+        {
+            return self
+                .finalize_execute_statement_resp(
+                    req.session_id,
+                    &username,
+                    &req.statement,
+                    req.fetch_size,
+                    started,
+                    &mut ai_resp,
+                )
+                .unwrap_or(ai_resp);
+        }
+        if let Some(mut sc_resp) = try_execute_standalone_show_cluster_with_ainode(
+            self,
+            &req.statement,
+            &username,
+            is_table_dialect,
+        ) {
+            return self
+                .finalize_execute_statement_resp(
+                    req.session_id,
+                    &username,
+                    &req.statement,
+                    req.fetch_size,
+                    started,
+                    &mut sc_resp,
+                )
+                .unwrap_or(sc_resp);
+        }
+
         let cluster_rt = self.cluster.read().clone();
         let mut resp = if let Some(rt) = cluster_rt {
             if let Some(ref sess) = session {
@@ -941,6 +983,41 @@ impl ClientRpcServer {
         }
         if upper == "LOAD CONFIGURATION" || upper.starts_with("LOAD CONFIGURATION ") {
             return self.handle_load_configuration(&username, &req.statement);
+        }
+        let is_table_dialect = session
+            .as_ref()
+            .map(|s| s.sql_dialect == SqlDialect::Table)
+            .unwrap_or(true);
+        if let Some(mut ai_resp) =
+            try_execute_ainode_sql_sync(self, &req.statement, &username, is_table_dialect)
+        {
+            return self
+                .finalize_execute_statement_resp(
+                    req.session_id,
+                    &username,
+                    &req.statement,
+                    req.fetch_size,
+                    started,
+                    &mut ai_resp,
+                )
+                .unwrap_or(ai_resp);
+        }
+        if let Some(mut sc_resp) = try_execute_standalone_show_cluster_with_ainode(
+            self,
+            &req.statement,
+            &username,
+            is_table_dialect,
+        ) {
+            return self
+                .finalize_execute_statement_resp(
+                    req.session_id,
+                    &username,
+                    &req.statement,
+                    req.fetch_size,
+                    started,
+                    &mut sc_resp,
+                )
+                .unwrap_or(sc_resp);
         }
         if let Some(rt) = self.cluster.read().as_ref().cloned() {
             if let Some(ov) = rt.cached_overview() {

@@ -12,9 +12,9 @@ use sqlparser::parser::Parser as SpParser;
 use tsfile::enums::TSDataType;
 
 use crate::ast::{
-    AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
-    AuthHolderType, ColumnDefinition, PreparedLiteral, QualifiedName, Statement,
-    TableAuthStatement,
+    AINodeStatement, AlterTableAction, AstColumnCategory, AstTablePrivilegeKind,
+    AstTablePrivilegeScope, AuthHolderType, ColumnDefinition, PreparedLiteral, QualifiedName,
+    Statement, TableAuthStatement,
 };
 
 /// Custom `sqlparser-rs` dialect for Apache IoTDB 2.0.12 table-model SQL.
@@ -118,6 +118,9 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
         (Some("EXECUTE"), _) => parse_execute_prepared(&tokens),
         (Some("DEALLOCATE"), _) => parse_deallocate_prepare(&tokens),
         _ => {
+            if let Some(ai_stmt) = try_parse_ainode_tokens(&tokens)? {
+                return Ok(Statement::AINode(ai_stmt));
+            }
             if let Some(auth_stmt) = try_parse_table_auth(&tokens) {
                 return Ok(Statement::Auth(auth_stmt));
             }
@@ -1717,6 +1720,247 @@ fn format_token(tok: &Token) -> String {
         Token::Minus => "-".into(),
         Token::Other(c) => c.to_string(),
     }
+}
+
+/// Parses an AINode or AI Model management SQL statement (shared by Tree & Table dialects).
+///
+/// Supports:
+/// - `SHOW AINODES`
+/// - `REMOVE AINODE [<id>]`
+/// - `SHOW AI_DEVICES`
+/// - `CREATE MODEL <id> USING URI '<uri>'`
+/// - `DROP MODEL <id>`
+/// - `SHOW MODELS [DETAILS] [<id>]`
+/// - `LOAD MODEL <id> TO DEVICES '<d1>'[, '<d2>', ...]` (also accepts `'<d1>,<d2>'`)
+/// - `UNLOAD MODEL <id> FROM DEVICES '<d1>'[, '<d2>', ...]`
+/// - `SHOW LOADED MODELS ['<d1>'[, '<d2>', ...]]`
+///
+/// Returns `Ok(None)` if `sql` is not one of the 9 AINode management statements.
+pub fn parse_ainode_statement(sql: &str) -> Result<Option<AINodeStatement>> {
+    let trimmed = sql
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Ok(tokens) = tokenize(trimmed) else {
+        return Ok(None);
+    };
+    try_parse_ainode_tokens(&tokens)
+}
+
+fn try_parse_ainode_tokens(tokens: &[Token]) -> Result<Option<AINodeStatement>> {
+    let first = tokens.first().and_then(|t| t.upper_word());
+    let second = tokens.get(1).and_then(|t| t.upper_word());
+    let third = tokens.get(2).and_then(|t| t.upper_word());
+
+    match (first.as_deref(), second.as_deref(), third.as_deref()) {
+        // `SHOW AINODES`
+        (Some("SHOW"), Some("AINODES"), _) => {
+            if tokens.len() != 2 {
+                return Err(syntax_err("unexpected tokens after SHOW AINODES"));
+            }
+            Ok(Some(AINodeStatement::ShowAINodes))
+        }
+        // `REMOVE AINODE [<id>]`
+        (Some("REMOVE"), Some("AINODE"), _) => {
+            if tokens.len() == 2 {
+                return Ok(Some(AINodeStatement::RemoveAINode { node_id: None }));
+            }
+            if tokens.len() == 3 {
+                if let Token::Number(n) = &tokens[2] {
+                    let id = n.parse::<i32>().map_err(|_| {
+                        syntax_err(format!("invalid AINode id '{n}' in REMOVE AINODE"))
+                    })?;
+                    return Ok(Some(AINodeStatement::RemoveAINode { node_id: Some(id) }));
+                }
+            }
+            Err(syntax_err("expected `REMOVE AINODE [<ai_node_id>]`"))
+        }
+        // `SHOW AI_DEVICES` (or `SHOW AIDEVICES`)
+        (Some("SHOW"), Some("AI_DEVICES" | "AIDEVICES"), _) => {
+            if tokens.len() != 2 {
+                return Err(syntax_err("unexpected tokens after SHOW AI_DEVICES"));
+            }
+            Ok(Some(AINodeStatement::ShowAIDevices))
+        }
+        // `CREATE MODEL <model_id> USING URI '<uri>'`
+        (Some("CREATE"), Some("MODEL"), _) => {
+            if tokens.len() < 6 {
+                return Err(syntax_err(
+                    "expected `CREATE MODEL <model_id> USING URI '<uri>'`",
+                ));
+            }
+            let model_id = extract_ainode_ident(&tokens[2])?;
+            if !tokens[3].is_kw("USING") || !tokens[4].is_kw("URI") {
+                return Err(syntax_err(
+                    "expected `USING URI '<uri>'` in CREATE MODEL statement",
+                ));
+            }
+            let uri = extract_ainode_string(&tokens[5])?;
+            if tokens.len() > 6 {
+                return Err(syntax_err("unexpected trailing tokens in CREATE MODEL"));
+            }
+            Ok(Some(AINodeStatement::CreateModel { model_id, uri }))
+        }
+        // `DROP MODEL <model_id>`
+        (Some("DROP"), Some("MODEL"), _) => {
+            if tokens.len() != 3 {
+                return Err(syntax_err("expected `DROP MODEL <model_id>`"));
+            }
+            let model_id = extract_ainode_ident(&tokens[2])?;
+            Ok(Some(AINodeStatement::DropModel { model_id }))
+        }
+        // `SHOW MODELS [DETAILS] [<model_id>]`
+        (Some("SHOW"), Some("MODELS"), _) => match tokens.len() {
+            2 => Ok(Some(AINodeStatement::ShowModels {
+                model_id: None,
+                details: false,
+            })),
+            3 => {
+                if tokens[2].is_kw("DETAILS") {
+                    Ok(Some(AINodeStatement::ShowModels {
+                        model_id: None,
+                        details: true,
+                    }))
+                } else {
+                    Ok(Some(AINodeStatement::ShowModels {
+                        model_id: Some(extract_ainode_ident(&tokens[2])?),
+                        details: false,
+                    }))
+                }
+            }
+            4 => {
+                if tokens[2].is_kw("DETAILS") {
+                    Ok(Some(AINodeStatement::ShowModels {
+                        model_id: Some(extract_ainode_ident(&tokens[3])?),
+                        details: true,
+                    }))
+                } else if tokens[3].is_kw("DETAILS") {
+                    Ok(Some(AINodeStatement::ShowModels {
+                        model_id: Some(extract_ainode_ident(&tokens[2])?),
+                        details: true,
+                    }))
+                } else {
+                    Err(syntax_err("expected `SHOW MODELS [DETAILS] [<model_id>]`"))
+                }
+            }
+            _ => Err(syntax_err("expected `SHOW MODELS [DETAILS] [<model_id>]`")),
+        },
+        // `LOAD MODEL <model_id> TO DEVICES '<d1>'[, '<d2>', ...]`
+        (Some("LOAD"), Some("MODEL"), _) => {
+            if tokens.len() < 6 || !tokens[3].is_kw("TO") || !tokens[4].is_kw("DEVICES") {
+                return Err(syntax_err(
+                    "expected `LOAD MODEL <model_id> TO DEVICES '<device_id>'[, ...]`",
+                ));
+            }
+            let model_id = extract_ainode_ident(&tokens[2])?;
+            let device_ids = parse_device_id_list(&tokens[5..])?;
+            Ok(Some(AINodeStatement::LoadModel {
+                model_id,
+                device_ids,
+            }))
+        }
+        // `UNLOAD MODEL <model_id> FROM DEVICES '<d1>'[, '<d2>', ...]`
+        (Some("UNLOAD"), Some("MODEL"), _) => {
+            if tokens.len() < 6 || !tokens[3].is_kw("FROM") || !tokens[4].is_kw("DEVICES") {
+                return Err(syntax_err(
+                    "expected `UNLOAD MODEL <model_id> FROM DEVICES '<device_id>'[, ...]`",
+                ));
+            }
+            let model_id = extract_ainode_ident(&tokens[2])?;
+            let device_ids = parse_device_id_list(&tokens[5..])?;
+            Ok(Some(AINodeStatement::UnloadModel {
+                model_id,
+                device_ids,
+            }))
+        }
+        // `SHOW LOADED MODELS ['<d1>'[, '<d2>', ...]]`
+        (Some("SHOW"), Some("LOADED"), Some("MODELS")) => {
+            if tokens.len() == 3 {
+                return Ok(Some(AINodeStatement::ShowLoadedModels {
+                    device_ids: Vec::new(),
+                }));
+            }
+            let start = if tokens.len() >= 5
+                && (tokens[3].is_kw("ON") || tokens[3].is_kw("FROM") || tokens[3].is_kw("TO"))
+                && tokens[4].is_kw("DEVICES")
+            {
+                5
+            } else {
+                3
+            };
+            let device_ids = parse_device_id_list(&tokens[start..])?;
+            Ok(Some(AINodeStatement::ShowLoadedModels { device_ids }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn extract_ainode_ident(tok: &Token) -> Result<String> {
+    match tok {
+        Token::Word(w) | Token::QuotedIdent(w) | Token::SingleQuoted(w) | Token::Number(w) => {
+            Ok(w.clone())
+        }
+        _ => Err(syntax_err(format!(
+            "expected identifier, found '{}'",
+            format_token(tok)
+        ))),
+    }
+}
+
+fn extract_ainode_string(tok: &Token) -> Result<String> {
+    match tok {
+        Token::SingleQuoted(s) | Token::QuotedIdent(s) => Ok(s.clone()),
+        _ => Err(syntax_err(format!(
+            "expected string literal, found '{}'",
+            format_token(tok)
+        ))),
+    }
+}
+
+fn parse_device_id_list(tokens: &[Token]) -> Result<Vec<String>> {
+    if tokens.is_empty() {
+        return Err(syntax_err("expected at least one device id"));
+    }
+    let mut out = Vec::new();
+    let mut expect_value = true;
+    for tok in tokens {
+        if expect_value {
+            let raw = match tok {
+                Token::SingleQuoted(s)
+                | Token::QuotedIdent(s)
+                | Token::Word(s)
+                | Token::Number(s) => s.as_str(),
+                _ => {
+                    return Err(syntax_err(format!(
+                        "expected device id literal, found '{}'",
+                        format_token(tok)
+                    )));
+                }
+            };
+            for part in raw.split(',') {
+                let d = part.trim();
+                if !d.is_empty() {
+                    out.push(d.to_string());
+                }
+            }
+            expect_value = false;
+        } else if matches!(tok, Token::Comma) {
+            expect_value = true;
+        } else {
+            return Err(syntax_err(format!(
+                "expected ',' between device ids, found '{}'",
+                format_token(tok)
+            )));
+        }
+    }
+    if expect_value || out.is_empty() {
+        return Err(syntax_err("device id list cannot be empty or end with ','"));
+    }
+    Ok(out)
 }
 
 fn syntax_err(msg: impl Into<String>) -> IoTDBError {

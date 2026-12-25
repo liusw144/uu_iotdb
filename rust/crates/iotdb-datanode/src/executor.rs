@@ -160,6 +160,10 @@ fn exec_ast(
             })?;
             execute_table_auth_stmt(auth_stmt, session, statement_id, authorizer, is_table)
         }
+        Statement::AINode(_) => Err(IoTDBError::status(
+            TSStatusCode::UnsupportedOperation,
+            "AINode management SQL must be executed via ClientRpcServer or RestServer",
+        )),
         Statement::Prepare { name, sql } => {
             let param_count = prepare_sql_template(&sql)?;
             sessions.register_prepared_statement(session.session_id, &name, sql, param_count)?;

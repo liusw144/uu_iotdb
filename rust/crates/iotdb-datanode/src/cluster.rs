@@ -3387,6 +3387,20 @@ impl ClusterRuntime {
                 ports.push(Some(TsValue::Int32(dn.location.client_rpc_port as i32)));
                 versions.push(Some(TsValue::Text(Binary::from_str_utf8(IOTDB_VERSION))));
             }
+            if show_cn {
+                for an in &ov.ai_nodes {
+                    nids.push(Some(TsValue::Int32(an.location.node_id)));
+                    ntypes.push(Some(TsValue::Text(Binary::from_str_utf8("AINode"))));
+                    statuses.push(Some(TsValue::Text(Binary::from_str_utf8(
+                        Self::status_label(an.status),
+                    ))));
+                    addrs.push(Some(TsValue::Text(Binary::from_str_utf8(
+                        &an.location.internal_ip,
+                    ))));
+                    ports.push(Some(TsValue::Int32(an.location.internal_port as i32)));
+                    versions.push(Some(TsValue::Text(Binary::from_str_utf8(IOTDB_VERSION))));
+                }
+            }
             let blk = TsBlock::new(
                 vec![0; nids.len()],
                 vec![
@@ -3421,6 +3435,51 @@ impl ClusterRuntime {
                 ],
                 ignore_time_stamp: true,
                 tsblock_frames: vec![frame],
+            });
+        }
+
+        if tokens.as_slice() == ["SHOW", "AINODES"] {
+            let mut nids = Vec::with_capacity(ov.ai_nodes.len());
+            let mut statuses = Vec::with_capacity(ov.ai_nodes.len());
+            let mut addrs = Vec::with_capacity(ov.ai_nodes.len());
+            let mut ports = Vec::with_capacity(ov.ai_nodes.len());
+            for an in &ov.ai_nodes {
+                nids.push(Some(TsValue::Int32(an.location.node_id)));
+                statuses.push(Some(TsValue::Text(Binary::from_str_utf8(
+                    Self::status_label(an.status),
+                ))));
+                addrs.push(Some(TsValue::Text(Binary::from_str_utf8(
+                    &an.location.internal_ip,
+                ))));
+                ports.push(Some(TsValue::Int32(an.location.internal_port as i32)));
+            }
+            let frames = if nids.is_empty() {
+                Vec::new()
+            } else {
+                let blk = TsBlock::new(
+                    vec![0; nids.len()],
+                    vec![
+                        TsColumn::new(TSDataType::Int32, nids),
+                        TsColumn::new(TSDataType::Text, statuses),
+                        TsColumn::new(TSDataType::Text, addrs),
+                        TsColumn::new(TSDataType::Int32, ports),
+                    ],
+                )
+                .ok()?;
+                vec![blk.serialize_to_bytes().ok()?]
+            };
+            return Some(InternalRpcResponse {
+                code: TSStatusCode::SuccessStatus.code(),
+                message: "OK".to_string(),
+                columns: vec![
+                    "NodeID".into(),
+                    "Status".into(),
+                    "InternalAddress".into(),
+                    "InternalPort".into(),
+                ],
+                data_types: vec!["INT32".into(), "TEXT".into(), "TEXT".into(), "INT32".into()],
+                ignore_time_stamp: true,
+                tsblock_frames: frames,
             });
         }
 

@@ -16,6 +16,9 @@ use tokio_rustls::TlsAcceptor;
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 
+use crate::ainode_ops::{
+    try_execute_ainode_sql_async, try_execute_standalone_show_cluster_with_ainode,
+};
 use crate::auth::TablePrivilege;
 use crate::catalog::normalize_ident;
 use crate::cluster::execute_tree_insert_tablet_local;
@@ -447,6 +450,29 @@ impl RestServer {
                 );
             }
         };
+        if let Some(resp) =
+            try_execute_ainode_sql_async(&self.server, &req.sql, username, false).await
+        {
+            let msg = resp
+                .status
+                .message
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| {
+                    if resp.status.code == TSStatusCode::SuccessStatus.code() {
+                        "EXECUTE_STATEMENT_SUCCESS".to_string()
+                    } else {
+                        "ERROR".to_string()
+                    }
+                });
+            return (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: resp.status.code,
+                    message: msg,
+                }),
+            );
+        }
         let cluster_rt = self.server.cluster.read().clone();
         let res = match cluster_rt {
             Some(rt) => {
@@ -527,6 +553,64 @@ impl RestServer {
         offset_secs: i32,
         iso_time: bool,
     ) -> (u16, &'static str, Value) {
+        if let Some(resp) = try_execute_ainode_sql_async(&self.server, sql, username, false).await {
+            let msg = resp
+                .status
+                .message
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "OK".to_string());
+            let cols: Vec<String> = resp
+                .columns
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.to_string())
+                .collect();
+            let frames: Vec<Vec<u8>> = resp
+                .query_result
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.to_vec())
+                .collect();
+            return Self::render_tree_frames_resp(
+                resp.status.code,
+                &msg,
+                cols,
+                resp.ignore_time_stamp.unwrap_or(true),
+                frames,
+                offset_secs,
+                iso_time,
+            );
+        }
+        if let Some(resp) =
+            try_execute_standalone_show_cluster_with_ainode(&self.server, sql, username, false)
+        {
+            let msg = resp
+                .status
+                .message
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "OK".to_string());
+            let cols: Vec<String> = resp
+                .columns
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.to_string())
+                .collect();
+            let frames: Vec<Vec<u8>> = resp
+                .query_result
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.to_vec())
+                .collect();
+            return Self::render_tree_frames_resp(
+                resp.status.code,
+                &msg,
+                cols,
+                resp.ignore_time_stamp.unwrap_or(true),
+                frames,
+                offset_secs,
+                iso_time,
+            );
+        }
         let cluster_rt = self.server.cluster.read().clone();
         if let Some(rt) = cluster_rt {
             if !sql
@@ -1050,25 +1134,69 @@ impl RestServer {
             f.eq_ignore_ascii_case("iso8601") || f.eq_ignore_ascii_case("rfc3339")
         });
         let _ = password;
-        let cluster_rt = self.server.cluster.read().clone();
-        let resp = if let Some(rt) = cluster_rt {
-            if req
-                .sql
-                .trim()
-                .trim_end_matches(';')
-                .trim()
-                .eq_ignore_ascii_case("SHOW TIMEZONE")
-            {
+        let resp = if let Some(ai_resp) =
+            try_execute_ainode_sql_async(&self.server, &req.sql, username, true).await
+        {
+            ai_resp
+        } else if let Some(sc_resp) =
+            try_execute_standalone_show_cluster_with_ainode(&self.server, &req.sql, username, true)
+        {
+            sc_resp
+        } else {
+            let cluster_rt = self.server.cluster.read().clone();
+            if let Some(rt) = cluster_rt {
+                if req
+                    .sql
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim()
+                    .eq_ignore_ascii_case("SHOW TIMEZONE")
+                {
+                    let session_id = self.server.sessions.create_authenticated_session(
+                        username,
+                        &zone_id,
+                        SqlDialect::Table,
+                        req.database.clone(),
+                    );
+                    let r = execute_statement_with_auth(
+                        &req.sql,
+                        session_id,
+                        1,
+                        &self.server.sessions,
+                        &self.server.catalog,
+                        &self.server.storage,
+                        Some(&self.server.auth),
+                        Some(&self.server.audit),
+                    );
+                    let _ = self.server.sessions.close_session(session_id);
+                    r
+                } else {
+                    rt.execute_table_sql(
+                        &self.server,
+                        &req.sql,
+                        username,
+                        req.database.clone(),
+                        None,
+                        1,
+                    )
+                    .await
+                }
+            } else {
                 let session_id = self.server.sessions.create_authenticated_session(
                     username,
                     &zone_id,
                     SqlDialect::Table,
                     req.database.clone(),
                 );
-                let r = execute_statement_with_auth(
+                let stmt_id = self
+                    .server
+                    .sessions
+                    .request_statement_id(session_id)
+                    .unwrap_or(1);
+                let resp = execute_statement_with_auth(
                     &req.sql,
                     session_id,
-                    1,
+                    stmt_id,
                     &self.server.sessions,
                     &self.server.catalog,
                     &self.server.storage,
@@ -1076,42 +1204,8 @@ impl RestServer {
                     Some(&self.server.audit),
                 );
                 let _ = self.server.sessions.close_session(session_id);
-                r
-            } else {
-                rt.execute_table_sql(
-                    &self.server,
-                    &req.sql,
-                    username,
-                    req.database.clone(),
-                    None,
-                    1,
-                )
-                .await
+                resp
             }
-        } else {
-            let session_id = self.server.sessions.create_authenticated_session(
-                username,
-                &zone_id,
-                SqlDialect::Table,
-                req.database.clone(),
-            );
-            let stmt_id = self
-                .server
-                .sessions
-                .request_statement_id(session_id)
-                .unwrap_or(1);
-            let resp = execute_statement_with_auth(
-                &req.sql,
-                session_id,
-                stmt_id,
-                &self.server.sessions,
-                &self.server.catalog,
-                &self.server.storage,
-                Some(&self.server.auth),
-                Some(&self.server.audit),
-            );
-            let _ = self.server.sessions.close_session(session_id);
-            resp
         };
 
         if resp.status.code != TSStatusCode::SuccessStatus.code() {

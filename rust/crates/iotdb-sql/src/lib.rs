@@ -7,11 +7,11 @@ pub mod parser;
 pub mod tree;
 
 pub use ast::{
-    AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
-    AuthHolderType, ColumnDefinition, PreparedLiteral, QualifiedName, Statement,
-    TableAuthStatement,
+    AINodeStatement, AlterTableAction, AstColumnCategory, AstTablePrivilegeKind,
+    AstTablePrivilegeScope, AuthHolderType, ColumnDefinition, PreparedLiteral, QualifiedName,
+    Statement, TableAuthStatement,
 };
-pub use parser::{parse_sql, IoTDBDialect};
+pub use parser::{parse_ainode_statement, parse_sql, IoTDBDialect};
 pub use tree::{
     parse_tree_sql, AlignedMeasurementDef, TreeAlterTimeseriesOp, TreeLiteral, TreeSelectItem,
     TreeSelectStatement, TreeStatement,

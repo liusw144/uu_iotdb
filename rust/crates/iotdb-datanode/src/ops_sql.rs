@@ -39,7 +39,10 @@ pub fn try_execute_tree_ops_sql(
     let up = trimmed.to_ascii_uppercase();
 
     // `LOAD '<path>' [WITH (...)] [ON_SUCCESS='delete|none'] [DATABASE_LEVEL=N] ...`
-    if up.starts_with("LOAD ") && !up.starts_with("LOAD CONFIGURATION") {
+    if up.starts_with("LOAD ")
+        && !up.starts_with("LOAD CONFIGURATION")
+        && !up.starts_with("LOAD MODEL ")
+    {
         check_ops_priv(auth, user)?;
         let (path_str, opts) = parse_load_tsfile_sql(trimmed)?;
         let _report =
@@ -104,7 +107,10 @@ pub fn try_execute_table_ops_sql(
     let user = &session.username;
 
     // `LOAD '<path>' ...`
-    if up.starts_with("LOAD ") && !up.starts_with("LOAD CONFIGURATION") {
+    if up.starts_with("LOAD ")
+        && !up.starts_with("LOAD CONFIGURATION")
+        && !up.starts_with("LOAD MODEL ")
+    {
         if let Some(a) = auth {
             check_ops_priv(a, user)?;
         }

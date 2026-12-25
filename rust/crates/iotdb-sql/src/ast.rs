@@ -163,10 +163,43 @@ pub enum PreparedLiteral {
     Blob(Vec<u8>),
 }
 
+/// Structured AINode & AI model management SQL statements (shared by Tree & Table dialects).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AINodeStatement {
+    /// `SHOW AINODES`
+    ShowAINodes,
+    /// `REMOVE AINODE [<node_id>]`
+    RemoveAINode { node_id: Option<i32> },
+    /// `SHOW AI_DEVICES`
+    ShowAIDevices,
+    /// `CREATE MODEL <model_id> USING URI '<uri>'`
+    CreateModel { model_id: String, uri: String },
+    /// `DROP MODEL <model_id>`
+    DropModel { model_id: String },
+    /// `SHOW MODELS [DETAILS] [<model_id>]`
+    ShowModels {
+        model_id: Option<String>,
+        details: bool,
+    },
+    /// `LOAD MODEL <model_id> TO DEVICES '<d1>'[, '<d2>', ...]`
+    LoadModel {
+        model_id: String,
+        device_ids: Vec<String>,
+    },
+    /// `UNLOAD MODEL <model_id> FROM DEVICES '<d1>'[, '<d2>', ...]`
+    UnloadModel {
+        model_id: String,
+        device_ids: Vec<String>,
+    },
+    /// `SHOW LOADED MODELS ['<d1>'[, '<d2>', ...]]`
+    ShowLoadedModels { device_ids: Vec<String> },
+}
+
 /// Top-level IoTDB 2.0.12 table-model SQL AST.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     Auth(TableAuthStatement),
+    AINode(AINodeStatement),
     Prepare {
         name: String,
         sql: String,
