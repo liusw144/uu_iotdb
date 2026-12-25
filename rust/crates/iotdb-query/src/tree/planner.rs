@@ -203,6 +203,53 @@ pub fn plan_tree_select(
                     });
                 }
             }
+
+            // Transparently expand matching Tree Logical Views to their underlying physical source series.
+            let matched_views = schema.show_logical_views(&pattern)?;
+            for view in matched_views {
+                let src_pat = PartialPath::parse(&view.source_path)?;
+                let Some(src_info) = schema
+                    .show_timeseries(&src_pat, false, None)?
+                    .into_iter()
+                    .next()
+                else {
+                    continue;
+                };
+                let src_p = PartialPath::parse(&src_info.full_path)?;
+                let src_device = src_p
+                    .device_path()
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                let src_meas = src_p.measurement().to_string();
+                let view_p = PartialPath::parse(&view.view_path)?;
+                let view_meas = view_p.measurement().to_string();
+                let output_name = if let Some(alias) = &item.alias {
+                    alias.clone()
+                } else if let Some(ref a) = agg {
+                    if stmt.align_by_device {
+                        format!("{}({view_meas})", a.display_name())
+                    } else {
+                        format!("{}({})", a.display_name(), view.view_path)
+                    }
+                } else if stmt.align_by_device {
+                    view_meas
+                } else {
+                    view.view_path.clone()
+                };
+                let dedup_key = (
+                    view.view_path.clone(),
+                    agg.as_ref().map(|a| a.display_name()),
+                );
+                if seen_keys.insert(dedup_key) {
+                    expanded.push(ExpandedSeries {
+                        info: src_info,
+                        device_path: src_device,
+                        measurement: src_meas,
+                        agg: agg.clone(),
+                        output_name,
+                    });
+                }
+            }
         }
     }
 

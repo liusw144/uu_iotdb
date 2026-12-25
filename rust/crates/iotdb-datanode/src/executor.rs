@@ -38,6 +38,7 @@ use crate::guard::AuditLogger;
 use crate::prepared::{bind_prepared_sql, prepare_sql_template};
 use crate::session::{ClientSession, SessionManager, SqlDialect};
 use crate::storage_engine::StorageEngine;
+use crate::template_view::{expand_table_views_in_sql, try_execute_table_view_ddl};
 use crate::tsblock::{TsBlock, TsColumn};
 use crate::write::execute_insert_sql;
 
@@ -856,6 +857,23 @@ fn exec_ast(
                 is_table,
             )
         }
+        Statement::IoTDBAdmin { ref kind, ref raw } => {
+            if let Some(resp) = try_execute_table_view_ddl(
+                kind,
+                raw,
+                session,
+                statement_id,
+                catalog,
+                auth,
+                is_table,
+            )? {
+                return Ok(resp);
+            }
+            Err(IoTDBError::status(
+                TSStatusCode::UnsupportedOperation,
+                format!("statement execution not yet implemented: IoTDBAdmin({kind})"),
+            ))
+        }
         Statement::Delete(del) => {
             if let Some(a) = auth {
                 let (db, tbl) = extract_delete_target(&del, session)?;
@@ -1157,6 +1175,7 @@ fn execute_select_query(
     auth: Option<&Authorizer>,
     is_table: bool,
 ) -> Result<TsExecuteStatementResp> {
+    let expanded_sql = expand_table_views_in_sql(sql, session.database.as_deref(), catalog)?;
     let providers = build_all_providers(session, catalog, storage, auth)?;
     let allow_read_tsfile = match auth {
         Some(a) => check_any_system_priv(
@@ -1176,7 +1195,7 @@ fn execute_select_query(
     let result_set = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| {
             handle.block_on(execute_query_sql_with_tvf_config(
-                sql,
+                &expanded_sql,
                 providers,
                 tvf_config,
                 tvf_registry,
@@ -1188,7 +1207,7 @@ fn execute_select_query(
             .build()
             .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
         rt.block_on(execute_query_sql_with_tvf_config(
-            sql,
+            &expanded_sql,
             providers,
             tvf_config,
             tvf_registry,
@@ -1316,6 +1335,7 @@ fn execute_explain_sql(
     } else {
         after_explain
     };
+    let expanded_sql = expand_table_views_in_sql(inner_sql, session.database.as_deref(), catalog)?;
     let providers = build_all_providers(session, catalog, storage, auth)?;
     let allow_read_tsfile = match auth {
         Some(a) => check_any_system_priv(
@@ -1334,7 +1354,7 @@ fn execute_explain_sql(
     let lines = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| {
             handle.block_on(explain_query_sql_with_options(
-                inner_sql,
+                &expanded_sql,
                 providers,
                 analyze,
                 tvf_config,
@@ -1347,7 +1367,7 @@ fn execute_explain_sql(
             .build()
             .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
         rt.block_on(explain_query_sql_with_options(
-            inner_sql,
+            &expanded_sql,
             providers,
             analyze,
             tvf_config,

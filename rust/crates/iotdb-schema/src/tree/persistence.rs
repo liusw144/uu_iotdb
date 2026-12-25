@@ -1,6 +1,7 @@
 // Ported from: iotdb-core/datanode/src/main/java/org/apache/iotdb/db/schemaengine/schemaregion/logfile/SchemaLogWriter.java
 // Ported from: iotdb-core/datanode/src/main/java/org/apache/iotdb/db/schemaengine/schemaregion/impl/SchemaRegionMemoryImpl.java
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,10 +11,18 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use super::mtree::{
-    AlterTimeseriesOp, DeviceSchemaInfo, MTree, MeasurementInfo, MeasurementSpec, TagFilter,
-    TimeseriesSchemaInfo,
+    match_pattern_nodes, AlterTimeseriesOp, DeviceSchemaInfo, MTree, MeasurementInfo,
+    MeasurementSpec, TagFilter, TimeseriesSchemaInfo,
 };
 use super::tag::TagManager;
+use super::template::TemplateManager;
+
+/// Persistent Tree-model Logical View definition mapping `view_path -> source_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalViewDef {
+    pub view_path: String,
+    pub source_path: String,
+}
 
 const MLOG_MAGIC: &[u8; 4] = b"MLOG";
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MTRE";
@@ -205,10 +214,13 @@ impl SchemaLogFile {
 }
 
 /// Thread-safe tree-model `SchemaRegion` combining `MTree`, `TagManager` (`tlog.txt`),
-/// `SchemaLogFile` (`mlog.bin`), and atomic `mtree-1.snapshot` checkpoints.
+/// `SchemaLogFile` (`mlog.bin`), atomic `mtree-1.snapshot` checkpoints,
+/// `TemplateManager` (`templates.snapshot`), and Tree `LogicalViewDef`s (`views.snapshot`).
 pub struct SchemaRegion {
     dir: Option<PathBuf>,
     inner: RwLock<SchemaRegionInner>,
+    templates: TemplateManager,
+    logical_views: RwLock<BTreeMap<String, LogicalViewDef>>,
 }
 
 struct SchemaRegionInner {
@@ -227,11 +239,13 @@ impl SchemaRegion {
                 tags: TagManager::new_in_memory(),
                 mlog: None,
             }),
+            templates: TemplateManager::new_in_memory(),
+            logical_views: RwLock::new(BTreeMap::new()),
         }
     }
 
     /// Opens or recovers a persistent `SchemaRegion` from `dir`
-    /// (`mtree-1.snapshot` + `tlog.txt` + `mlog.bin`).
+    /// (`mtree-1.snapshot` + `tlog.txt` + `mlog.bin` + `templates.snapshot` + `views.snapshot`).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(|e| {
@@ -267,6 +281,21 @@ impl SchemaRegion {
         }
 
         let mlog = SchemaLogFile::open(&mlog_path)?;
+        let templates = TemplateManager::open(&dir)?;
+        let views_path = dir.join("views.snapshot");
+        let logical_views: BTreeMap<String, LogicalViewDef> = if views_path.exists() {
+            let bytes = fs::read(&views_path).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("read views: {e}"),
+                )
+            })?;
+            serde_json::from_slice(&bytes).map_err(|e| {
+                IoTDBError::status(TSStatusCode::MetadataError, format!("decode views: {e}"))
+            })?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             dir: Some(dir),
             inner: RwLock::new(SchemaRegionInner {
@@ -274,7 +303,157 @@ impl SchemaRegion {
                 tags,
                 mlog: Some(mlog),
             }),
+            templates,
+            logical_views: RwLock::new(logical_views),
         })
+    }
+
+    /// Returns the persistent [`TemplateManager`] attached to this `SchemaRegion`.
+    pub fn templates(&self) -> &TemplateManager {
+        &self.templates
+    }
+
+    /// Automatically activates a mounted schema template on `device_path` if one is set on or above
+    /// `device_path` and not yet activated. Returns the activated template name if newly activated.
+    pub fn auto_activate_template_if_mounted(
+        &self,
+        device_path: &PartialPath,
+    ) -> Result<Option<String>> {
+        if self.templates.is_activated(device_path)
+            || !self.templates.has_mounted_template_for(device_path)
+        {
+            return Ok(None);
+        }
+        let name = self.templates.activate_template(device_path, self)?;
+        Ok(Some(name))
+    }
+
+    fn persist_views_locked(&self, views: &BTreeMap<String, LogicalViewDef>) -> Result<()> {
+        let Some(ref dir) = self.dir else {
+            return Ok(());
+        };
+        let snap = dir.join("views.snapshot");
+        let tmp = dir.join("views.snapshot.tmp");
+        let bytes = serde_json::to_vec(views).map_err(|e| {
+            IoTDBError::status(TSStatusCode::MetadataError, format!("encode views: {e}"))
+        })?;
+        fs::write(&tmp, &bytes).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("write views: {e}"),
+            )
+        })?;
+        fs::rename(&tmp, &snap).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("rename views: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// `CREATE [LOGICAL] VIEW <view_path> AS <source_path>`
+    pub fn create_logical_view(
+        &self,
+        view_path: &PartialPath,
+        source_path: &PartialPath,
+    ) -> Result<()> {
+        let view_str = view_path.to_string();
+        let src_str = source_path.to_string();
+        if view_path.nodes().len() < 3 || view_path.nodes()[0] != "root" {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalPath,
+                format!("illegal logical view path '{view_str}'"),
+            ));
+        }
+        // Reject conflict with an existing physical timeseries.
+        if let Some(dev) = view_path.device_path() {
+            if self
+                .get_measurement(&dev, view_path.measurement())
+                .is_some()
+            {
+                return Err(IoTDBError::status(
+                    TSStatusCode::TimeseriesAlreadyExist,
+                    format!("physical timeseries '{view_str}' already exists"),
+                ));
+            }
+        }
+        let mut guard = self.logical_views.write();
+        if guard.contains_key(&view_str) {
+            return Err(IoTDBError::status(
+                TSStatusCode::TimeseriesAlreadyExist,
+                format!("logical view '{view_str}' already exists"),
+            ));
+        }
+        guard.insert(
+            view_str.clone(),
+            LogicalViewDef {
+                view_path: view_str,
+                source_path: src_str,
+            },
+        );
+        self.persist_views_locked(&guard)?;
+        Ok(())
+    }
+
+    /// `ALTER [LOGICAL] VIEW <view_path> AS <new_source_path>`
+    pub fn alter_logical_view(
+        &self,
+        view_path: &PartialPath,
+        new_source_path: &PartialPath,
+    ) -> Result<()> {
+        let view_str = view_path.to_string();
+        let mut guard = self.logical_views.write();
+        let Some(def) = guard.get_mut(&view_str) else {
+            return Err(IoTDBError::status(
+                TSStatusCode::PathNotExist,
+                format!("logical view '{view_str}' does not exist"),
+            ));
+        };
+        def.source_path = new_source_path.to_string();
+        self.persist_views_locked(&guard)?;
+        Ok(())
+    }
+
+    /// `DROP / DELETE [LOGICAL] VIEW <pattern>`
+    pub fn drop_logical_view(&self, pattern: &PartialPath) -> Result<usize> {
+        let mut guard = self.logical_views.write();
+        let mut to_remove = Vec::new();
+        for view_str in guard.keys() {
+            let vp = PartialPath::parse(view_str)?;
+            if match_pattern_nodes(pattern.nodes(), vp.nodes(), false) {
+                to_remove.push(view_str.clone());
+            }
+        }
+        if to_remove.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::PathNotExist,
+                format!("no logical view matches '{pattern}'"),
+            ));
+        }
+        for k in &to_remove {
+            guard.remove(k);
+        }
+        self.persist_views_locked(&guard)?;
+        Ok(to_remove.len())
+    }
+
+    /// `SHOW [LOGICAL] VIEW [<pattern>]`
+    pub fn show_logical_views(&self, pattern: &PartialPath) -> Result<Vec<LogicalViewDef>> {
+        let guard = self.logical_views.read();
+        let mut out = Vec::new();
+        for def in guard.values() {
+            let vp = PartialPath::parse(&def.view_path)?;
+            if match_pattern_nodes(pattern.nodes(), vp.nodes(), false) {
+                out.push(def.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Look up an exact logical view by full path.
+    pub fn get_logical_view(&self, view_path: &str) -> Option<LogicalViewDef> {
+        self.logical_views.read().get(view_path).cloned()
     }
 
     pub fn create_database(&self, db_path: &PartialPath, ttl: Option<i64>) -> Result<()> {

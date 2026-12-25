@@ -408,6 +408,181 @@ impl TemplateManager {
             .map(|(d, _)| d.clone())
             .collect()
     }
+
+    /// Returns `true` if any template is mounted at or above `device_path`.
+    pub fn has_mounted_template_for(&self, device_path: &PartialPath) -> bool {
+        let dev_str = device_path.to_string();
+        let guard = self.state.read();
+        guard
+            .mount_points
+            .keys()
+            .any(|mp| dev_str == *mp || dev_str.starts_with(&format!("{mp}.")))
+    }
+
+    /// Returns `true` if a template is already activated on `device_path`.
+    pub fn is_activated(&self, device_path: &PartialPath) -> bool {
+        let dev_str = device_path.to_string();
+        self.state.read().activated_devices.contains_key(&dev_str)
+    }
+
+    /// Returns all `(mount_path, template_name)` pairs.
+    pub fn show_all_mount_points(&self) -> Vec<(String, String)> {
+        self.state
+            .read()
+            .mount_points
+            .iter()
+            .map(|(p, t)| (p.clone(), t.clone()))
+            .collect()
+    }
+
+    /// Removes a measurement from a template if the template is not currently in use.
+    pub fn prune_template(&self, name: &str, measurement: &str) -> Result<()> {
+        let mut guard = self.state.write();
+        if guard.mount_points.values().any(|t| t == name)
+            || guard.activated_devices.values().any(|t| t == name)
+        {
+            return Err(IoTDBError::status(
+                TSStatusCode::TemplateIsInUse,
+                format!("cannot prune template '{name}' while it is set or activated"),
+            ));
+        }
+        let tpl = guard.templates.get_mut(name).ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::UndefinedTemplate,
+                format!("template '{name}' does not exist"),
+            )
+        })?;
+        if tpl.measurements.remove(measurement).is_none() {
+            return Err(IoTDBError::status(
+                TSStatusCode::PathNotExist,
+                format!("measurement '{measurement}' not found in template '{name}'"),
+            ));
+        }
+        self.persist_locked(&guard)?;
+        Ok(())
+    }
+}
+
+/// Encodes a schema template into the Apache IoTDB Java client wire format
+/// (`org.apache.iotdb.isession.template.Template.serialize(OutputStream)`).
+pub fn encode_client_serialized_template(
+    name: &str,
+    is_aligned: bool,
+    specs: &[MeasurementSpec],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_rw_str(&mut out, name);
+    out.push(u8::from(is_aligned));
+    for spec in specs {
+        write_rw_str(&mut out, "");
+        out.push(u8::from(is_aligned));
+        write_rw_str(&mut out, &spec.name);
+        out.push(spec.data_type.serialize());
+        out.push(spec.encoding.serialize());
+        out.push(spec.compressor.serialize());
+    }
+    out
+}
+
+/// Decodes `TSCreateSchemaTemplateReq.serializedTemplate` produced by Java/Python IoTDB clients
+/// (`Template.serialize(OutputStream)`).
+pub fn decode_client_serialized_template(
+    bytes: &[u8],
+) -> Result<(String, bool, Vec<MeasurementSpec>)> {
+    let mut pos = 0usize;
+    let name = read_rw_str(bytes, &mut pos)?;
+    let is_share_time = read_rw_bool(bytes, &mut pos)?;
+    let mut is_aligned = is_share_time;
+    let mut specs = Vec::new();
+
+    while pos < bytes.len() {
+        let prefix = read_rw_str(bytes, &mut pos)?;
+        let node_aligned = read_rw_bool(bytes, &mut pos)?;
+        if node_aligned {
+            is_aligned = true;
+        }
+        let meas_name = read_rw_str(bytes, &mut pos)?;
+        let full_name = if prefix.is_empty() {
+            meas_name
+        } else {
+            format!("{prefix}.{meas_name}")
+        };
+        let dt_byte = read_rw_u8(bytes, &mut pos)?;
+        let enc_byte = read_rw_u8(bytes, &mut pos)?;
+        let comp_byte = read_rw_u8(bytes, &mut pos)?;
+        let dt = tsfile::enums::TSDataType::deserialize(dt_byte).map_err(|_| {
+            IoTDBError::status(
+                TSStatusCode::CreateTemplateError,
+                format!("unknown TSDataType byte {dt_byte} in serialized template"),
+            )
+        })?;
+        let enc = tsfile::enums::TSEncoding::deserialize(enc_byte).map_err(|_| {
+            IoTDBError::status(
+                TSStatusCode::CreateTemplateError,
+                format!("unknown TSEncoding byte {enc_byte} in serialized template"),
+            )
+        })?;
+        let comp = tsfile::enums::CompressionType::deserialize(comp_byte).map_err(|_| {
+            IoTDBError::status(
+                TSStatusCode::CreateTemplateError,
+                format!("unknown CompressionType byte {comp_byte} in serialized template"),
+            )
+        })?;
+        specs.push(MeasurementSpec::new(full_name, dt, enc, comp));
+    }
+
+    Ok((name, is_aligned, specs))
+}
+
+fn write_rw_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn read_rw_u8(bytes: &[u8], pos: &mut usize) -> Result<u8> {
+    if *pos >= bytes.len() {
+        return Err(IoTDBError::status(
+            TSStatusCode::CreateTemplateError,
+            "unexpected EOF decoding serialized template",
+        ));
+    }
+    let b = bytes[*pos];
+    *pos += 1;
+    Ok(b)
+}
+
+fn read_rw_bool(bytes: &[u8], pos: &mut usize) -> Result<bool> {
+    Ok(read_rw_u8(bytes, pos)? != 0)
+}
+
+fn read_rw_str(bytes: &[u8], pos: &mut usize) -> Result<String> {
+    if *pos + 4 > bytes.len() {
+        return Err(IoTDBError::status(
+            TSStatusCode::CreateTemplateError,
+            "unexpected EOF decoding string length in serialized template",
+        ));
+    }
+    let len = i32::from_be_bytes([
+        bytes[*pos],
+        bytes[*pos + 1],
+        bytes[*pos + 2],
+        bytes[*pos + 3],
+    ]);
+    *pos += 4;
+    if len < 0 || *pos + (len as usize) > bytes.len() {
+        return Err(IoTDBError::status(
+            TSStatusCode::CreateTemplateError,
+            format!("invalid string length {len} in serialized template"),
+        ));
+    }
+    let slice = &bytes[*pos..*pos + (len as usize)];
+    *pos += len as usize;
+    String::from_utf8(slice.to_vec()).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::CreateTemplateError,
+            format!("invalid UTF-8 in serialized template: {e}"),
+        )
+    })
 }
 
 fn is_ancestor_or_descendant(a: &str, b: &str) -> bool {

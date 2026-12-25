@@ -21,6 +21,7 @@ use crate::auth::{Authorizer, SystemPrivilege, TreePrivilege};
 use crate::region_migrate::parse_cluster_ops_sql;
 use crate::session::ClientSession;
 use crate::storage_engine::StorageEngine;
+use crate::template_view::try_execute_tree_template_or_view_sql;
 use crate::tree_write::{execute_tree_ddl_or_insert_sql, TreeWriteConfig};
 use crate::tsblock::{TsBlock, TsColumn};
 
@@ -76,6 +77,9 @@ fn execute_tree_statement_inner(
         return Ok(resp);
     }
     if let Some(resp) = try_execute_cluster_show(trimmed, user, auth, schema, storage)? {
+        return Ok(resp);
+    }
+    if let Some(resp) = try_execute_tree_template_or_view_sql(trimmed, user, auth, schema)? {
         return Ok(resp);
     }
     if parse_cluster_ops_sql(trimmed).is_some() {

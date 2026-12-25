@@ -16,6 +16,7 @@ pub mod rest;
 pub mod rpc;
 pub mod session;
 pub mod storage_engine;
+pub mod template_view;
 pub mod tls;
 pub mod tree_executor;
 pub mod tree_write;
@@ -26,7 +27,9 @@ pub use auth::{
     md5_hex, Authorizer, PrivilegeSet, RoleRecord, SystemPrivilege, TablePrivilege, TableScope,
     TreePrivilege, UserRecord,
 };
-pub use catalog::{Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEntry, TableMeta};
+pub use catalog::{
+    Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEntry, TableMeta, TableViewMeta,
+};
 pub use cluster::{
     decode_thrift_msg, encode_thrift_msg, execute_tree_insert_tablet_local, route_data_write,
     spawn_datanode_cluster_loop, ClusterCacheBroadcaster, ClusterPartitionCache, ClusterRuntime,

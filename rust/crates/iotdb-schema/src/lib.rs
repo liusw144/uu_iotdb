@@ -4,7 +4,8 @@
 pub mod tree;
 
 pub use tree::{
-    AlterTimeseriesOp, DeviceSchemaInfo, DeviceTemplate, MTree, MeasurementInfo, MeasurementSpec,
+    decode_client_serialized_template, encode_client_serialized_template, AlterTimeseriesOp,
+    DeviceSchemaInfo, DeviceTemplate, LogicalViewDef, MTree, MeasurementInfo, MeasurementSpec,
     SchemaLogFile, SchemaRegion, SchemaRegionLogEntry, TagFilter, TagLogFile, TagManager,
     TemplateManager, TimeseriesSchemaInfo,
 };

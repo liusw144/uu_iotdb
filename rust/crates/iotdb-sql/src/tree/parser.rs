@@ -172,7 +172,7 @@ impl TreeParser {
             return self.parse_create_aligned_timeseries();
         }
         if self.eat_kw("TIMESERIES") {
-            if self.peek().is_keyword("OF") {
+            if self.peek().is_keyword("OF") || self.peek().is_keyword("USING") {
                 let rest = self.collect_balanced_until_eof()?;
                 return Ok(TreeStatement::AdminCommand {
                     verb: "CREATE TIMESERIES".to_string(),

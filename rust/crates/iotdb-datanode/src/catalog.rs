@@ -16,6 +16,7 @@ use tsfile::enums::TSDataType;
 const DATABASES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("databases");
 const TABLES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("tables");
 const DEVICES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("devices");
+const VIEWS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("views");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
 const NEXT_DATA_REGION_ID_KEY: &str = "next_data_region_id";
@@ -351,6 +352,18 @@ impl DeviceEntry {
     }
 }
 
+/// Persistent Table-model View metadata (`CREATE [OR REPLACE] VIEW ... AS SELECT ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableViewMeta {
+    pub database: String,
+    pub name: String,
+    pub query_sql: String,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
 #[derive(Default)]
 struct CatalogState {
     databases: BTreeMap<String, DatabaseMeta>,
@@ -358,6 +371,8 @@ struct CatalogState {
     tables: BTreeMap<(String, String), TableMeta>,
     /// Key: `(database, table)` -> `(persistence_key -> DeviceEntry)`
     devices: BTreeMap<(String, String), BTreeMap<String, DeviceEntry>>,
+    /// Key: `(database, view_name)`
+    views: BTreeMap<(String, String), TableViewMeta>,
     next_data_region_id: i32,
 }
 
@@ -384,6 +399,7 @@ impl Catalog {
                 let _ = write_txn.open_table(DATABASES_TABLE).map_err(redb_err)?;
                 let _ = write_txn.open_table(TABLES_TABLE).map_err(redb_err)?;
                 let _ = write_txn.open_table(DEVICES_TABLE).map_err(redb_err)?;
+                let _ = write_txn.open_table(VIEWS_TABLE).map_err(redb_err)?;
                 let _ = write_txn.open_table(META_TABLE).map_err(redb_err)?;
             }
             write_txn.commit().map_err(redb_err)?;
@@ -429,6 +445,15 @@ impl Catalog {
                     .entry((dev.database.clone(), dev.table.clone()))
                     .or_default()
                     .insert(k.value().to_string(), dev);
+            }
+
+            let view_tbl = read_txn.open_table(VIEWS_TABLE).map_err(redb_err)?;
+            for entry in view_tbl.iter().map_err(redb_err)? {
+                let (_, val) = entry.map_err(redb_err)?;
+                let view: TableViewMeta = serde_json::from_str(val.value()).map_err(json_err)?;
+                state
+                    .views
+                    .insert((view.database.clone(), view.name.clone()), view);
             }
         }
 
@@ -528,6 +553,13 @@ impl Catalog {
             }
         }
 
+        let view_keys: Vec<(String, String)> = guard
+            .views
+            .keys()
+            .filter(|(db, _)| db == &norm)
+            .cloned()
+            .collect();
+
         let write_txn = self.db.begin_write().map_err(redb_err)?;
         {
             let mut db_tbl = write_txn.open_table(DATABASES_TABLE).map_err(redb_err)?;
@@ -541,6 +573,11 @@ impl Catalog {
             for dk in &device_keys {
                 dev_tbl.remove(dk.as_str()).map_err(redb_err)?;
             }
+            let mut view_tbl = write_txn.open_table(VIEWS_TABLE).map_err(redb_err)?;
+            for (d, v) in &view_keys {
+                let k = table_key(d, v);
+                view_tbl.remove(k.as_str()).map_err(redb_err)?;
+            }
         }
         write_txn.commit().map_err(redb_err)?;
 
@@ -548,6 +585,9 @@ impl Catalog {
         for tk in table_keys {
             guard.tables.remove(&tk);
             guard.devices.remove(&tk);
+        }
+        for vk in view_keys {
+            guard.views.remove(&vk);
         }
         Ok(())
     }
@@ -1015,6 +1055,111 @@ impl Catalog {
             .tables
             .insert((meta.database.clone(), meta.name.clone()), meta);
         Ok(())
+    }
+    // -----------------------------------------------------------------------
+    // Table View operations (`CREATE [OR REPLACE] VIEW ... AS SELECT ...`)
+    // -----------------------------------------------------------------------
+
+    pub fn create_view(
+        &self,
+        database: &str,
+        name: &str,
+        query_sql: String,
+        columns: Vec<String>,
+        comment: Option<String>,
+        or_replace: bool,
+    ) -> Result<TableViewMeta> {
+        let db = normalize_ident(database);
+        let view = normalize_ident(name);
+        if view.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                "view name must not be empty",
+            ));
+        }
+        let mut guard = self.state.write();
+        if !guard.databases.contains_key(&db) {
+            return Err(IoTDBError::status(
+                TSStatusCode::DatabaseNotExist,
+                format!("Database {db} doesn't exist"),
+            ));
+        }
+        if guard.tables.contains_key(&(db.clone(), view.clone())) {
+            return Err(IoTDBError::status(
+                TSStatusCode::TableAlreadyExists,
+                format!("Table '{db}.{view}' already exists"),
+            ));
+        }
+        if !or_replace && guard.views.contains_key(&(db.clone(), view.clone())) {
+            return Err(IoTDBError::status(
+                TSStatusCode::TableAlreadyExists,
+                format!("View '{db}.{view}' already exists"),
+            ));
+        }
+        let meta = TableViewMeta {
+            database: db.clone(),
+            name: view.clone(),
+            query_sql,
+            columns,
+            comment,
+        };
+        let key = table_key(&db, &view);
+        let json = serde_json::to_string(&meta).map_err(json_err)?;
+        let write_txn = self.db.begin_write().map_err(redb_err)?;
+        {
+            let mut tbl = write_txn.open_table(VIEWS_TABLE).map_err(redb_err)?;
+            tbl.insert(key.as_str(), json.as_str()).map_err(redb_err)?;
+        }
+        write_txn.commit().map_err(redb_err)?;
+        guard.views.insert((db, view), meta.clone());
+        Ok(meta)
+    }
+
+    pub fn drop_view(&self, database: &str, name: &str, if_exists: bool) -> Result<()> {
+        let db = normalize_ident(database);
+        let view = normalize_ident(name);
+        let mut guard = self.state.write();
+        if !guard.views.contains_key(&(db.clone(), view.clone())) {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(IoTDBError::status(
+                TSStatusCode::TableNotExists,
+                format!("View '{db}.{view}' does not exist"),
+            ));
+        }
+        let key = table_key(&db, &view);
+        let write_txn = self.db.begin_write().map_err(redb_err)?;
+        {
+            let mut tbl = write_txn.open_table(VIEWS_TABLE).map_err(redb_err)?;
+            tbl.remove(key.as_str()).map_err(redb_err)?;
+        }
+        write_txn.commit().map_err(redb_err)?;
+        guard.views.remove(&(db, view));
+        Ok(())
+    }
+
+    pub fn get_view(&self, database: &str, name: &str) -> Option<TableViewMeta> {
+        let db = normalize_ident(database);
+        let view = normalize_ident(name);
+        self.state.read().views.get(&(db, view)).cloned()
+    }
+
+    pub fn list_views(&self, database: &str) -> Result<Vec<TableViewMeta>> {
+        let db = normalize_ident(database);
+        let guard = self.state.read();
+        if !guard.databases.contains_key(&db) {
+            return Err(IoTDBError::status(
+                TSStatusCode::DatabaseNotExist,
+                format!("Database {db} doesn't exist"),
+            ));
+        }
+        Ok(guard
+            .views
+            .iter()
+            .filter(|((d, _), _)| d == &db)
+            .map(|(_, v)| v.clone())
+            .collect())
     }
 }
 

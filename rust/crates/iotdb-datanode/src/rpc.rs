@@ -11,19 +11,22 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use iotdb_common::{PartialPath, TSStatusCode, IOTDB_VERSION};
 use iotdb_query::TreeLastCache;
-use iotdb_schema::SchemaRegion;
+use iotdb_schema::{decode_client_serialized_template, MeasurementSpec, SchemaRegion};
 use iotdb_thrift::client::{
-    ServerProperties, TsAggregationQueryReq, TsBackupConfigurationResp, TsCloseOperationReq,
-    TsCloseSessionReq, TsConnectionInfo, TsConnectionInfoResp, TsConnectionType,
-    TsCreateAlignedTimeseriesReq, TsCreateMultiTimeseriesReq, TsCreateTimeseriesReq,
-    TsDeallocatePreparedReq, TsDeleteDataReq, TsExecuteBatchStatementReq, TsExecutePreparedReq,
-    TsExecuteStatementReq, TsExecuteStatementResp, TsFastLastDataQueryForOneDeviceReq,
-    TsFastLastDataQueryForOnePrefixPathReq, TsFetchMetadataReq, TsFetchMetadataResp,
-    TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp, TsInsertRecordReq,
-    TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
+    ServerProperties, TCreateTimeseriesUsingSchemaTemplateReq, TsAggregationQueryReq,
+    TsAppendSchemaTemplateReq, TsBackupConfigurationResp, TsCloseOperationReq, TsCloseSessionReq,
+    TsConnectionInfo, TsConnectionInfoResp, TsConnectionType, TsCreateAlignedTimeseriesReq,
+    TsCreateMultiTimeseriesReq, TsCreateSchemaTemplateReq, TsCreateTimeseriesReq,
+    TsDeallocatePreparedReq, TsDeleteDataReq, TsDropSchemaTemplateReq, TsExecuteBatchStatementReq,
+    TsExecutePreparedReq, TsExecuteStatementReq, TsExecuteStatementResp,
+    TsFastLastDataQueryForOneDeviceReq, TsFastLastDataQueryForOnePrefixPathReq, TsFetchMetadataReq,
+    TsFetchMetadataResp, TsFetchResultsReq, TsFetchResultsResp, TsGetTimeZoneResp,
+    TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
     TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
     TsInsertTabletsReq, TsLastDataQueryReq, TsOpenSessionReq, TsOpenSessionResp, TsPrepareReq,
-    TsPrepareResp, TsProtocolVersion, TsRawDataQueryReq, TsSetTimeZoneReq,
+    TsPrepareResp, TsProtocolVersion, TsPruneSchemaTemplateReq, TsQueryTemplateReq,
+    TsQueryTemplateResp, TsRawDataQueryReq, TsSetSchemaTemplateReq, TsSetTimeZoneReq,
+    TsUnsetSchemaTemplateReq,
 };
 use iotdb_thrift::common::{TAggregationType, TsStatus};
 use iotdb_thrift::pilota::thrift::binary::TBinaryProtocol;
@@ -451,6 +454,30 @@ impl ClientRpcServer {
             )),
             DecodedRpcCall::DeallocatePreparedStatement(req) => {
                 RpcReply::Status(self.handle_deallocate_prepared_statement(req))
+            }
+            DecodedRpcCall::CreateSchemaTemplate(req) => {
+                RpcReply::Status(self.handle_create_schema_template(req))
+            }
+            DecodedRpcCall::AppendSchemaTemplate(req) => {
+                RpcReply::Status(self.handle_append_schema_template(req))
+            }
+            DecodedRpcCall::PruneSchemaTemplate(req) => {
+                RpcReply::Status(self.handle_prune_schema_template(req))
+            }
+            DecodedRpcCall::QuerySchemaTemplate(req) => {
+                RpcReply::QueryTemplate(self.handle_query_schema_template(req))
+            }
+            DecodedRpcCall::SetSchemaTemplate(req) => {
+                RpcReply::Status(self.handle_set_schema_template(req))
+            }
+            DecodedRpcCall::UnsetSchemaTemplate(req) => {
+                RpcReply::Status(self.handle_unset_schema_template(req))
+            }
+            DecodedRpcCall::DropSchemaTemplate(req) => {
+                RpcReply::Status(self.handle_drop_schema_template(req))
+            }
+            DecodedRpcCall::CreateTimeseriesUsingSchemaTemplate(req) => {
+                RpcReply::Status(self.handle_create_timeseries_using_schema_template(req))
             }
             DecodedRpcCall::Unknown(name) => {
                 warn!("unimplemented RPC method: {name}");
@@ -1658,6 +1685,351 @@ impl ClientRpcServer {
         }
     }
 
+    fn check_template_rpc_priv(&self, username: &str) -> Option<TsStatus> {
+        if self
+            .auth
+            .check_system_privilege(username, SystemPrivilege::ExtendTemplate)
+            .is_ok()
+            || self
+                .auth
+                .check_system_privilege(username, SystemPrivilege::Maintain)
+                .is_ok()
+            || self
+                .auth
+                .check_system_privilege(username, SystemPrivilege::System)
+                .is_ok()
+        {
+            return None;
+        }
+        Some(err_status(
+            TSStatusCode::NoPermission,
+            format!("User '{username}' lacks EXTEND_TEMPLATE / MAINTAIN privilege"),
+        ))
+    }
+
+    pub fn handle_create_schema_template(&self, req: TsCreateSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        let (decoded_name, is_aligned, specs) =
+            match decode_client_serialized_template(req.serialized_template.as_ref()) {
+                Ok(v) => v,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+        let final_name = if req.name.is_empty() {
+            decoded_name
+        } else {
+            req.name.to_string()
+        };
+        match self
+            .tree_schema
+            .templates()
+            .create_template(final_name, is_aligned, specs)
+        {
+            Ok(_) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    pub fn handle_append_schema_template(&self, req: TsAppendSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        let n = req.measurements.len();
+        if req.data_types.len() != n || req.encodings.len() != n || req.compressors.len() != n {
+            return err_status(
+                TSStatusCode::IllegalParameter,
+                "appendSchemaTemplate arrays have mismatched lengths".to_string(),
+            );
+        }
+        let mut specs = Vec::with_capacity(n);
+        for i in 0..n {
+            let Ok(dt) = tsfile::enums::TSDataType::deserialize(req.data_types[i] as u8) else {
+                return err_status(
+                    TSStatusCode::IllegalParameter,
+                    "invalid TSDataType".to_string(),
+                );
+            };
+            let Ok(enc) = tsfile::enums::TSEncoding::deserialize(req.encodings[i] as u8) else {
+                return err_status(
+                    TSStatusCode::IllegalParameter,
+                    "invalid TSEncoding".to_string(),
+                );
+            };
+            let Ok(comp) = tsfile::enums::CompressionType::deserialize(req.compressors[i] as u8)
+            else {
+                return err_status(
+                    TSStatusCode::IllegalParameter,
+                    "invalid CompressionType".to_string(),
+                );
+            };
+            specs.push(MeasurementSpec::new(
+                req.measurements[i].to_string(),
+                dt,
+                enc,
+                comp,
+            ));
+        }
+        match self.tree_schema.templates().alter_template_append(
+            req.name.as_str(),
+            specs,
+            &self.tree_schema,
+        ) {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    pub fn handle_prune_schema_template(&self, req: TsPruneSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        match self
+            .tree_schema
+            .templates()
+            .prune_template(req.name.as_str(), req.path.as_str())
+        {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    pub fn handle_query_schema_template(&self, req: TsQueryTemplateReq) -> TsQueryTemplateResp {
+        if self.sessions.get_session(req.session_id).is_none() {
+            return TsQueryTemplateResp {
+                status: err_status(
+                    TSStatusCode::NotLogin,
+                    format!("session {} is not logged in", req.session_id),
+                ),
+                query_type: req.query_type,
+                ..Default::default()
+            };
+        }
+        let tpls = self.tree_schema.templates();
+        let name = req.name.as_str();
+        match req.query_type {
+            0 => match tpls.get_template(name) {
+                Some(t) => TsQueryTemplateResp {
+                    status: ok_status(),
+                    query_type: req.query_type,
+                    count: Some(t.measurements.len() as i32),
+                    ..Default::default()
+                },
+                None => TsQueryTemplateResp {
+                    status: err_status(
+                        TSStatusCode::UndefinedTemplate,
+                        format!("template '{name}' does not exist"),
+                    ),
+                    query_type: req.query_type,
+                    ..Default::default()
+                },
+            },
+            1 | 2 => match tpls.get_template(name) {
+                Some(t) => {
+                    let exists = req
+                        .measurement
+                        .as_deref()
+                        .is_some_and(|m| t.measurements.contains_key(m));
+                    TsQueryTemplateResp {
+                        status: ok_status(),
+                        query_type: req.query_type,
+                        result: Some(exists),
+                        ..Default::default()
+                    }
+                }
+                None => TsQueryTemplateResp {
+                    status: err_status(
+                        TSStatusCode::UndefinedTemplate,
+                        format!("template '{name}' does not exist"),
+                    ),
+                    query_type: req.query_type,
+                    ..Default::default()
+                },
+            },
+            3 => match tpls.get_template(name) {
+                Some(t) => TsQueryTemplateResp {
+                    status: ok_status(),
+                    query_type: req.query_type,
+                    measurements: Some(
+                        t.measurements
+                            .keys()
+                            .map(|k| FastStr::from(k.clone()))
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+                None => TsQueryTemplateResp {
+                    status: err_status(
+                        TSStatusCode::UndefinedTemplate,
+                        format!("template '{name}' does not exist"),
+                    ),
+                    query_type: req.query_type,
+                    ..Default::default()
+                },
+            },
+            4 => TsQueryTemplateResp {
+                status: ok_status(),
+                query_type: req.query_type,
+                measurements: Some(
+                    tpls.show_paths_set_template(name)
+                        .into_iter()
+                        .map(FastStr::from)
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            5 => TsQueryTemplateResp {
+                status: ok_status(),
+                query_type: req.query_type,
+                measurements: Some(
+                    tpls.show_paths_using_template(name)
+                        .into_iter()
+                        .map(FastStr::from)
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            _ => TsQueryTemplateResp {
+                status: ok_status(),
+                query_type: req.query_type,
+                measurements: Some(
+                    tpls.show_templates()
+                        .into_iter()
+                        .map(|t| FastStr::from(t.name))
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn handle_set_schema_template(&self, req: TsSetSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let mount_path = match PartialPath::parse(req.prefix_path.as_str()) {
+            Ok(p) => p,
+            Err(e) => return err_status(e.status_code(), e.to_string()),
+        };
+        if let Err(e) = self.auth.check_tree_privilege(
+            &session.username,
+            &mount_path,
+            TreePrivilege::WriteSchema,
+        ) {
+            return err_status(e.status_code(), e.to_string());
+        }
+        match self
+            .tree_schema
+            .templates()
+            .set_template(req.template_name.as_str(), &mount_path)
+        {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    pub fn handle_unset_schema_template(&self, req: TsUnsetSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let mount_path = match PartialPath::parse(req.prefix_path.as_str()) {
+            Ok(p) => p,
+            Err(e) => return err_status(e.status_code(), e.to_string()),
+        };
+        if let Err(e) = self.auth.check_tree_privilege(
+            &session.username,
+            &mount_path,
+            TreePrivilege::WriteSchema,
+        ) {
+            return err_status(e.status_code(), e.to_string());
+        }
+        match self
+            .tree_schema
+            .templates()
+            .unset_template(req.template_name.as_str(), &mount_path)
+        {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    pub fn handle_drop_schema_template(&self, req: TsDropSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        match self
+            .tree_schema
+            .templates()
+            .drop_template(req.template_name.as_str())
+        {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    pub fn handle_create_timeseries_using_schema_template(
+        &self,
+        req: TCreateTimeseriesUsingSchemaTemplateReq,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        for dev in &req.device_path_list {
+            let dev_path = match PartialPath::parse(dev.as_str()) {
+                Ok(p) => p,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            if let Err(e) = self.auth.check_tree_privilege(
+                &session.username,
+                &dev_path,
+                TreePrivilege::WriteSchema,
+            ) {
+                return err_status(e.status_code(), e.to_string());
+            }
+            if let Err(e) = self
+                .tree_schema
+                .templates()
+                .activate_template(&dev_path, &self.tree_schema)
+            {
+                return err_status(e.status_code(), e.to_string());
+            }
+        }
+        ok_status()
+    }
+
     fn handle_delete_data(&self, req: TsDeleteDataReq) -> TsStatus {
         let t0 = std::time::Instant::now();
         let Some(session) = self.sessions.get_session(req.session_id) else {
@@ -2331,6 +2703,14 @@ enum DecodedRpcCall {
     PrepareStatement(TsPrepareReq),
     ExecutePreparedStatement(TsExecutePreparedReq),
     DeallocatePreparedStatement(TsDeallocatePreparedReq),
+    CreateSchemaTemplate(TsCreateSchemaTemplateReq),
+    AppendSchemaTemplate(TsAppendSchemaTemplateReq),
+    PruneSchemaTemplate(TsPruneSchemaTemplateReq),
+    QuerySchemaTemplate(TsQueryTemplateReq),
+    SetSchemaTemplate(TsSetSchemaTemplateReq),
+    UnsetSchemaTemplate(TsUnsetSchemaTemplateReq),
+    DropSchemaTemplate(TsDropSchemaTemplateReq),
+    CreateTimeseriesUsingSchemaTemplate(TCreateTimeseriesUsingSchemaTemplateReq),
     Unknown(String),
 }
 
@@ -2346,6 +2726,7 @@ enum RpcReply {
     ConnectionInfo(TsConnectionInfoResp),
     BackupConfiguration(TsBackupConfigurationResp),
     Prepare(TsPrepareResp),
+    QueryTemplate(TsQueryTemplateResp),
     AppException(String),
 }
 
@@ -2463,6 +2844,26 @@ fn decode_rpc_call_sync<I: TInputProtocol>(
         "deallocatePreparedStatement" => {
             DecodedRpcCall::DeallocatePreparedStatement(read_single_struct_arg(iprot)?)
         }
+        "createSchemaTemplate" => {
+            DecodedRpcCall::CreateSchemaTemplate(read_single_struct_arg(iprot)?)
+        }
+        "appendSchemaTemplate" => {
+            DecodedRpcCall::AppendSchemaTemplate(read_single_struct_arg(iprot)?)
+        }
+        "pruneSchemaTemplate" => {
+            DecodedRpcCall::PruneSchemaTemplate(read_single_struct_arg(iprot)?)
+        }
+        "querySchemaTemplate" => {
+            DecodedRpcCall::QuerySchemaTemplate(read_single_struct_arg(iprot)?)
+        }
+        "setSchemaTemplate" => DecodedRpcCall::SetSchemaTemplate(read_single_struct_arg(iprot)?),
+        "unsetSchemaTemplate" => {
+            DecodedRpcCall::UnsetSchemaTemplate(read_single_struct_arg(iprot)?)
+        }
+        "dropSchemaTemplate" => DecodedRpcCall::DropSchemaTemplate(read_single_struct_arg(iprot)?),
+        "createTimeseriesUsingSchemaTemplate" => {
+            DecodedRpcCall::CreateTimeseriesUsingSchemaTemplate(read_single_struct_arg(iprot)?)
+        }
         other => {
             skip_args_struct(iprot)?;
             DecodedRpcCall::Unknown(other.to_string())
@@ -2490,6 +2891,7 @@ fn encode_rpc_reply<O: TOutputProtocol>(
         RpcReply::ConnectionInfo(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::BackupConfiguration(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::Prepare(r) => write_struct_reply(oprot, method, seq_id, r),
+        RpcReply::QueryTemplate(r) => write_struct_reply(oprot, method, seq_id, r),
         RpcReply::AppException(msg) => write_application_exception(oprot, method, seq_id, msg),
     }
 }

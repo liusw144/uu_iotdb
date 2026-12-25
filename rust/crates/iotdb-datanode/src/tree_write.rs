@@ -206,6 +206,9 @@ fn ensure_device_measurements(
         }
     };
 
+    // 1.5. Auto-activate a mounted Schema Template on this device if one is set at or above it.
+    let _ = schema.auto_activate_template_if_mounted(device_path)?;
+
     // 2. Check alignment conflict if device already exists.
     if let Some(existing_aligned) = schema.is_device_aligned(device_path) {
         if existing_aligned != is_aligned {
