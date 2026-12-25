@@ -32,7 +32,7 @@
 | **M2** | 分布式存储与集群高可用深化（DataRegion 持久化共识、在线迁移搬迁、分布式 DDL/聚合、IPv6） | **P0** | 从“提示移交集群”升级为“强持久化生产集群” | `4 / 4` ✅ |
 | **M3** | IoTDB 2.0.12 高级 SQL、时序函数、TVF 与运维语法 | **P1** | 对齐 2.0.12 分析能力（FFT/M4/`read_tsfile`/`ASOF JOIN`/速率函数/模板与视图） | `5 / 5` ✅ |
 | **M4** | AINode 全链路打通与官方 Python 实机联调 | **P1** | 原生支持时序大模型与统计预测（含零依赖纯 Rust 兜底） | `4 / 4` ✅ |
-| **M5** | 数据流与插件生态接入服务端（Pipe / Subscription / Trigger / UDF / CQ） | **P1/P2** | 将 `iotdb-plugin-host` 从库级骨架全面接入生产运行时 | `2 / 4` |
+| **M5** | 数据流与插件生态接入服务端（Pipe / Subscription / Trigger / UDF / CQ） | **P1/P2** | 将 `iotdb-plugin-host` 从库级骨架全面接入生产运行时 | `4 / 4` ✅ |
 | **M6** | 企业级安全、存储高级特性与 CLI 工具链对等 | **P2** | 加密、大对象、分层存储、证书热载与批处理工具全齐 | `0 / 2` |
 
 ---
@@ -326,7 +326,7 @@
 - **实现要点**：接入 `CREATE/DROP/SHOW TOPIC`、`SHOW CREATE TOPIC`、`SHOW SUBSCRIPTIONS` SQL 与订阅拉取/ACK 协议（基于 M5.1 的 Pipe 采集管线复用事件流）。
 - **验收标准**：新增 `subscription_e2e_tests.rs`，覆盖消费者组订阅、消费偏移确认与断线重消费。
 
-#### - [ ] **M5.3 Trigger（触发器）与 UDF/UDAF/UDTF SQL 接入**
+#### - [x] **M5.3 Trigger（触发器）与 UDF/UDAF/UDTF SQL 接入**
 - **上游参考**：`iotdb-core/datanode/src/main/java/org/apache/iotdb/db/trigger/`、`iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/transformation/dag/udf/`
 - **Rust 目标文件**：`rust/crates/iotdb-plugin-host/src/{trigger.rs,udf.rs}`、`rust/crates/iotdb-datanode/src/{tree_write.rs,tree_executor.rs,executor.rs}`
 - **实现要点**：
@@ -334,7 +334,7 @@
   2. 接入 `CREATE/DROP/SHOW FUNCTIONS` SQL，支持内置原生 Rust 函数库注册及动态库/WASM/可选 JNI 扩展。
 - **验收标准**：新增 `trigger_and_udf_sql_tests.rs`。
 
-#### - [ ] **M5.4 Continuous Query（CQ 连续查询）**
+#### - [x] **M5.4 Continuous Query（CQ 连续查询）**
 - **Rust 目标文件**：`rust/crates/iotdb-sql/src/tree/`、`rust/crates/iotdb-datanode/src/tree_executor.rs`、新增 `cq.rs`
 - **实现要点**：支持 `CREATE CONTINUOUS QUERY <id> RESAMPLE EVERY <interval> FOR <range> BEGIN SELECT ... INTO ... END`、`DROP/SHOW CONTINUOUS QUERIES`，持久化 CQ 元数据并由 Tokio 后台调度器定时触发 `execute_tree_advanced_query_sql` 回写目标序列。
 - **验收标准**：新增 `continuous_query_tests.rs`。

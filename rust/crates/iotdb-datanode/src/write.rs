@@ -10,6 +10,7 @@ use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use iotdb_plan_serde::{
     InsertTabletNode, RelationalInsertTabletNode, TsTableColumnCategory, WritePlanNode,
 };
+use iotdb_plugin_host::TriggerEvent;
 use iotdb_thrift::client::TsInsertTabletReq;
 use sqlparser::ast::{Expr, Insert, SetExpr, UnaryOperator, Value as SqlValue};
 use tsfile::enums::{CompressionType, TSDataType, TSEncoding};
@@ -136,11 +137,25 @@ pub fn write_table_batch(
     }
 
     if !schemas.is_empty() {
+        let trigger_capture = storage.triggers.has_triggers().then(|| {
+            let names: Vec<String> = schemas.iter().map(|s| s.measurement_name.clone()).collect();
+            (names, times.clone(), col_values.clone())
+        });
+        if let Some((ref names, ref ts_ref, ref cols_ref)) = trigger_capture {
+            storage.triggers.fire_table_write(
+                TriggerEvent::BeforeInsert,
+                &db_name,
+                &tbl_name,
+                names,
+                ts_ref,
+                cols_ref,
+            )?;
+        }
         let node = RelationalInsertTabletNode {
             inner: InsertTabletNode {
                 plan_node_id: "0".to_string(),
                 search_index: 0,
-                device_path: tbl_name,
+                device_path: tbl_name.clone(),
                 schemas,
                 times,
                 columns: col_values,
@@ -152,6 +167,16 @@ pub fn write_table_batch(
         region
             .lock()
             .write(&WritePlanNode::RelationalInsertTablet(node))?;
+        if let Some((ref names, ref ts_ref, ref cols_ref)) = trigger_capture {
+            storage.triggers.fire_table_write(
+                TriggerEvent::AfterInsert,
+                &db_name,
+                &tbl_name,
+                names,
+                ts_ref,
+                cols_ref,
+            )?;
+        }
     }
 
     Ok(())

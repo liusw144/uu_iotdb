@@ -12,6 +12,8 @@ java-compat = ["iotdb-storage/java-compat"]
 
 [dependencies]
 anyhow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 bytes.workspace = true
 clap.workspace = true
 iotdb-common.workspace = true

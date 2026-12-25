@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::catalog::{normalize_ident, DatabaseMeta};
 use crate::pipe_runtime::PipeEventHub;
+use crate::trigger_udf_runtime::TriggerRuntime;
 
 /// Non-blocking on-disk storage usage summary for one database (`SHOW DISK_USAGE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,12 +51,15 @@ pub struct StorageEngine {
     memtable_flush_threshold_bytes: AtomicU64,
     auto_flushes_total: AtomicU64,
     pub pipe_hub: Arc<PipeEventHub>,
+    pub triggers: Arc<TriggerRuntime>,
 }
 
 impl StorageEngine {
     pub fn new(datanode_dir: impl AsRef<Path>) -> Self {
         let dir = datanode_dir.as_ref().to_path_buf();
         let quotas = load_space_quotas(&dir).unwrap_or_default();
+        let triggers = TriggerRuntime::open(&dir)
+            .unwrap_or_else(|_| TriggerRuntime::open(&std::env::temp_dir()).expect("trigger rt"));
         Self {
             datanode_dir: dir,
             regions: RwLock::new(HashMap::new()),
@@ -68,6 +72,7 @@ impl StorageEngine {
             memtable_flush_threshold_bytes: AtomicU64::new(256 * 1024 * 1024),
             auto_flushes_total: AtomicU64::new(0),
             pipe_hub: Arc::new(PipeEventHub::new()),
+            triggers: Arc::new(triggers),
         }
     }
 

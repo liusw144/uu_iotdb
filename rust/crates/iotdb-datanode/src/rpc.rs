@@ -53,6 +53,7 @@ use crate::ainode_ops::{
 use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege, TreePrivilege};
 use crate::catalog::{normalize_ident, Catalog};
 use crate::cluster::{encode_thrift_msg, ClusterRuntime};
+use crate::cq::{try_execute_cq_sql, ContinuousQueryRuntime};
 use crate::executor::execute_statement_with_forecast_backend;
 use crate::guard::{
     reload_runtime_configuration, AuditLogger, DiskWatermarkMonitor, MemoryManager,
@@ -78,6 +79,7 @@ use crate::tree_write::{
     execute_tree_insert_string_records_of_one_device, execute_tree_insert_tablet,
     execute_tree_insert_tablets, TreeWriteConfig,
 };
+use crate::trigger_udf_runtime::{try_execute_trigger_udf_sql, UdfRuntime};
 use crate::tsblock::{TsBlock, TsColumn};
 use crate::write::handle_insert_tablet_rpc;
 
@@ -114,6 +116,8 @@ pub struct ClientRpcServer {
     pub local_ainode: Arc<LocalAINodeRegistry>,
     pub pipe_runtime: Arc<PipeRuntime>,
     pub subscription_runtime: Arc<SubscriptionRuntime>,
+    pub udf_runtime: Arc<UdfRuntime>,
+    pub cq_runtime: Arc<ContinuousQueryRuntime>,
     pub active_connections: Arc<AtomicU64>,
     pub cluster: RwLock<Option<Arc<ClusterRuntime>>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
@@ -182,17 +186,28 @@ impl ClientRpcServer {
             root,
             Arc::clone(&storage.pipe_hub),
         )?);
-        let tree_schema = SchemaRegion::open(root.join("system").join("schema").join("tree"))?;
+        let udf_runtime = Arc::new(UdfRuntime::open(root)?);
+        let cq_runtime = Arc::new(ContinuousQueryRuntime::open(root)?);
+        let tree_schema = Arc::new(SchemaRegion::open(
+            root.join("system").join("schema").join("tree"),
+        )?);
+        let storage = Arc::new(storage);
+        let tree_last_cache = Arc::new(TreeLastCache::new());
+        cq_runtime.start_all_schedulers(
+            Arc::clone(&tree_schema),
+            Arc::clone(&storage),
+            Arc::clone(&tree_last_cache),
+        );
         let auth = Arc::new(Authorizer::open(root.join("system").join("users"))?);
         let audit = AuditLogger::open(root.join("system").join("audit.log"))?;
         let disk_monitor = DiskWatermarkMonitor::new(root, disk_min_free_bytes);
         Ok(Self {
             sessions: Arc::new(SessionManager::with_authorizer(Arc::clone(&auth))),
             catalog: Arc::new(catalog),
-            storage: Arc::new(storage),
-            tree_schema: Arc::new(tree_schema),
+            storage,
+            tree_schema,
             tree_write_config: TreeWriteConfig::default(),
-            tree_last_cache: Arc::new(TreeLastCache::new()),
+            tree_last_cache,
             auth,
             memory: Arc::new(MemoryManager::new(max_memory_bytes)),
             audit: Arc::new(audit),
@@ -209,6 +224,8 @@ impl ClientRpcServer {
             local_ainode: Arc::new(LocalAINodeRegistry::open(root)),
             pipe_runtime,
             subscription_runtime,
+            udf_runtime,
+            cq_runtime,
             active_connections: Arc::new(AtomicU64::new(0)),
             cluster: RwLock::new(None),
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
@@ -890,6 +907,8 @@ impl ClientRpcServer {
             is_table_dialect,
         )
         .or_else(|| try_execute_subscription_sql(self, &req.statement, &username, is_table_dialect))
+        .or_else(|| try_execute_trigger_udf_sql(self, &req.statement, &username, is_table_dialect))
+        .or_else(|| try_execute_cq_sql(self, &req.statement, &username, is_table_dialect))
         {
             return self
                 .finalize_execute_statement_resp(
@@ -1085,9 +1104,14 @@ impl ClientRpcServer {
                 .unwrap_or(ai_resp);
         }
         if let Some(mut pipe_resp) =
-            try_execute_pipe_sql(self, None, &req.statement, &username, is_table_dialect).or_else(
-                || try_execute_subscription_sql(self, &req.statement, &username, is_table_dialect),
-            )
+            try_execute_pipe_sql(self, None, &req.statement, &username, is_table_dialect)
+                .or_else(|| {
+                    try_execute_subscription_sql(self, &req.statement, &username, is_table_dialect)
+                })
+                .or_else(|| {
+                    try_execute_trigger_udf_sql(self, &req.statement, &username, is_table_dialect)
+                })
+                .or_else(|| try_execute_cq_sql(self, &req.statement, &username, is_table_dialect))
         {
             return self
                 .finalize_execute_statement_resp(

@@ -6,6 +6,7 @@ pub mod ainode_ops;
 pub mod auth;
 pub mod catalog;
 pub mod cluster;
+pub mod cq;
 pub mod executor;
 pub mod guard;
 pub mod load_export;
@@ -25,6 +26,7 @@ pub mod template_view;
 pub mod tls;
 pub mod tree_executor;
 pub mod tree_write;
+pub mod trigger_udf_runtime;
 pub mod tsblock;
 pub mod write;
 
@@ -49,6 +51,10 @@ pub use cluster::{
     spawn_datanode_cluster_loop, ClusterCacheBroadcaster, ClusterPartitionCache, ClusterRuntime,
     DataNodeInternalRpcClient, DataNodeInternalRpcServer, DataRegionConsensusManager,
     DistributedQueryResult, DistributedTcpExchange, InternalRpcCommand, InternalRpcResponse,
+};
+pub use cq::{
+    parse_cq_sql, try_execute_cq_sql, ContinuousQueryMeta, ContinuousQueryRuntime, CqSqlCommand,
+    CqTimeoutPolicy,
 };
 pub use executor::{
     execute_statement, execute_statement_with_auth, execute_statement_with_forecast_backend,
@@ -97,5 +103,9 @@ pub use tree_write::{
     execute_tree_insert_records_of_one_device, execute_tree_insert_string_record,
     execute_tree_insert_string_records, execute_tree_insert_string_records_of_one_device,
     execute_tree_insert_tablet, execute_tree_insert_tablets, TreeWriteConfig,
+};
+pub use trigger_udf_runtime::{
+    parse_trigger_udf_sql, try_execute_trigger_udf_sql, TriggerHandlerFactory, TriggerRuntime,
+    TriggerUdfSqlCommand, UdfExecutorFactory, UdfRuntime, DEFAULT_TRIGGER_TIMEOUT_MS,
 };
 pub use tsblock::{ColumnEncoding, TsBlock, TsColumn};

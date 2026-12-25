@@ -23,6 +23,7 @@ use crate::ainode_ops::{
 use crate::auth::TablePrivilege;
 use crate::catalog::normalize_ident;
 use crate::cluster::execute_tree_insert_tablet_local;
+use crate::cq::try_execute_cq_sql;
 use crate::executor::execute_statement_with_forecast_backend;
 use crate::pipe_runtime::try_execute_pipe_sql;
 use crate::rpc::ClientRpcServer;
@@ -30,6 +31,7 @@ use crate::session::{ClientSession, SqlDialect};
 use crate::subscription_runtime::try_execute_subscription_sql;
 use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::execute_tree_ddl_or_insert_sql;
+use crate::trigger_udf_runtime::try_execute_trigger_udf_sql;
 use crate::tsblock::TsBlock;
 use crate::write::handle_insert_tablet_rpc;
 
@@ -459,6 +461,8 @@ impl RestServer {
                 try_execute_pipe_sql(&self.server, Some(&self.server), &req.sql, username, false)
             })
             .or_else(|| try_execute_subscription_sql(&self.server, &req.sql, username, false))
+            .or_else(|| try_execute_trigger_udf_sql(&self.server, &req.sql, username, false))
+            .or_else(|| try_execute_cq_sql(&self.server, &req.sql, username, false))
         {
             let msg = resp
                 .status
@@ -566,6 +570,8 @@ impl RestServer {
                 try_execute_pipe_sql(&self.server, Some(&self.server), sql, username, false)
             })
             .or_else(|| try_execute_subscription_sql(&self.server, sql, username, false))
+            .or_else(|| try_execute_trigger_udf_sql(&self.server, sql, username, false))
+            .or_else(|| try_execute_cq_sql(&self.server, sql, username, false))
         {
             let msg = resp
                 .status
@@ -1192,6 +1198,8 @@ impl RestServer {
         } else if let Some(pipe_resp) =
             try_execute_pipe_sql(&self.server, Some(&self.server), &req.sql, username, true)
                 .or_else(|| try_execute_subscription_sql(&self.server, &req.sql, username, true))
+                .or_else(|| try_execute_trigger_udf_sql(&self.server, &req.sql, username, true))
+                .or_else(|| try_execute_cq_sql(&self.server, &req.sql, username, true))
         {
             pipe_resp
         } else if let Some(sc_resp) =

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
 use iotdb_plan_serde::{DeleteDataNode, InsertRowNode, InsertTabletNode, WritePlanNode};
+use iotdb_plugin_host::TriggerEvent;
 use iotdb_query::TreeLastCache;
 use iotdb_schema::{AlterTimeseriesOp, MeasurementSpec, SchemaRegion};
 use iotdb_sql::{parse_tree_sql, TreeAlterTimeseriesOp, TreeLiteral, TreeStatement};
@@ -358,6 +359,23 @@ pub fn write_tree_row(
         }
     }
 
+    let dev_str = device_path.to_string();
+    let trigger_cols = storage.triggers.has_triggers().then(|| {
+        coerced
+            .iter()
+            .map(|v| vec![v.clone()])
+            .collect::<Vec<Vec<Option<TsValue>>>>()
+    });
+    if let Some(ref cols) = trigger_cols {
+        storage.triggers.fire_tree_write(
+            TriggerEvent::BeforeInsert,
+            &dev_str,
+            measurements,
+            &[timestamp],
+            cols,
+        )?;
+    }
+
     let pipe_capture = storage.pipe_hub.has_listeners().then(|| {
         let dts: Vec<TSDataType> = schemas.iter().map(|s| s.data_type).collect();
         let cols: Vec<Vec<Option<TsValue>>> = coerced.iter().map(|v| vec![v.clone()]).collect();
@@ -366,7 +384,7 @@ pub fn write_tree_row(
     let node = InsertRowNode {
         plan_node_id: "0".to_string(),
         search_index: 0,
-        device_path: device_path.to_string(),
+        device_path: dev_str.clone(),
         is_aligned,
         time: timestamp,
         schemas,
@@ -375,10 +393,19 @@ pub fn write_tree_row(
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertRow(node))?;
+    if let Some(ref cols) = trigger_cols {
+        storage.triggers.fire_tree_write(
+            TriggerEvent::AfterInsert,
+            &dev_str,
+            measurements,
+            &[timestamp],
+            cols,
+        )?;
+    }
     if let Some((dts, cols)) = pipe_capture {
         storage.pipe_hub.publish_tree_write(
             &db,
-            &device_path.to_string(),
+            &dev_str,
             is_aligned,
             &[timestamp],
             measurements,
@@ -717,6 +744,21 @@ fn write_tree_tablet_raw(
         columns.push(coerced);
     }
 
+    let dev_str = device_path.to_string();
+    let trigger_capture = storage
+        .triggers
+        .has_triggers()
+        .then(|| (times.clone(), columns.clone()));
+    if let Some((ref ts_ref, ref cols_ref)) = trigger_capture {
+        storage.triggers.fire_tree_write(
+            TriggerEvent::BeforeInsert,
+            &dev_str,
+            measurements,
+            ts_ref,
+            cols_ref,
+        )?;
+    }
+
     let pipe_capture = storage.pipe_hub.has_listeners().then(|| {
         let dts: Vec<TSDataType> = schemas.iter().map(|s| s.data_type).collect();
         (dts, times.clone(), columns.clone())
@@ -724,7 +766,7 @@ fn write_tree_tablet_raw(
     let node = InsertTabletNode {
         plan_node_id: "0".to_string(),
         search_index: 0,
-        device_path: device_path.to_string(),
+        device_path: dev_str.clone(),
         is_aligned,
         times,
         schemas,
@@ -733,10 +775,19 @@ fn write_tree_tablet_raw(
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertTablet(node))?;
+    if let Some((ref ts_ref, ref cols_ref)) = trigger_capture {
+        storage.triggers.fire_tree_write(
+            TriggerEvent::AfterInsert,
+            &dev_str,
+            measurements,
+            ts_ref,
+            cols_ref,
+        )?;
+    }
     if let Some((dts, ts_copy, cols_copy)) = pipe_capture {
         storage.pipe_hub.publish_tree_write(
             &db,
-            &device_path.to_string(),
+            &dev_str,
             is_aligned,
             &ts_copy,
             measurements,
