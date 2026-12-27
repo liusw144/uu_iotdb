@@ -84,7 +84,7 @@ jobs:
           DATA_DIR=$(mktemp -d)
           ./rust/target/debug/iotdb-datanode --host 127.0.0.1 --port 6667 --rest-port 18080 --metrics-port 9091 --data-dir "$DATA_DIR" &
           DN_PID=$!
-          trap "kill $DN_PID 2>/dev/null || true; rm -rf $DATA_DIR" EXIT
+          trap 'kill $DN_PID 2>/dev/null || true; wait $DN_PID 2>/dev/null || true; rm -rf "$DATA_DIR"' EXIT
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:9091/healthz >/dev/null; then
               break
