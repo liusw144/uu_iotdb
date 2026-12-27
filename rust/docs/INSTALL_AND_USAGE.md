@@ -310,7 +310,68 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -u root -P root -q 1 \
 
 ---
 
-### 6. 运维诊断与升级迁移工具（`iotdb-tools`）
+### 6. AINode 启动、激活与时序预测使用指南
+
+UU-IoTDB 支持 **3 种 AINode 运行与激活方式**，覆盖零依赖边缘单机与完整 3C3D 官方 Python 3.11 AINode 集群联调：
+
+#### 方式 1：单机内置纯 Rust 统计预测引擎（默认即激活，零 Python 依赖）
+直接启动 `iotdb-datanode` 即可开箱使用（无需额外进程），内置 OLS 线性外推、Holt 双指数平滑与季节朴素预测，并持久化自定义模型元数据至 `system/ainode_models.json`。
+
+#### 方式 2：单机 DataNode 直连外部独立 AINode（`--ainode-endpoint`）
+启动外部官方 Python AINode（默认监听 `10810` 端口）后，通过 `--ainode-endpoint` 参数激活远程 Thrift 推理路由：
+```bash
+./rust/target/release/iotdb-datanode \
+  --data-dir ./data \
+  --host 0.0.0.0 --port 6667 \
+  --rest-port 18080 --metrics-port 9091 \
+  --ainode-endpoint 127.0.0.1:10810
+```
+
+#### 方式 3：3C3D 集群 + 官方 Apache IoTDB 2.0.12 Python 3.11 AINode（一键激活）
+通过 `rust/deploy/docker-compose-cluster.yml` 的 `--profile ainode` 拉起 `3 ConfigNode + 3 DataNode + 1 官方 Python AINode`：
+```bash
+cd rust/deploy
+docker compose -f docker-compose-cluster.yml --profile ainode up -d
+```
+- 官方 Python AINode 会自动向 `confignode-1:10710`（JSON + Thrift 双协议复用端口）注册，非 Leader 自动返回 `400` 重定向切换至 Leader；
+- ConfigNode 内置主动 `getAIHeartbeat` 探活 Watchdog，节点失联自动置为 `Unknown`，恢复后自动回到 `Running`，所有 DataNode 自动发现可用 AINode。
+
+#### AINode 管理与预测 SQL 示例（Tree / Table 双方言通用）
+```sql
+-- 1. 节点、设备与模型生命周期管理（变更操作需具备 SYSTEM / MAINTAIN 权限并写入 audit.log）
+SHOW AINODES;
+SHOW CLUSTER;
+SHOW AI_DEVICES;
+SHOW MODELS;
+SHOW MODELS DETAILS;
+CREATE MODEL my_model USING URI 'file:///path/to/model';
+LOAD MODEL my_model TO DEVICES 'cpu';
+SHOW LOADED MODELS;
+UNLOAD MODEL my_model FROM DEVICES 'cpu';
+DROP MODEL my_model;
+-- REMOVE AINODE <node_id>;
+
+-- 2. 树模型（Tree Model）预测与推理
+SELECT forecast(s1, 'MODEL_ID'='holtwinters', 'OUTPUT_LENGTH'='5', 'PRESERVE_INPUT'='true')
+FROM root.ai.d1;
+
+CALL INFERENCE(arima, "SELECT s1 FROM root.ai.d1", window=tail(12), generateTime=true, outputLength=5);
+
+-- 3. 表模型（Table Model）SQL:2016 FORECAST() 表值函数（支持 PARTITION BY 与外层 DataFusion 过滤聚合）
+SELECT * FROM FORECAST(
+    TARGETS => TABLE(sensors PARTITION BY dev ORDER BY time),
+    MODEL_ID => 'naive_forecaster',
+    OUTPUT_LENGTH => 5,
+    OUTPUT_INTERVAL => 1s,
+    PRESERVE_INPUT => true
+) WHERE is_input = false;
+```
+
+> **监控指标**：Prometheus `/metrics` 端点自动暴露 `iotdb_rust_ainodes_running`（在线 AINode 数）、`iotdb_rust_ainode_inference_total`（累计推理次数）与 `iotdb_rust_ainode_inference_duration_seconds`（推理耗时直方图）。
+
+---
+
+### 7. 运维诊断与升级迁移工具（`iotdb-tools`）
 
 ```bash
 # 交互式 SQL Shell（支持 Tree / Table 双方言与 \complete 补全）
@@ -344,7 +405,7 @@ iotdb-tools cluster-verify --source-dir /path/to/java/data --target-dir /path/to
 
 ---
 
-### 7. 开发校验与测试
+### 8. 开发校验与测试
 
 **Windows：**
 ```powershell

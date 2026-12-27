@@ -79,9 +79,58 @@ docker run -d --name uu-iotdb \
 Or deploy with Prometheus / 3C3D Cluster Compose / Kubernetes Helm Chart:
 - Standalone + Prometheus: `cd rust/deploy && docker compose up -d`
 - 3C3D Cluster: `cd rust/deploy && docker compose -f docker-compose-cluster.yml up -d`
+- 3C3D Cluster + Official Python AINode: `cd rust/deploy && docker compose -f docker-compose-cluster.yml --profile ainode up -d`
 - Kubernetes Helm: `helm install my-iotdb rust/deploy/helm/uu-iotdb`
 
-### 3. Connect with Official Clients (Zero Custom Driver Needed)
+### 3. AINode Activation & Forecasting Usage
+
+UU-IoTDB supports three AINode operating modes — from zero-dependency standalone forecasting to live 3C3D cluster interop with the unmodified official Apache IoTDB 2.0.12 Python 3.11 AINode:
+
+1. **Mode 1 — Zero-Dependency Built-In Statistical Engine (Enabled by Default)**
+   - No Python or external AINode process required. Start `iotdb-datanode` normally and run `SHOW MODELS`, `SELECT forecast(...)`, `CALL INFERENCE(...)`, or Table `FORECAST(...)` immediately (backed by pure-Rust OLS / Holt double-exponential smoothing / Seasonal Naive + `system/ainode_models.json`).
+2. **Mode 2 — Standalone DataNode Connected to an External AINode (`--ainode-endpoint`)**
+   ```bash
+   ./sbin/iotdb-datanode \
+     --host 0.0.0.0 --port 6667 --rest-port 18080 --metrics-port 9091 \
+     --data-dir ./data \
+     --ainode-endpoint 127.0.0.1:10810
+   ```
+3. **Mode 3 — 3C3D Cluster + Official Python 3.11 AINode (`--profile ainode`)**
+   ```bash
+   cd rust/deploy
+   docker compose -f docker-compose-cluster.yml --profile ainode up -d
+   ```
+   - The official `apache/iotdb:2.0.12-ainode` container automatically registers with `confignode-1:10710` (JSON + Thrift dual-protocol mux), is continuously monitored by ConfigNode's active `getAIHeartbeat` watchdog, and is auto-discovered by all DataNodes.
+
+**AINode Management & Forecasting SQL Examples:**
+```sql
+-- 1. Cluster & Model Management (Tree or Table dialect; mutating statements require SYSTEM/MAINTAIN RBAC)
+SHOW AINODES;
+SHOW CLUSTER;
+SHOW AI_DEVICES;
+SHOW MODELS;
+CREATE MODEL my_model USING URI 'file:///path/to/model';
+LOAD MODEL my_model TO DEVICES 'cpu';
+SHOW LOADED MODELS;
+UNLOAD MODEL my_model FROM DEVICES 'cpu';
+DROP MODEL my_model;
+
+-- 2. Tree-Model Forecasting & Inference
+SELECT forecast(s1, 'MODEL_ID'='holtwinters', 'OUTPUT_LENGTH'='5', 'PRESERVE_INPUT'='true') FROM root.ai.d1;
+CALL INFERENCE(arima, "SELECT s1 FROM root.ai.d1", window=tail(12), generateTime=true, outputLength=5);
+
+-- 3. Table-Model SQL:2016 FORECAST() TVF (supports PARTITION BY & outer DataFusion WHERE/GROUP BY)
+SELECT * FROM FORECAST(
+  TARGETS => TABLE(sensors PARTITION BY dev ORDER BY time),
+  MODEL_ID => 'naive_forecaster',
+  OUTPUT_LENGTH => 5,
+  OUTPUT_INTERVAL => 1s,
+  PRESERVE_INPUT => true
+) WHERE is_input = false;
+```
+Prometheus exports `iotdb_rust_ainodes_running`, `iotdb_rust_ainode_inference_total`, and `iotdb_rust_ainode_inference_duration_seconds` on `/metrics`.
+
+### 4. Connect with Official Clients (Zero Custom Driver Needed)
 - **JDBC (DBeaver / DataGrip / Java)**: `org.apache.iotdb:iotdb-jdbc:2.0.12`, driver `org.apache.iotdb.jdbc.IoTDBDriver`, URL `jdbc:iotdb://127.0.0.1:6667/` (`root`/`root`).
 - **REST OpenAPI**:
   ```bash
