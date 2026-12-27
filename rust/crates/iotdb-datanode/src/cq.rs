@@ -208,7 +208,7 @@ impl ContinuousQueryRuntime {
         if let Some(prev) = self.cancellations.write().insert(key.clone(), tx) {
             let _ = prev.send(true);
         }
-        let rt = Arc::clone(self);
+        let rt_weak = Arc::downgrade(self);
         let interval = Duration::from_millis(meta.every_interval_ms.max(20));
         handle.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -224,12 +224,26 @@ impl ContinuousQueryRuntime {
                         if *rx.borrow() {
                             break;
                         }
-                        match rt.execute_meta_once(&meta, &schema, &storage, &last_cache) {
-                            Ok(rows) => {
+                        let Some(rt) = rt_weak.upgrade() else {
+                            break;
+                        };
+                        let meta_b = meta.clone();
+                        let schema_b = Arc::clone(&schema);
+                        let storage_b = Arc::clone(&storage);
+                        let lc_b = Arc::clone(&last_cache);
+                        let res = tokio::task::spawn_blocking(move || {
+                            rt.execute_meta_once(&meta_b, &schema_b, &storage_b, &lc_b)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(rows)) => {
                                 debug!("CQ '{}' executed successfully ({rows} rows)", meta.cq_id);
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 warn!("CQ '{}' execution failed: {e}", meta.cq_id);
+                            }
+                            Err(e) => {
+                                warn!("CQ '{}' worker join error: {e}", meta.cq_id);
                             }
                         }
                     }

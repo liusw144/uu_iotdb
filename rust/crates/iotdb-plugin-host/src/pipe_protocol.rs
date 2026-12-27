@@ -415,9 +415,29 @@ impl PipeSyncReceiver {
                         "pipe handshake required before TsFile transfer",
                     ));
                 }
-                let buf = guard.in_flight_files.entry(file_name).or_default();
+                let buf = guard.in_flight_files.entry(file_name.clone()).or_default();
+                if start_offset > buf.len() as u64 {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!(
+                            "non-contiguous TsFilePiece offset {start_offset} for '{file_name}' (current len {})",
+                            buf.len()
+                        ),
+                    ));
+                }
                 let start = start_offset as usize;
-                let end = start + piece_bytes.len();
+                let end = start.checked_add(piece_bytes.len()).ok_or_else(|| {
+                    IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        "TsFilePiece offset overflow",
+                    )
+                })?;
+                if end > 256 * 1024 * 1024 {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!("in-memory Pipe TsFile '{file_name}' exceeds 256 MiB limit"),
+                    ));
+                }
                 if buf.len() < end {
                     buf.resize(end, 0);
                 }

@@ -540,7 +540,9 @@ fn find_first_asof_join(sql: &str) -> Result<Option<ParsedAsofJoin>> {
             continue;
         }
 
-        if i + 4 <= n && sql[i..i + 4].eq_ignore_ascii_case("FROM") && is_word_boundary(bytes, i, 4)
+        if i + 4 <= n
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"FROM")
+            && is_word_boundary(bytes, i, 4)
         {
             let rel_start = skip_ws(bytes, i + 4);
             if let Some(parsed) = try_parse_asof_after_from(sql, rel_start)? {
@@ -1086,23 +1088,23 @@ fn rewrite_qualified_refs(
 
     while i < n {
         let b = bytes[i];
-        // Preserve single-quoted string literals verbatim.
+        // Preserve single-quoted string literals verbatim (UTF-8 safe).
         if b == b'\'' {
-            out.push('\'');
+            let lit_start = i;
             i += 1;
             while i < n {
-                let c = bytes[i];
-                out.push(c as char);
-                i += 1;
-                if c == b'\'' {
+                if bytes[i] == b'\'' {
+                    i += 1;
                     if i < n && bytes[i] == b'\'' {
-                        out.push('\'');
                         i += 1;
                     } else {
                         break;
                     }
+                } else {
+                    i += 1;
                 }
             }
+            out.push_str(&sql[lit_start..i]);
             continue;
         }
 
@@ -1177,7 +1179,7 @@ fn match_kw(sql: &str, start: usize, kw: &str) -> Option<usize> {
     let bytes = sql.as_bytes();
     let end = start + kw.len();
     if end <= bytes.len()
-        && sql[start..end].eq_ignore_ascii_case(kw)
+        && bytes[start..end].eq_ignore_ascii_case(kw.as_bytes())
         && is_word_boundary(bytes, start, kw.len())
     {
         Some(end)

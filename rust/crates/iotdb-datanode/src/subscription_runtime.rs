@@ -13,19 +13,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use iotdb_common::{IoTDBError, Result, TSStatusCode};
+use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
 use iotdb_plugin_host::{
     fast_wildcard_match_pattern, PipeEvent, SubscriptionBroker, TopicFormat, TopicMeta,
 };
 use iotdb_thrift::client::{TPipeSubscribeReq, TPipeSubscribeResp, TsExecuteStatementResp};
 use iotdb_thrift::common::TsStatus;
 use iotdb_thrift::pilota::FastStr;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
 
-use crate::auth::{Authorizer, SystemPrivilege};
+use crate::auth::{Authorizer, SystemPrivilege, TreePrivilege};
 use crate::pipe_runtime::PipeEventHub;
 use crate::rpc::ClientRpcServer;
 use crate::tsblock::{TsBlock, TsColumn};
@@ -115,6 +116,7 @@ pub struct SubscriptionRuntime {
     hub: Arc<PipeEventHub>,
     last_ingested_hub_index: AtomicU64,
     next_publish_index: AtomicU64,
+    sync_lock: Mutex<()>,
 }
 
 impl SubscriptionRuntime {
@@ -129,6 +131,7 @@ impl SubscriptionRuntime {
             hub,
             last_ingested_hub_index: AtomicU64::new(0),
             next_publish_index: AtomicU64::new(max_idx),
+            sync_lock: Mutex::new(()),
         })
     }
 
@@ -139,6 +142,7 @@ impl SubscriptionRuntime {
 
     /// Drains newly captured writes from [`PipeEventHub`] into all matching topics in [`SubscriptionBroker`].
     pub fn sync_from_hub(&self) -> Result<usize> {
+        let _guard = self.sync_lock.lock();
         let topics = self.broker.show_topics();
         if topics.is_empty() {
             return Ok(0);
@@ -183,13 +187,14 @@ impl SubscriptionRuntime {
 pub fn handle_pipe_subscribe(
     server: &ClientRpcServer,
     req: TPipeSubscribeReq,
+    authed_user: &mut Option<String>,
 ) -> TPipeSubscribeResp {
     let op = match PipeSubscribeRequestType::from_i16(req.r#type) {
         Ok(o) => o,
         Err(e) => return sub_err_resp(req.version, req.r#type, e.status_code(), e.to_string()),
     };
     let body_bytes = req.body.as_deref().unwrap_or(&[]);
-    match dispatch_subscribe_op(server, op, body_bytes) {
+    match dispatch_subscribe_op(server, op, body_bytes, authed_user) {
         Ok(frames) => TPipeSubscribeResp {
             status: TsStatus {
                 code: TSStatusCode::SuccessStatus.code(),
@@ -211,6 +216,7 @@ fn dispatch_subscribe_op(
     server: &ClientRpcServer,
     op: PipeSubscribeRequestType,
     body_bytes: &[u8],
+    authed_user: &mut Option<String>,
 ) -> Result<Vec<Bytes>> {
     let rt = &server.subscription_runtime;
     match op {
@@ -227,23 +233,52 @@ fn dispatch_subscribe_op(
                 hs.username.as_str()
             };
             server.auth.authenticate(user, &hs.password)?;
+            *authed_user = Some(user.to_string());
             Ok(Vec::new())
         }
-        PipeSubscribeRequestType::Heartbeat | PipeSubscribeRequestType::Close => Ok(Vec::new()),
+        PipeSubscribeRequestType::Heartbeat => {
+            if authed_user.is_none() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "pipeSubscribe handshake required before heartbeat",
+                ));
+            }
+            Ok(Vec::new())
+        }
+        PipeSubscribeRequestType::Close => {
+            *authed_user = None;
+            Ok(Vec::new())
+        }
         PipeSubscribeRequestType::Subscribe => {
+            let user = authed_user.as_deref().ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "pipeSubscribe handshake required before Subscribe",
+                )
+            })?;
             let sub: SubscribeTopicsBody = serde_json::from_slice(body_bytes).map_err(|e| {
                 IoTDBError::status(
                     TSStatusCode::IllegalParameter,
                     format!("invalid subscribe payload: {e}"),
                 )
             })?;
+            let all_topics = rt.broker.show_topics();
             for topic in &sub.topic_names {
+                if let Some(meta) = all_topics.iter().find(|t| &t.name == topic) {
+                    check_topic_read_access(&server.auth, user, &meta.path_pattern)?;
+                }
                 rt.broker
                     .subscribe(&sub.consumer_group_id, &sub.consumer_id, topic)?;
             }
             Ok(Vec::new())
         }
         PipeSubscribeRequestType::Unsubscribe => {
+            let _user = authed_user.as_deref().ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "pipeSubscribe handshake required before Unsubscribe",
+                )
+            })?;
             let sub: SubscribeTopicsBody = serde_json::from_slice(body_bytes).map_err(|e| {
                 IoTDBError::status(
                     TSStatusCode::IllegalParameter,
@@ -257,6 +292,12 @@ fn dispatch_subscribe_op(
             Ok(Vec::new())
         }
         PipeSubscribeRequestType::Poll => {
+            let user = authed_user.as_deref().ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "pipeSubscribe handshake required before Poll",
+                )
+            })?;
             let poll: SubscribePollBody = serde_json::from_slice(body_bytes).map_err(|e| {
                 IoTDBError::status(
                     TSStatusCode::IllegalParameter,
@@ -264,6 +305,7 @@ fn dispatch_subscribe_op(
                 )
             })?;
             rt.sync_from_hub()?;
+            let all_topics = rt.broker.show_topics();
             let topics_to_poll: Vec<String> = if poll.topic_names.is_empty() {
                 rt.broker
                     .show_subscriptions()
@@ -279,6 +321,9 @@ fn dispatch_subscribe_op(
             for topic in topics_to_poll {
                 if budget == 0 {
                     break;
+                }
+                if let Some(meta) = all_topics.iter().find(|t| t.name == topic) {
+                    check_topic_read_access(&server.auth, user, &meta.path_pattern)?;
                 }
                 let events = rt.broker.poll(&poll.consumer_group_id, &topic, budget)?;
                 for ev in events {
@@ -307,6 +352,12 @@ fn dispatch_subscribe_op(
             Ok(frames)
         }
         PipeSubscribeRequestType::Commit => {
+            let _user = authed_user.as_deref().ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "pipeSubscribe handshake required before Commit",
+                )
+            })?;
             let ack: SubscribeCommitBody = serde_json::from_slice(body_bytes).map_err(|e| {
                 IoTDBError::status(
                     TSStatusCode::IllegalParameter,
@@ -319,6 +370,21 @@ fn dispatch_subscribe_op(
             Ok(Vec::new())
         }
     }
+}
+
+fn check_topic_read_access(auth: &Authorizer, user: &str, path_pattern: &str) -> Result<()> {
+    let has_sys = [
+        SystemPrivilege::UsePipe,
+        SystemPrivilege::System,
+        SystemPrivilege::Maintain,
+    ]
+    .iter()
+    .any(|&p| auth.check_system_privilege(user, p).is_ok());
+    if has_sys {
+        return Ok(());
+    }
+    let pat = PartialPath::parse(path_pattern)?;
+    auth.check_tree_privilege(user, &pat, TreePrivilege::ReadData)
 }
 
 fn sub_err_resp(version: i8, req_type: i16, code: TSStatusCode, msg: String) -> TPipeSubscribeResp {

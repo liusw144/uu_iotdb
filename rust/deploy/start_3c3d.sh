@@ -22,7 +22,7 @@ trap cleanup EXIT INT TERM
 
 for i in 1 2 3; do
   "$BIN/iotdb-confignode" \
-    --node-id "$i" --host 127.0.0.1 --consensus-port "$((10720 + i))" \
+    --node-id "$i" --host 127.0.0.1 --control-port "$((10710 + i))" --consensus-port "$((10720 + i))" \
     --data-dir "$DATA/cn$i" --peers "$PEERS" >"$DATA/cn$i.log" 2>&1 &
   PIDS+=($!)
 done
@@ -31,8 +31,8 @@ sleep 1
 for i in 1 2 3; do
   "$BIN/iotdb-datanode" \
     --host 127.0.0.1 --port "$((6666 + i))" --rest-port "$((18079 + i))" \
-    --internal-port "$((10730 + i))" --metrics-port "$((9090 + i))" \
-    --seed-config-node 127.0.0.1:10721 --data-dir "$DATA/dn$i" >"$DATA/dn$i.log" 2>&1 &
+    --internal-port "$((10730 + i))" --data-consensus-port "$((10760 + i))" --metrics-port "$((9090 + i))" \
+    --seed-config-node 127.0.0.1:10711 --data-dir "$DATA/dn$i" >"$DATA/dn$i.log" 2>&1 &
   PIDS+=($!)
 done
 sleep 2

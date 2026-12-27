@@ -11,10 +11,11 @@ use iotdb_common::{
     default_advertise_host, format_host_port, strip_ipv6_brackets, IoTDBConfig, Properties,
 };
 use iotdb_datanode::{
-    build_tls_acceptor, detect_cgroup_memory_limit, resolve_effective_memory_budget_bytes,
-    spawn_datanode_cluster_loop, ClientRpcServer, ClusterPartitionCache, ClusterRuntime,
-    DataNodeInternalRpcServer, DataRegionConsensusManager, MetricsRegistry, MqttBrokerServer,
-    RestServer, TlsServerConfig,
+    build_hot_reload_tls_acceptor, detect_cgroup_memory_limit,
+    resolve_effective_memory_budget_bytes, spawn_datanode_cluster_loop, ClientRpcServer,
+    ClusterPartitionCache, ClusterRuntime, DataNodeInternalRpcServer, DataRegionConsensusManager,
+    LdapAuthConfig, LdapAuthProvider, MetricsRegistry, MqttBrokerServer, RestServer,
+    TlsServerConfig,
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -101,6 +102,30 @@ struct Args {
     /// Optional explicit standalone AINode Thrift RPC endpoint (e.g. `127.0.0.1:10810`)
     #[arg(long)]
     ainode_endpoint: Option<String>,
+    /// Optional LDAP v3 server hostname/IP to enable external LDAP Simple Bind authentication
+    #[arg(long)]
+    ldap_host: Option<String>,
+    /// LDAP v3 server TCP port (default 389)
+    #[arg(long, default_value_t = 389)]
+    ldap_port: u16,
+    /// LDAP Distinguished Name bind template containing `{username}` (e.g. `uid={username},ou=users,dc=example,dc=com`)
+    #[arg(long)]
+    ldap_bind_dn: Option<String>,
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[tokio::main]
@@ -116,6 +141,9 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let mut cfg_host = "127.0.0.1".to_string();
     let mut cfg_port: u16 = 6667;
+    let mut cfg_ldap_host: Option<String> = None;
+    let mut cfg_ldap_port: Option<u16> = None;
+    let mut cfg_ldap_bind_dn: Option<String> = None;
     if let Some(ref cfg_path) = args.config {
         let props = Properties::from_file(cfg_path)?;
         let _cfg = IoTDBConfig::from_properties(&props)?;
@@ -125,6 +153,15 @@ async fn main() -> Result<()> {
         }
         if let Some(p) = props.get("dn_rpc_port").and_then(|s| s.parse::<u16>().ok()) {
             cfg_port = p;
+        }
+        if let Some(lh) = props.get("ldap_host").filter(|s| !s.trim().is_empty()) {
+            cfg_ldap_host = Some(lh.trim().to_string());
+        }
+        if let Some(lp) = props.get("ldap_port").and_then(|s| s.parse::<u16>().ok()) {
+            cfg_ldap_port = Some(lp);
+        }
+        if let Some(dn) = props.get("ldap_bind_dn").filter(|s| !s.trim().is_empty()) {
+            cfg_ldap_bind_dn = Some(dn.trim().to_string());
         }
     }
 
@@ -169,31 +206,61 @@ async fn main() -> Result<()> {
     server
         .storage
         .set_memtable_flush_threshold(memtable_flush_bytes);
+    server.set_config_path(args.config.clone());
     if let Some(ref ep) = args.ainode_endpoint {
         server.set_ainode_endpoint(Some(ep.clone()));
         info!("Configured standalone AINode endpoint: {ep}");
     }
-    let tls_acceptor = match (&args.tls_cert, &args.tls_key) {
+    if let Some(ldap_host) = args.ldap_host.clone().or(cfg_ldap_host) {
+        let ldap_port = if args.ldap_host.is_some() {
+            args.ldap_port
+        } else {
+            cfg_ldap_port.unwrap_or(args.ldap_port)
+        };
+        let bind_dn_template = args
+            .ldap_bind_dn
+            .clone()
+            .or(cfg_ldap_bind_dn)
+            .unwrap_or_else(|| "uid={username},ou=users,dc=iotdb,dc=local".to_string());
+        server
+            .auth
+            .set_external_auth(Some(Arc::new(LdapAuthProvider::new(LdapAuthConfig {
+                host: ldap_host.clone(),
+                port: ldap_port,
+                bind_dn_template,
+                timeout_ms: 5_000,
+            }))));
+        info!("Configured external LDAP v3 authenticator ({ldap_host}:{ldap_port})");
+    }
+    let (tls_acceptor, tls_resolver) = match (&args.tls_cert, &args.tls_key) {
         (Some(cert_path), Some(key_path)) => {
-            let acc = build_tls_acceptor(&TlsServerConfig {
-                cert_path: cert_path.clone(),
-                key_path: key_path.clone(),
-                client_ca_path: args.tls_client_ca.clone(),
-            })?;
+            let (acc, resolver) = build_hot_reload_tls_acceptor(
+                &TlsServerConfig {
+                    cert_path: cert_path.clone(),
+                    key_path: key_path.clone(),
+                    client_ca_path: args.tls_client_ca.clone(),
+                },
+                Duration::from_secs(5),
+            )?;
             if args.tls_client_ca.is_some() {
-                info!("Pure-Rust mutual TLS (mTLS) enabled for Thrift RPC, REST, and MQTT");
+                info!(
+                    "Pure-Rust hot-reloading mutual TLS (mTLS) enabled for Thrift RPC, REST, and MQTT"
+                );
             } else {
-                info!("Pure-Rust TLS enabled for Thrift RPC, REST, and MQTT");
+                info!("Pure-Rust hot-reloading TLS enabled for Thrift RPC, REST, and MQTT");
             }
-            Some(acc)
+            (Some(acc), Some(resolver))
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("both --tls-cert and --tls-key must be specified together");
         }
-        (None, None) => None,
+        (None, None) => (None, None),
     };
 
     let (tx, rx) = tokio::sync::watch::channel(false);
+    if let Some(resolver) = tls_resolver {
+        resolver.spawn_watch_loop(rx.clone());
+    }
 
     if args.disk_min_free_mb > 0 {
         Arc::clone(&server.disk_monitor).spawn_background_monitor(
@@ -342,14 +409,16 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
         let _ = tx.send(true);
     });
 
     let res = Arc::clone(&server)
         .serve_with_tls(listener, tls_acceptor, rx)
         .await;
-    // Graceful shutdown: flush active MemTables to TsFiles and checkpoint tree MTree snapshot.
+    // Graceful shutdown: stop background CQ/Pipe writers BEFORE flushing active MemTables and checkpointing MTree.
+    server.cq_runtime.shutdown_all();
+    server.pipe_runtime.shutdown_all();
     if let Err(e) = server.storage.flush_all() {
         warn!("Error flushing StorageEngine on shutdown: {e}");
     }

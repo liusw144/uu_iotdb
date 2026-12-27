@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/liusw144/uu_iotdb)](https://github.com/liusw144/uu_iotdb/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Linux%20x64%20%7C%20ARM64%20%7C%20RISC--V%2064-brightgreen.svg)](https://github.com/liusw144/uu_iotdb/releases)
+[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Linux%20x64%2FARM64%2FRISC--V%2064%20%7C%20macOS%20ARM64-brightgreen.svg)](https://github.com/liusw144/uu_iotdb/releases)
 
 > **非官方实现与商标声明（Disclaimer）**：本项目（**UU-IoTDB**）是一个独立的开源 Rust 时序数据库实现，兼容 Apache IoTDB® 2.0.12 与 Apache TsFile™ 2.5.0 的存储格式与通信协议，**与 Apache Software Foundation（ASF）无任何官方隶属、赞助或背书关系**。`Apache®`、`Apache IoTDB®`、`IoTDB` 与 `TsFile` 均为 Apache Software Foundation 在美国及/或其他国家的注册商标或商标。
 
@@ -23,11 +23,12 @@
 
 ## 功能特性总览
 
-- **双模型存储与查询**：完整支持 **表模型（Table Model，基于 Apache DataFusion 46）** 与 **树模型（Tree Model，Arena 索引 MTree + `ALIGN BY DEVICE` / `GROUP BY` / 事件窗口 / `FILL` / `SELECT LAST` / `SELECT INTO` / Schema Template）**。
-- **分布式集群架构**：内置 `iotdb-confignode`（Raft 元数据共识、心跳探活、BKDR/时间分区、贪心均衡、可恢复 `ProcedureExecutor`）与 `iotdb-datanode`（`IoTConsensus` 多副本复制、集群缓存同步、流式 `UnionExec` 分布式查询）。
-- **生态与接入协议**：支持官方 Java JDBC / Session 客户端直连（Thrift Binary & Compact）、REST API（`/ping`、`/rest/v1/*`、`/rest/v2/*`、`/rest/table/v1/*`）、内嵌 MQTT 3.1.1 Broker、Prometheus `/metrics`、RBAC 双模型权限控制、UDF / `library-udf`、Trigger、Pipe 跨语言同步、Subscription 数据订阅、AINode 对接、`LOAD TsFile` 与 CSV 导入导出。
-- **跨架构原生支持（x86_64 / ARM64 / RISC-V 64）**：13 个 Rust crate 零 `unsafe`、零手写汇编与架构硬编码，原生支持 `x86_64`、`aarch64` 与 **RISC-V 64 位（`riscv64gc-unknown-linux-gnu`）**，不依赖 JRE 即可在 RISC-V 服务器/边缘网关上运行。
-- **平滑升级与迁移工具**：提供 `iotdb-tools`（`upgrade-check` 只读预检、`backup-metadata`/`rollback-metadata` 一键回退、`cluster-verify` 零差异核对、`tsfile-dump`/`wal-dump`/`storage-dump`）。
+- **双模型存储、加密与分级存储**：完整支持 **表模型（Table Model，基于 Apache DataFusion 46）** 与 **树模型（Tree Model，Arena 索引 MTree + Schema Template + 树/表视图）**，支持 `OBJECT` 大对象类型、纯 Rust 块级 `AES-128-CTR` / 国密 `SM4-CTR` 透明静态加密与冷温热分级存储（`TieredStoragePolicy`）。
+- **2.0.12 高阶分析与官方 Python AINode 互操作**：内置纯 Rust 频域信号处理（`FFT`/`HighPass`/`LowPass`/`XCorr`）、速率计数器聚合（`rate`/`irate`/`increase`/`delta`）、SQL:2016 表值函数（`TUMBLE`/`HOP`/`SESSION`/`CAPACITY`/`M4`/`TREND_MATCH`/`read_tsfile`/`FORECAST`）、$O(N+M)$ 表模型 `ASOF JOIN`、算子级真实指标 `EXPLAIN ANALYZE`，并与未修改的官方 Apache IoTDB 2.0.12 Python 3.11 AINode 完成双向注册与 `sktime` 实时预测联调。
+- **分布式集群架构（IPv4 & IPv6 双栈）**：内置 `iotdb-confignode`（`10710` JSON+Thrift 双协议复用、Raft 元数据共识、崩溃可恢复 `ProcedureExecutor`）与 `iotdb-datanode`（`10760` 持久化多组 `IoTConsensus` 复制、在线零停机 `MIGRATE/EXTEND/REMOVE REGION` 与 `REMOVE DATANODE`、两阶段分布式聚合下推）。
+- **流式同步、计算与企业级安全**：完整支持 `Pipe` 历史 TsFile + 实时增量跨节点同步、`Subscription` 主题发布订阅、`Trigger` 有界工作池触发器、`UDF/UDAF/UDTF` 生命周期、`Continuous Query (CQ)` 连续查询调度、双模型 RBAC + `PreparedStatement` 防注入绑定、零停机热重载 TLS/mTLS 与 RFC 4511 LDAP v3 外部认证。
+- **跨架构原生支持（x86_64 / ARM64 / RISC-V 64 / macOS ARM64）**：14 个 Rust crate（13 个手写核心 crate 严格 `#![deny(unsafe_code)]` + `iotdb-thrift`）原生支持 Windows x64、Linux x64/musl/ARM64/RISC-V 64 与 macOS ARM64。
+- **全功能 `iotdb-tools` 工具链**：提供交互式 SQL Shell（`shell`）、批量 CSV/TsFile/Schema 工具（`import-data`/`export-data`/`load-tsfile`/`export-schema`/`import-schema`）、S3/MinIO 快照（`snapshot-backup`/`snapshot-restore`）、升级预检与元数据回退。
 
 ---
 
@@ -107,8 +108,8 @@ sudo cp iotdb-core/node-commons/src/assembly/resources/conf/iotdb-system.propert
 
 #### 3.1 兼容性评估结论
 - **RISC-V 64 位 Linux（`riscv64gc-unknown-linux-gnu`）**：**✅ 原生支持**
-  - **自研代码层**：全工作区 13 个 crate 均为纯安全 Rust（0 `unsafe`、0 内联汇编、0 `target_arch` 平台限制），所有二进制序列化（TsFile / WAL / PlanNode / Thrift / MTree）均采用显式大小端编码，天然适配 64 位小端 RISC-V 架构。
-  - **核心依赖层**：`arrow 54`、`datafusion 46`、`tokio`、`redb`、`flate2(miniz_oxide)`、`lz4_flex`、`snap` 均为纯 Rust 可移植实现；仅有的 3 个 C/汇编底层依赖——`zstd-sys`（纯 C99）、`lzma-sys`（纯 C99）与 `psm 0.1.32`（内置 `riscv64.s` 栈切换支持）——均完整支持 `riscv64gc-unknown-linux-gnu`；且项目**无 `ring` / `openssl-sys` / `rocksdb-sys`** 等难移植本地依赖。
+  - **自研代码层**：全工作区 14 个 crate（13 个手写核心 crate 均为 `#![deny(unsafe_code)]` 安全 Rust，零内联汇编、零 `target_arch` 平台限制），所有二进制序列化（TsFile / WAL / PlanNode / Thrift / MTree）均采用显式大小端编码，天然适配 64 位小端 RISC-V 架构。
+  - **核心依赖层**：`arrow 54`、`datafusion 46`、`tokio`、`redb`、`flate2(miniz_oxide)`、`lz4_flex`、`snap` 均为纯 Rust 实现；`rustls 0.23`（`ring` 0.17+ 内置 `riscv64` 支持）、`zstd-sys`、`lzma-sys` 与 `psm` 均完整支持 `riscv64gc-unknown-linux-gnu` 交叉编译（无 `openssl-sys` / `rocksdb-sys` 依赖）。
   - **零 JRE 运行优势**：边缘侧 RISC-V 设备无需部署 JVM 即可直接运行完整数据库（若需加载外部 Java UDF/Trigger JAR，可另行安装 OpenJDK 17+ RISC-V 版）。
 - **RISC-V 32 位（`riscv32*`）**：**❌ 不支持**（`tokio` / `redb` / `arrow` 依赖 64 位地址空间与 64 位原子指令）。
 
@@ -151,7 +152,7 @@ cargo build --manifest-path rust/Cargo.toml --release \
 
 ```bash
 # 构建多阶段精简镜像（零 JRE 依赖）
-docker build -f rust/Dockerfile -t uu-iotdb:2.0.12 .
+docker build -f rust/Dockerfile -t uu-iotdb:0.6.0 .
 
 # 启动单机容器（持久化 data 目录并暴露全部服务端口）
 docker run -d --name uu-iotdb \
@@ -160,7 +161,7 @@ docker run -d --name uu-iotdb \
   -p 1883:1883 \
   -p 9091:9091 \
   -v $(pwd)/iotdb-data:/iotdb/data \
-  uu-iotdb:2.0.12
+  uu-iotdb:0.6.0
 ```
 
 **默认端口一览：**
@@ -168,11 +169,13 @@ docker run -d --name uu-iotdb \
 | 端口 | 服务 |
 |------|------|
 | `6667` | 客户端 Thrift RPC（兼容官方 IoTDB CLI / JDBC / Session） |
-| `10710` | ConfigNode 内部管理 RPC |
+| `10710` | ConfigNode 控制面与 Thrift `IConfigNodeRPCService` 双协议端口 |
 | `10720` | ConfigNode Raft 共识通信 |
-| `18080` | OpenAPI REST 服务（v1 / v2 / Table v1） |
+| `10730` | DataNode 内部转发与分布式查询交换 RPC |
+| `10760` | DataRegion 持久化 `IoTConsensus` 多副本同步端口 |
+| `18080` | OpenAPI REST 服务（v1 / v2 / Table v1 / Grafana v2） |
 | `1883` | 内嵌 MQTT 3.1.1 Broker |
-| `9091` | Prometheus `/metrics` 监控端点 |
+| `9091` | Prometheus `/metrics` 与 `/healthz`、`/readyz` 探针端点 |
 
 ---
 
@@ -184,26 +187,26 @@ docker run -d --name uu-iotdb \
 ```powershell
 .\rust\target\release\iotdb-datanode.exe `
   --data-dir .\data `
-  --rpc-address 127.0.0.1:6667 `
-  --config .\iotdb-core\node-commons\src\assembly\resources\conf\iotdb-system.properties `
-  --metrics-address 127.0.0.1:9091
+  --host 127.0.0.1 --port 6667 `
+  --rest-port 18080 --mqtt-port 1883 --metrics-port 9091 `
+  --config .\iotdb-core\node-commons\src\assembly\resources\conf\iotdb-system.properties
 ```
 
 **Linux (Bash)：**
 ```bash
 ./rust/target/release/iotdb-datanode \
   --data-dir ./data \
-  --rpc-address 0.0.0.0:6667 \
-  --config ./iotdb-core/node-commons/src/assembly/resources/conf/iotdb-system.properties \
-  --metrics-address 0.0.0.0:9091
+  --host 0.0.0.0 --port 6667 \
+  --rest-port 18080 --mqtt-port 1883 --metrics-port 9091 \
+  --config ./iotdb-core/node-commons/src/assembly/resources/conf/iotdb-system.properties
 ```
 
-> 默认超级用户：`root`，默认密码：`root`（支持通过 RBAC 接口修改密码、创建用户与角色）。按下 `Ctrl+C` 时服务会自动触发优雅停机并刷盘（`flush_all`）。
+> 默认超级用户：`root`，默认密码：`root`（支持通过 RBAC 接口修改密码、创建用户与角色，亦可通过 `--ldap-host` / `--ldap-bind-dn` 启用外部 LDAP v3 认证，通过 `--tls-cert` / `--tls-key` 启用零停机热重载 TLS/mTLS）。收到 `Ctrl+C` 或 `SIGTERM` 时服务会自动停止后台 CQ/Pipe 线程并刷盘（`flush_all` + MTree 快照）。
 
 **启动 ConfigNode（集群模式）：**
 ```bash
 # 节点 1（Seed ConfigNode）
-./rust/target/release/iotdb-confignode --node-id 1 --data-dir ./cn1-data --internal-address 127.0.0.1:10710 --consensus-address 127.0.0.1:10720
+./rust/target/release/iotdb-confignode --node-id 1 --data-dir ./cn1-data --host 127.0.0.1 --control-port 10710 --consensus-port 10720
 ```
 
 ---
@@ -319,6 +322,16 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -u root -P root -q 1 \
 ### 6. 运维诊断与升级迁移工具（`iotdb-tools`）
 
 ```bash
+# 交互式 SQL Shell（支持 Tree / Table 双方言与 \complete 补全）
+iotdb-tools shell -H 127.0.0.1 -p 18080 -u root -P root
+
+# 批量导入/导出 CSV、远程加载 TsFile 与跨集群 Schema 迁移
+iotdb-tools import-data   -H 127.0.0.1 -p 18080 -u root -P root --in ./data.csv
+iotdb-tools export-data   -H 127.0.0.1 -p 18080 -u root -P root --sql "SELECT * FROM root.plant.d1" --out ./out.csv
+iotdb-tools load-tsfile   -H 127.0.0.1 -p 18080 -u root -P root --path ./ext.tsfile --on-success none
+iotdb-tools export-schema -H 127.0.0.1 -p 18080 -u root -P root --out ./schema.sql
+iotdb-tools import-schema -H 127.0.0.1 -p 18080 -u root -P root --in ./schema.sql
+
 # 查看版本信息
 iotdb-tools info
 
@@ -408,7 +421,7 @@ uu_iotdb/
 ├── .github/workflows/rust-ci.yml      # Windows & Linux 双平台 CI 流水线
 ├── iotdb-protocol/                    # 官方 IoTDB 2.0.12 Thrift IDL（构建 iotdb-thrift 依赖）
 └── rust/
-    ├── Cargo.toml                     # 13-crate Workspace 清单
+    ├── Cargo.toml                     # 14-crate Workspace 清单
     ├── Dockerfile                     # 多阶段零 JRE Linux 镜像
     ├── crates/
     │   ├── tsfile/                    # TsFile 2.5.0 读写与编解码

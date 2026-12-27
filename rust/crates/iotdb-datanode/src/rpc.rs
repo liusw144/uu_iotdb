@@ -56,7 +56,7 @@ use crate::cluster::{encode_thrift_msg, ClusterRuntime};
 use crate::cq::{try_execute_cq_sql, ContinuousQueryRuntime};
 use crate::executor::execute_statement_with_forecast_backend;
 use crate::guard::{
-    reload_runtime_configuration, AuditLogger, DiskWatermarkMonitor, MemoryManager,
+    reload_runtime_configuration_with_override, AuditLogger, DiskWatermarkMonitor, MemoryManager,
 };
 use crate::metrics::LatencyHistogram;
 use crate::pipe_runtime::{
@@ -113,6 +113,7 @@ pub struct ClientRpcServer {
     pub ainode_inference_total: Arc<AtomicU64>,
     pub ainode_inference_latency: Arc<LatencyHistogram>,
     pub ainode_endpoint: RwLock<Option<String>>,
+    pub config_path: RwLock<Option<std::path::PathBuf>>,
     pub local_ainode: Arc<LocalAINodeRegistry>,
     pub pipe_runtime: Arc<PipeRuntime>,
     pub subscription_runtime: Arc<SubscriptionRuntime>,
@@ -128,6 +129,12 @@ impl Default for ClientRpcServer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Default)]
+struct RpcConnState {
+    pipe_authed_user: Option<String>,
+    sub_authed_user: Option<String>,
 }
 
 impl ClientRpcServer {
@@ -221,6 +228,7 @@ impl ClientRpcServer {
             ainode_inference_total: Arc::new(AtomicU64::new(0)),
             ainode_inference_latency: Arc::new(LatencyHistogram::new()),
             ainode_endpoint: RwLock::new(None),
+            config_path: RwLock::new(None),
             local_ainode: Arc::new(LocalAINodeRegistry::open(root)),
             pipe_runtime,
             subscription_runtime,
@@ -236,6 +244,11 @@ impl ClientRpcServer {
     /// Configures an explicit standalone `--ainode-endpoint <host:port>` for direct AINode RPCs.
     pub fn set_ainode_endpoint(&self, endpoint: Option<String>) {
         *self.ainode_endpoint.write() = endpoint;
+    }
+
+    /// Configures an explicit `--config <path>` file checked first by `LOAD CONFIGURATION`.
+    pub fn set_config_path(&self, path: Option<std::path::PathBuf>) {
+        *self.config_path.write() = path;
     }
 
     /// Builds a [`iotdb_query::ForecastBackend`] bound to this DataNode's active AINode endpoint
@@ -305,6 +318,7 @@ impl ClientRpcServer {
             tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
+                        self.cq_runtime.shutdown_all();
                         self.pipe_runtime.shutdown_all();
                         info!("DataNode shutting down");
                         break;
@@ -350,6 +364,7 @@ impl ClientRpcServer {
         peer: SocketAddr,
     ) -> anyhow::Result<()> {
         let mut len_buf = [0u8; 4];
+        let mut conn_state = RpcConnState::default();
         loop {
             let read_res =
                 tokio::time::timeout(self.idle_timeout, stream.read_exact(&mut len_buf)).await;
@@ -379,8 +394,14 @@ impl ClientRpcServer {
 
             let wire_proto = detect_wire_protocol(&frame);
             let reply_payload = match wire_proto {
-                WireProtocol::Binary => self.dispatch_binary(Bytes::from(frame)).await?,
-                WireProtocol::Compact => self.dispatch_compact(Bytes::from(frame)).await?,
+                WireProtocol::Binary => {
+                    self.dispatch_binary(Bytes::from(frame), &mut conn_state)
+                        .await?
+                }
+                WireProtocol::Compact => {
+                    self.dispatch_compact(Bytes::from(frame), &mut conn_state)
+                        .await?
+                }
             };
 
             let mut framed_out = BytesMut::with_capacity(4 + reply_payload.len());
@@ -391,33 +412,45 @@ impl ClientRpcServer {
         }
     }
 
-    async fn dispatch_binary(self: &Arc<Self>, mut payload: Bytes) -> anyhow::Result<Bytes> {
+    async fn dispatch_binary(
+        self: &Arc<Self>,
+        mut payload: Bytes,
+        conn_state: &mut RpcConnState,
+    ) -> anyhow::Result<Bytes> {
         let (method, seq_id, call) = {
             let mut iprot = TBinaryProtocol::new(&mut payload, true);
             decode_rpc_call_sync(&mut iprot)?
         };
         debug!("RPC call: {method} (seq={seq_id})");
-        let reply = self.execute_decoded_rpc(call).await;
+        let reply = self.execute_decoded_rpc(call, conn_state).await;
         let mut out_buf = BytesMut::with_capacity(256);
         let mut oprot = TBinaryProtocol::new(&mut out_buf, true);
         encode_rpc_reply(&mut oprot, &method, seq_id, &reply)?;
         Ok(out_buf.freeze())
     }
 
-    async fn dispatch_compact(self: &Arc<Self>, mut payload: Bytes) -> anyhow::Result<Bytes> {
+    async fn dispatch_compact(
+        self: &Arc<Self>,
+        mut payload: Bytes,
+        conn_state: &mut RpcConnState,
+    ) -> anyhow::Result<Bytes> {
         let (method, seq_id, call) = {
             let mut iprot = CompactInputProtocol::new(&mut payload);
             decode_rpc_call_sync(&mut iprot)?
         };
         debug!("RPC call (compact): {method} (seq={seq_id})");
-        let reply = self.execute_decoded_rpc(call).await;
+        let reply = self.execute_decoded_rpc(call, conn_state).await;
         let mut out_buf = BytesMut::with_capacity(256);
         let mut oprot = TCompactOutputProtocol::new(&mut out_buf, true);
         encode_rpc_reply(&mut oprot, &method, seq_id, &reply)?;
         Ok(out_buf.freeze())
     }
 
-    async fn execute_decoded_rpc(self: &Arc<Self>, call: DecodedRpcCall) -> RpcReply {
+    async fn execute_decoded_rpc(
+        self: &Arc<Self>,
+        call: DecodedRpcCall,
+        conn_state: &mut RpcConnState,
+    ) -> RpcReply {
         match call {
             DecodedRpcCall::OpenSession(req) => {
                 RpcReply::OpenSession(self.handle_open_session(req))
@@ -582,18 +615,27 @@ impl ClientRpcServer {
             DecodedRpcCall::CreateTimeseriesUsingSchemaTemplate(req) => {
                 RpcReply::Status(self.handle_create_timeseries_using_schema_template(req))
             }
-            DecodedRpcCall::PipeTransfer(req) => {
-                RpcReply::PipeTransfer(handle_pipe_transfer(self, req))
-            }
-            DecodedRpcCall::SendPipeData(buff) => {
-                RpcReply::Status(handle_send_pipe_data(self, buff))
-            }
-            DecodedRpcCall::SendFile { meta, buff } => {
-                RpcReply::Status(handle_send_file(self, meta, buff))
-            }
-            DecodedRpcCall::PipeSubscribe(req) => {
-                RpcReply::PipeSubscribe(handle_pipe_subscribe(self, req))
-            }
+            DecodedRpcCall::PipeTransfer(req) => RpcReply::PipeTransfer(handle_pipe_transfer(
+                self,
+                req,
+                &mut conn_state.pipe_authed_user,
+            )),
+            DecodedRpcCall::SendPipeData(buff) => RpcReply::Status(handle_send_pipe_data(
+                self,
+                buff,
+                &mut conn_state.pipe_authed_user,
+            )),
+            DecodedRpcCall::SendFile { meta, buff } => RpcReply::Status(handle_send_file(
+                self,
+                meta,
+                buff,
+                &mut conn_state.pipe_authed_user,
+            )),
+            DecodedRpcCall::PipeSubscribe(req) => RpcReply::PipeSubscribe(handle_pipe_subscribe(
+                self,
+                req,
+                &mut conn_state.sub_authed_user,
+            )),
             DecodedRpcCall::Unknown(name) => {
                 warn!("unimplemented RPC method: {name}");
                 RpcReply::AppException(format!("Unknown or unimplemented method: {name}"))
@@ -778,6 +820,21 @@ impl ClientRpcServer {
                 ..Default::default()
             }
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn check_tree_write_and_invalidate(
+        &self,
+        username: &str,
+        device_str: &str,
+    ) -> std::result::Result<(), TsStatus> {
+        let dev_path = PartialPath::parse(device_str)
+            .map_err(|e| err_status(e.status_code(), e.to_string()))?;
+        self.auth
+            .check_tree_privilege(username, &dev_path, TreePrivilege::WriteData)
+            .map_err(|e| err_status(e.status_code(), e.to_string()))?;
+        self.tree_last_cache.invalidate_prefix(device_str);
+        Ok(())
     }
 
     fn handle_fetch_metadata(&self, req: TsFetchMetadataReq) -> TsFetchMetadataResp {
@@ -1276,7 +1333,11 @@ impl ClientRpcServer {
         resp
     }
 
-    fn handle_load_configuration(&self, username: &str, raw_sql: &str) -> TsExecuteStatementResp {
+    pub(crate) fn handle_load_configuration(
+        &self,
+        username: &str,
+        raw_sql: &str,
+    ) -> TsExecuteStatementResp {
         let allowed = self
             .auth
             .check_system_privilege(username, SystemPrivilege::Maintain)
@@ -1300,7 +1361,9 @@ impl ClientRpcServer {
                 ..Default::default()
             };
         }
-        match reload_runtime_configuration(
+        let explicit_cfg = self.config_path.read().clone();
+        match reload_runtime_configuration_with_override(
+            explicit_cfg.as_deref(),
             self.storage.datanode_dir(),
             &self.storage,
             &self.memory,
@@ -1456,7 +1519,22 @@ impl ClientRpcServer {
         };
         let is_tree = req.write_to_table != Some(true)
             && (session.sql_dialect == SqlDialect::Tree || req.prefix_path.starts_with("root."));
-        if !is_tree {
+        if is_tree {
+            match PartialPath::parse(req.prefix_path.as_str()) {
+                Ok(dev_path) => {
+                    if let Err(e) = self.auth.check_tree_privilege(
+                        &session.username,
+                        &dev_path,
+                        TreePrivilege::WriteData,
+                    ) {
+                        return err_status(e.status_code(), e.to_string());
+                    }
+                    self.tree_last_cache
+                        .invalidate_prefix(req.prefix_path.as_str());
+                }
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            }
+        } else {
             let db_tbl = if let Some((db, tbl)) = req.prefix_path.split_once('.') {
                 Some((normalize_ident(db), normalize_ident(tbl)))
             } else {
@@ -1510,6 +1588,21 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        for p in &req.prefix_paths {
+            match PartialPath::parse(p.as_str()) {
+                Ok(dev_path) => {
+                    if let Err(e) = self.auth.check_tree_privilege(
+                        &session.username,
+                        &dev_path,
+                        TreePrivilege::WriteData,
+                    ) {
+                        return err_status(e.status_code(), e.to_string());
+                    }
+                    self.tree_last_cache.invalidate_prefix(p.as_str());
+                }
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            }
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             rt.execute_thrift_insert_tablets(self, &req, &session.username)
@@ -1537,6 +1630,11 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        if let Err(st) =
+            self.check_tree_write_and_invalidate(&session.username, req.prefix_path.as_str())
+        {
+            return st;
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
@@ -1587,6 +1685,11 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        for p in &req.prefix_paths {
+            if let Err(st) = self.check_tree_write_and_invalidate(&session.username, p.as_str()) {
+                return st;
+            }
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             rt.execute_thrift_insert_records(self, &req, &session.username)
@@ -1617,6 +1720,11 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        if let Err(st) =
+            self.check_tree_write_and_invalidate(&session.username, req.prefix_path.as_str())
+        {
+            return st;
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
@@ -1668,6 +1776,11 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        if let Err(st) =
+            self.check_tree_write_and_invalidate(&session.username, req.prefix_path.as_str())
+        {
+            return st;
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
@@ -1718,6 +1831,11 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        for p in &req.prefix_paths {
+            if let Err(st) = self.check_tree_write_and_invalidate(&session.username, p.as_str()) {
+                return st;
+            }
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             rt.execute_thrift_insert_string_records(self, &req, &session.username)
@@ -1748,6 +1866,11 @@ impl ClientRpcServer {
                 format!("session {} is not logged in", req.session_id),
             );
         };
+        if let Err(st) =
+            self.check_tree_write_and_invalidate(&session.username, req.prefix_path.as_str())
+        {
+            return st;
+        }
         let cluster_rt = self.cluster.read().clone();
         let res = if let Some(rt) = cluster_rt {
             let db = ClusterRuntime::tree_db_from_device(req.prefix_path.as_str());
@@ -2876,7 +2999,7 @@ fn strip_root_prefix(path: &str) -> &str {
     if trimmed.eq_ignore_ascii_case("root") {
         return "**";
     }
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("root.") {
+    if trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"root.") {
         &trimmed[5..]
     } else {
         trimmed

@@ -609,6 +609,23 @@ fn write_tree_string_row(
         typed_vals.push(Some(parse_str_as_type(raw, m_schema.data_type)?));
     }
 
+    let dev_str = device_path.to_string();
+    let trigger_cols = storage.triggers.has_triggers().then(|| {
+        typed_vals
+            .iter()
+            .map(|v| vec![v.clone()])
+            .collect::<Vec<Vec<Option<TsValue>>>>()
+    });
+    if let Some(ref cols) = trigger_cols {
+        storage.triggers.fire_tree_write(
+            TriggerEvent::BeforeInsert,
+            &dev_str,
+            measurements,
+            &[timestamp],
+            cols,
+        )?;
+    }
+
     let pipe_capture = storage.pipe_hub.has_listeners().then(|| {
         let dts: Vec<TSDataType> = schemas.iter().map(|s| s.data_type).collect();
         let cols: Vec<Vec<Option<TsValue>>> = typed_vals.iter().map(|v| vec![v.clone()]).collect();
@@ -617,7 +634,7 @@ fn write_tree_string_row(
     let node = InsertRowNode {
         plan_node_id: "0".to_string(),
         search_index: 0,
-        device_path: device_path.to_string(),
+        device_path: dev_str.clone(),
         is_aligned,
         time: timestamp,
         schemas,
@@ -626,10 +643,19 @@ fn write_tree_string_row(
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
     region.lock().write(&WritePlanNode::InsertRow(node))?;
+    if let Some(ref cols) = trigger_cols {
+        storage.triggers.fire_tree_write(
+            TriggerEvent::AfterInsert,
+            &dev_str,
+            measurements,
+            &[timestamp],
+            cols,
+        )?;
+    }
     if let Some((dts, cols)) = pipe_capture {
         storage.pipe_hub.publish_tree_write(
             &db,
-            &device_path.to_string(),
+            &dev_str,
             is_aligned,
             &[timestamp],
             measurements,

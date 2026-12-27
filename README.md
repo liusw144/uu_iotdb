@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/liusw144/uu_iotdb)](https://github.com/liusw144/uu_iotdb/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Linux%20x64%20%7C%20ARM64%20%7C%20RISC--V%2064-brightgreen.svg)](https://github.com/liusw144/uu_iotdb/releases)
+[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Linux%20x64%2FARM64%2FRISC--V%2064%20%7C%20macOS%20ARM64-brightgreen.svg)](https://github.com/liusw144/uu_iotdb/releases)
 
 > **Disclaimer & Trademark Notice**: **UU-IoTDB** is an independent, community-developed open-source Rust time-series database compatible with Apache IoTDB® 2.0.12 and Apache TsFile™ 2.5.0 file formats and wire protocols. It is **not affiliated with, endorsed by, or sponsored by the Apache Software Foundation (ASF)**. `Apache®`, `Apache IoTDB®`, `IoTDB`, and `TsFile` are trademarks or registered trademarks of the Apache Software Foundation.
 
@@ -16,11 +16,12 @@
 
 ## Key Highlights
 
-- **Zero JRE & Instant Startup**: Single native binary (~20 MB), **2.1s cold start** vs. 22.3s on JVM (**10.5x faster**), zero GC stop-the-world pauses.
-- **Byte-Exact TsFile 2.5.0 & Dual Models**: Full non-aligned / aligned / Table-Model (`DataFusion 46`) & Tree-Model (`MTree` + `TagManager` + Schema Templates) storage and query engine.
-- **Pure-Rust TLS 1.2/1.3 & mTLS**: Zero `ring` / zero OpenSSL C dependencies (`rustls` + `rustls-rustcrypto`), enabling `--tls-cert`, `--tls-key`, and `--tls-client-ca` across Thrift RPC, REST, and MQTT on all 4 architectures including **RISC-V 64**.
-- **Production Guards & Observability**: Global `MemoryManager`, MemTable auto-flush backpressure (`--memtable-flush-mb`), disk watermark auto read-only with hysteresis (`--disk-min-free-mb`), background Compaction + TTL expiration purge, rotating `audit.log`, `fetchResultsV2` cursor pagination, `SHOW QUERIES` / `KILL QUERY`, Prometheus `/metrics`, Kubernetes `/healthz` & `/readyz`, Grafana dashboard & alert rules.
-- **Distributed Clustering**: Real TCP Raft (`TcpRaftTransport`), real TCP `IoTConsensus` (`TcpIoTTransport`), `DataNodeInternalRpc` SQL write forwarding, and parallel cross-node `DistributedTcpExchange` query merging.
+- **Zero JRE & Instant Startup**: Single native binary (~20 MB), **2.1s cold start** vs. 22.3s on JVM (**10.5x faster**), ~15–23 MiB steady RSS (**50x lower**), zero GC stop-the-world pauses.
+- **Byte-Exact TsFile 2.5.0, Transparent Encryption & Dual Models**: Full non-aligned / aligned / Table-Model (`DataFusion 46`) & Tree-Model (`MTree` + `TagManager` + Schema Templates + Logical/Table Views) storage and query engine, including `DATE`/`STRING`/`BLOB`/`OBJECT` types, pure-Rust chunk-level `AES-128-CTR` & `SM4-CTR` at-rest encryption, and Hot/Warm/Cold `TieredStoragePolicy`.
+- **Advanced 2.0.12 Analytics & Official Python AINode Interop**: Pure-Rust `FFT` / `HighPass` / `LowPass` / `XCorr`, `rate`/`irate`/`increase`/`delta` UDAFs, SQL:2016 Table-Valued Functions (`TUMBLE`, `HOP`, `SESSION`, `CAPACITY`, `M4`, `TREND_MATCH`, `read_tsfile`, `FORECAST`), $O(N+M)$ Table `ASOF JOIN`, operator-level `EXPLAIN ANALYZE`, and live Thrift interop with unmodified official Apache IoTDB 2.0.12 Python 3.11 AINode (`SHOW AINODES`, `CREATE/LOAD MODEL`, `CALL INFERENCE`).
+- **Live Streaming & Automation Runtime**: End-to-end `Pipe` historical + realtime replication (`CREATE/START/STOP/DROP/SHOW PIPES`), `Subscription` pub/sub (`CREATE TOPIC`, `pipeSubscribe`), server-side `Trigger` engine (bounded worker pool + timeout isolation), `UDF/UDAF/UDTF` SQL lifecycle, and periodic `Continuous Query (CQ)` scheduler.
+- **Enterprise Security & Zero-Downtime Operations**: Full Tree & Table RBAC + `PreparedStatement` anti-SQLi binding, zero-downtime hot-reloading TLS 1.2/1.3 & mTLS (`rustls`), RFC 4511 LDAP v3 Simple Bind (`--ldap-host`), `LOAD '<tsfile>'`, lock-free `SHOW DISK_USAGE`, per-database space quotas, hot `LOAD CONFIGURATION`, and full `iotdb-tools` CLI (`shell`, `import-data`, `export-data`, `load-tsfile`, `export-schema`, `import-schema`, S3 snapshots).
+- **Distributed 3C3D Clustering (IPv4 & IPv6)**: Real TCP Raft ConfigNode (`10710` JSON+Thrift mux / `10720` Raft), crash-recoverable DDL `ProcedureExecutor`, durable multi-group `IoTConsensus` (`10760`), online zero-downtime `MIGRATE/EXTEND/REMOVE REGION` & `REMOVE DATANODE`, and two-phase distributed aggregation pushdown.
 
 ---
 
@@ -47,8 +48,10 @@ cargo run --release --manifest-path rust/Cargo.toml --example bench_e2e -p iotdb
 Download from [GitHub Releases](https://github.com/liusw144/uu_iotdb/releases) (with `SHA256SUMS.txt`, `SHA512SUMS.txt`, and SLSA provenance attestations):
 - `uu-iotdb-<tag>-windows-x86_64.zip`
 - `uu-iotdb-<tag>-linux-x86_64.tar.gz`
+- `uu-iotdb-<tag>-linux-x86_64-musl.tar.gz`
 - `uu-iotdb-<tag>-linux-arm64.tar.gz`
 - `uu-iotdb-<tag>-linux-riscv64.tar.gz`
+- `uu-iotdb-<tag>-macos-arm64.tar.gz`
 
 **Run standalone (Thrift + REST + MQTT + Prometheus):**
 ```bash
@@ -79,7 +82,7 @@ Or deploy with Prometheus / 3C3D Cluster Compose / Kubernetes Helm Chart:
 - Kubernetes Helm: `helm install my-iotdb rust/deploy/helm/uu-iotdb`
 
 ### 3. Connect with Official Clients (Zero Custom Driver Needed)
-- **JDBC (DBeaver / DataGrip / Java)**: `org.apache.iotdb:iotdb-jdbc:2.0.5`, driver `org.apache.iotdb.jdbc.IoTDBDriver`, URL `jdbc:iotdb://127.0.0.1:6667/` (`root`/`root`).
+- **JDBC (DBeaver / DataGrip / Java)**: `org.apache.iotdb:iotdb-jdbc:2.0.12`, driver `org.apache.iotdb.jdbc.IoTDBDriver`, URL `jdbc:iotdb://127.0.0.1:6667/` (`root`/`root`).
 - **REST OpenAPI**:
   ```bash
   curl -u root:root -X POST http://127.0.0.1:18080/rest/v2/nonQuery \

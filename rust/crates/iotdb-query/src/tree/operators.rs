@@ -364,8 +364,10 @@ fn execute_last_query(
         } else {
             let pts = scan_series_desc_limit(s, plan.time_filter.as_ref(), Some(1), source)?;
             if let Some((t, v)) = pts.into_iter().next() {
-                if let Some(c) = last_cache {
-                    c.update(s.info.full_path.clone(), t, v.clone(), s.info.data_type);
+                if plan.time_filter.is_none() {
+                    if let Some(c) = last_cache {
+                        c.update(s.info.full_path.clone(), t, v.clone(), s.info.data_type);
+                    }
                 }
                 Some((t, v, s.info.data_type))
             } else {

@@ -529,10 +529,24 @@ pub fn reload_runtime_configuration(
     memory: &MemoryManager,
     query_manager: &QueryManager,
 ) -> Result<ReloadConfigReport> {
-    let candidate_paths = [
-        datanode_dir.join("iotdb-system.properties"),
-        datanode_dir.join("conf").join("iotdb-system.properties"),
-    ];
+    reload_runtime_configuration_with_override(None, datanode_dir, storage, memory, query_manager)
+}
+
+/// Hot-reloads supported runtime parameters from an explicit `--config` path when provided,
+/// falling back to `<datanode_dir>/iotdb-system.properties` or `<datanode_dir>/conf/iotdb-system.properties`.
+pub fn reload_runtime_configuration_with_override(
+    explicit_config_path: Option<&Path>,
+    datanode_dir: &Path,
+    storage: &StorageEngine,
+    memory: &MemoryManager,
+    query_manager: &QueryManager,
+) -> Result<ReloadConfigReport> {
+    let mut candidate_paths = Vec::with_capacity(3);
+    if let Some(p) = explicit_config_path {
+        candidate_paths.push(p.to_path_buf());
+    }
+    candidate_paths.push(datanode_dir.join("iotdb-system.properties"));
+    candidate_paths.push(datanode_dir.join("conf").join("iotdb-system.properties"));
     let Some(cfg_path) = candidate_paths.into_iter().find(|p| p.exists()) else {
         return Err(IoTDBError::status(
             TSStatusCode::ConfigurationError,

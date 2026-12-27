@@ -266,12 +266,16 @@ pub fn load_tsfile_remote(
 ) -> Result<String> {
     let mut opts = Vec::new();
     if let Some(os) = on_success {
-        opts.push(format!("'on-success'='{os}'"));
+        let escaped_os = os.replace('\'', "''");
+        opts.push(format!("'on-success'='{escaped_os}'"));
     }
     if let Some(lvl) = database_level {
         opts.push(format!("'database-level'='{lvl}'"));
     }
-    let path_str = path.to_string_lossy().replace('\\', "/");
+    let path_str = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "''");
     let sql = if opts.is_empty() {
         format!("LOAD '{path_str}'")
     } else {

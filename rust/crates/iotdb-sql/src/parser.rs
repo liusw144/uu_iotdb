@@ -1582,24 +1582,24 @@ fn preprocess_iotdb_sql_for_sqlparser(raw: &str) -> String {
 
     while i < n {
         let b = bytes[i];
-        // Preserve single-quoted, double-quoted, and backtick-quoted segments verbatim.
+        // Preserve single-quoted, double-quoted, and backtick-quoted segments verbatim (UTF-8 safe).
         if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
-            out.push(b as char);
+            let lit_start = i;
             i += 1;
             while i < n {
-                let c = bytes[i];
-                out.push(c as char);
-                i += 1;
-                if c == quote {
+                if bytes[i] == quote {
+                    i += 1;
                     if i < n && bytes[i] == quote {
-                        out.push(bytes[i] as char);
                         i += 1;
                     } else {
                         break;
                     }
+                } else {
+                    i += 1;
                 }
             }
+            out.push_str(&raw[lit_start..i]);
             continue;
         }
 

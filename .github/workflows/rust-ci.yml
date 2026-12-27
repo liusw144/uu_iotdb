@@ -46,7 +46,9 @@ jobs:
         run: cargo doc --workspace --no-deps
       - name: Workspace unit & integration tests
         working-directory: rust
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p tsfile --all-features
 
   supply-chain-audit:
     runs-on: ubuntu-latest
@@ -62,6 +64,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"

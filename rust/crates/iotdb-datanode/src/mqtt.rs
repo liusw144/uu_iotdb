@@ -191,7 +191,7 @@ impl MqttBrokerServer {
         &self,
         mut stream: S,
     ) -> anyhow::Result<()> {
-        let mut authenticated = false;
+        let mut authed_user: Option<String> = None;
         loop {
             let mut hdr = [0u8; 1];
             if stream.read_exact(&mut hdr).await.is_err() {
@@ -200,6 +200,19 @@ impl MqttBrokerServer {
             let packet_type = hdr[0] >> 4;
             let flags = hdr[0] & 0x0F;
             let rem_len = read_remaining_length(&mut stream).await?;
+            let max_allowed = if authed_user.is_none() {
+                64 * 1024
+            } else {
+                16 * 1024 * 1024
+            };
+            if rem_len > max_allowed {
+                anyhow::bail!("MQTT packet size {rem_len} exceeds limit {max_allowed}");
+            }
+            let _mem_guard = self
+                .server
+                .memory
+                .try_reserve(rem_len as u64)
+                .map_err(|e| anyhow::anyhow!("MQTT OOM guard rejected packet: {e}"))?;
             let mut body = vec![0u8; rem_len];
             if rem_len > 0 {
                 stream.read_exact(&mut body).await?;
@@ -211,7 +224,7 @@ impl MqttBrokerServer {
                     let (user, pass) = parse_connect_credentials(&body)?;
                     let rc = match (user, pass) {
                         (Some(u), Some(p)) if self.server.auth.authenticate(&u, &p).is_ok() => {
-                            authenticated = true;
+                            authed_user = Some(u);
                             0x00 // Connection Accepted
                         }
                         _ => 0x04, // Bad User Name or Password
@@ -225,14 +238,30 @@ impl MqttBrokerServer {
                 }
                 // PUBLISH (3)
                 3 => {
-                    if !authenticated {
+                    let Some(ref user) = authed_user else {
                         break;
-                    }
+                    };
                     let t0 = std::time::Instant::now();
                     let qos = (flags >> 1) & 0x03;
                     let (topic, packet_id, payload) = parse_publish(&body, qos)?;
                     if let Ok(msgs) = self.formatter.format(&topic, payload) {
                         for m in msgs {
+                            if let Ok(dev_path) = iotdb_common::PartialPath::parse(&m.device) {
+                                if self
+                                    .server
+                                    .auth
+                                    .check_tree_privilege(
+                                        user,
+                                        &dev_path,
+                                        crate::auth::TreePrivilege::WriteData,
+                                    )
+                                    .is_err()
+                                {
+                                    continue;
+                                }
+                            } else {
+                                continue;
+                            }
                             let _ = write_tree_row(
                                 &m.device,
                                 m.timestamp,
@@ -244,6 +273,7 @@ impl MqttBrokerServer {
                                 &self.server.storage,
                                 &self.server.tree_write_config,
                             );
+                            self.server.tree_last_cache.invalidate_prefix(&m.device);
                             self.server
                                 .mqtt_messages_total
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

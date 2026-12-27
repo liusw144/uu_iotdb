@@ -293,6 +293,12 @@ pub struct PipeRuntime {
     backoffs: Mutex<BTreeMap<String, PipeBackoffState>>,
 }
 
+impl Drop for PipeRuntime {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
 impl PipeRuntime {
     pub fn open(data_dir: &Path) -> Result<Self> {
         Self::open_with_hub(data_dir, Arc::new(PipeEventHub::new()))
@@ -338,6 +344,7 @@ impl PipeRuntime {
     }
 
     /// Spawns (or replaces) the background pump task for a single Pipe.
+    /// Uses `Weak<ClientRpcServer>` so dropping `ClientRpcServer` never leaks via an `Arc` cycle.
     pub fn spawn_pipe_pump(server: &Arc<ClientRpcServer>, name: String) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -349,9 +356,12 @@ impl PipeRuntime {
                 prev.store(true, Ordering::SeqCst);
             }
         }
-        let srv = Arc::clone(server);
+        let srv_weak = Arc::downgrade(server);
         handle.spawn(async move {
             while !cancel.load(Ordering::Relaxed) {
+                let Some(srv) = srv_weak.upgrade() else {
+                    break;
+                };
                 let Some(meta) = srv.pipe_runtime.manager.get_pipe(&name) else {
                     break;
                 };
@@ -371,6 +381,7 @@ impl PipeRuntime {
                     })
                     .await;
                 }
+                drop(srv);
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
         });
@@ -558,7 +569,7 @@ fn pump_pipe_once_internal(
     };
     let mut pending_tsfiles: Vec<(String, PathBuf, u64, u64)> = Vec::new();
     for (db, path, len) in closed_files {
-        if !fast_wildcard_match_pattern(&pattern, &db) {
+        if !pattern_may_overlap_database(&pattern, &db) {
             continue;
         }
         let Some(fname) = path
@@ -673,8 +684,7 @@ fn pump_pipe_once_internal(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let matches = fast_wildcard_match_pattern(&pattern, &ev.device_or_table)
-            || fast_wildcard_match_pattern(&pattern, &ev.database);
+        let matches = event_matches_pattern(&pattern, &ev);
         if !matches {
             last_ok_idx = last_ok_idx.max(ev.commit_index);
             continue;
@@ -925,8 +935,51 @@ fn thrift_io_err(e: impl std::fmt::Display) -> IoTDBError {
 // Thrift Pipe Receiver (`pipeTransfer`, `sendPipeData`, `sendFile`)
 // ===========================================================================
 
+const MAX_PIPE_TSFILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+
+fn pattern_may_overlap_database(pattern: &str, db: &str) -> bool {
+    if fast_wildcard_match_pattern(pattern, db) {
+        return true;
+    }
+    let pat_segs: Vec<&str> = pattern.split('.').collect();
+    let db_segs: Vec<&str> = db.split('.').collect();
+    for (idx, db_seg) in db_segs.iter().enumerate() {
+        let Some(&pat_seg) = pat_segs.get(idx) else {
+            return false;
+        };
+        if pat_seg == "**" {
+            return true;
+        }
+        if !fast_wildcard_match_pattern(pat_seg, db_seg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn event_matches_pattern(pattern: &str, ev: &HubWriteEvent) -> bool {
+    if fast_wildcard_match_pattern(pattern, &ev.device_or_table)
+        || fast_wildcard_match_pattern(pattern, &ev.database)
+    {
+        return true;
+    }
+    if let Ok(captured) = serde_json::from_slice::<CapturedWritePayload>(&ev.encoded_payload) {
+        for m in &captured.measurements {
+            let full = format!("{}.{m}", ev.device_or_table);
+            if fast_wildcard_match_pattern(pattern, &full) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Handles Thrift `TPipeTransferResp pipeTransfer(TPipeTransferReq req)` on Receiver DataNode.
-pub fn handle_pipe_transfer(server: &ClientRpcServer, req: TPipeTransferReq) -> TPipeTransferResp {
+pub fn handle_pipe_transfer(
+    server: &ClientRpcServer,
+    req: TPipeTransferReq,
+    authed_user: &mut Option<String>,
+) -> TPipeTransferResp {
     let req_type = match PipeRequestType::from_i16(req.r#type) {
         Ok(t) => t,
         Err(e) => {
@@ -941,7 +994,7 @@ pub fn handle_pipe_transfer(server: &ClientRpcServer, req: TPipeTransferReq) -> 
         req_type,
         body: req.body.to_vec(),
     };
-    match apply_pipe_frame(server, &frame) {
+    match apply_pipe_frame(server, &frame, authed_user) {
         Ok(()) => TPipeTransferResp {
             status: TsStatus {
                 code: TSStatusCode::SuccessStatus.code(),
@@ -957,12 +1010,16 @@ pub fn handle_pipe_transfer(server: &ClientRpcServer, req: TPipeTransferReq) -> 
 }
 
 /// Handles legacy Thrift `TSStatus sendPipeData(1: binary buff)` on Receiver DataNode.
-pub fn handle_send_pipe_data(server: &ClientRpcServer, buff: Bytes) -> TsStatus {
+pub fn handle_send_pipe_data(
+    server: &ClientRpcServer,
+    buff: Bytes,
+    authed_user: &mut Option<String>,
+) -> TsStatus {
     let frame = match PipeTransferFrame::decode(buff.as_ref()) {
         Ok(f) => f,
         Err(e) => return ts_err_status(e.status_code(), e.to_string()),
     };
-    match apply_pipe_frame(server, &frame) {
+    match apply_pipe_frame(server, &frame, authed_user) {
         Ok(()) => TsStatus {
             code: TSStatusCode::SuccessStatus.code(),
             ..Default::default()
@@ -976,6 +1033,7 @@ pub fn handle_send_file(
     server: &ClientRpcServer,
     meta: TSyncTransportMetaInfo,
     buff: Bytes,
+    authed_user: &mut Option<String>,
 ) -> TsStatus {
     if let Err(e) = server.storage.check_writable() {
         return ts_err_status(e.status_code(), e.to_string());
@@ -985,7 +1043,7 @@ pub fn handle_send_file(
         start_offset: meta.start_index.max(0) as u64,
         piece_bytes: buff.to_vec(),
     };
-    match apply_pipe_frame(server, &piece.to_frame()) {
+    match apply_pipe_frame(server, &piece.to_frame(), authed_user) {
         Ok(()) => TsStatus {
             code: TSStatusCode::SuccessStatus.code(),
             ..Default::default()
@@ -994,7 +1052,39 @@ pub fn handle_send_file(
     }
 }
 
-fn apply_pipe_frame(server: &ClientRpcServer, frame: &PipeTransferFrame) -> Result<()> {
+fn check_pipe_write_priv(auth: &Authorizer, user: &str) -> Result<()> {
+    let ok = [
+        SystemPrivilege::UsePipe,
+        SystemPrivilege::System,
+        SystemPrivilege::Maintain,
+    ]
+    .iter()
+    .any(|&p| auth.check_system_privilege(user, p).is_ok());
+    if ok {
+        Ok(())
+    } else {
+        Err(IoTDBError::status(
+            TSStatusCode::NoPermission,
+            format!("user '{user}' lacks USE_PIPE / SYSTEM / MAINTAIN privilege for Pipe transfer"),
+        ))
+    }
+}
+
+fn apply_pipe_frame(
+    server: &ClientRpcServer,
+    frame: &PipeTransferFrame,
+    authed_user: &mut Option<String>,
+) -> Result<()> {
+    if !matches!(
+        frame.req_type,
+        PipeRequestType::HandshakeV1 | PipeRequestType::HandshakeV2
+    ) && authed_user.is_none()
+    {
+        return Err(IoTDBError::status(
+            TSStatusCode::NotLogin,
+            "Pipe handshake required before data transfer",
+        ));
+    }
     let payload = PipePayload::from_frame(frame)?;
     match payload {
         PipePayload::HandshakeV2 {
@@ -1007,9 +1097,17 @@ fn apply_pipe_frame(server: &ClientRpcServer, frame: &PipeTransferFrame) -> Resu
                 username.as_str()
             };
             server.auth.authenticate(user, &password)?;
+            check_pipe_write_priv(&server.auth, user)?;
+            *authed_user = Some(user.to_string());
             Ok(())
         }
         PipePayload::TabletRaw { raw_bytes, .. } => {
+            if authed_user.is_none() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "Pipe handshake required before TabletRaw transfer",
+                ));
+            }
             server.storage.check_writable()?;
             let captured: CapturedWritePayload =
                 serde_json::from_slice(&raw_bytes).map_err(|e| {
@@ -1025,7 +1123,27 @@ fn apply_pipe_frame(server: &ClientRpcServer, frame: &PipeTransferFrame) -> Resu
             start_offset,
             piece_bytes,
         } => {
+            if authed_user.is_none() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "Pipe handshake required before TsFilePiece transfer",
+                ));
+            }
             server.storage.check_writable()?;
+            let end_offset = start_offset
+                .checked_add(piece_bytes.len() as u64)
+                .ok_or_else(|| {
+                    IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        "TsFilePiece offset overflow",
+                    )
+                })?;
+            if end_offset > MAX_PIPE_TSFILE_BYTES {
+                return Err(IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("Pipe TsFile '{file_name}' exceeds {MAX_PIPE_TSFILE_BYTES} byte limit"),
+                ));
+            }
             let safe_name = sanitize_pipe_filename(&file_name)?;
             let part_path = server
                 .pipe_runtime
@@ -1037,6 +1155,15 @@ fn apply_pipe_frame(server: &ClientRpcServer, frame: &PipeTransferFrame) -> Resu
                 .write(true)
                 .truncate(false)
                 .open(&part_path)?;
+            let cur_len = f.metadata()?.len();
+            if start_offset > cur_len {
+                return Err(IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!(
+                        "non-contiguous Pipe TsFilePiece offset {start_offset} (current len {cur_len})"
+                    ),
+                ));
+            }
             f.seek(SeekFrom::Start(start_offset))?;
             f.write_all(&piece_bytes)?;
             f.flush()?;
@@ -1048,6 +1175,12 @@ fn apply_pipe_frame(server: &ClientRpcServer, frame: &PipeTransferFrame) -> Resu
             database,
             is_table_model,
         } => {
+            if authed_user.is_none() {
+                return Err(IoTDBError::status(
+                    TSStatusCode::NotLogin,
+                    "Pipe handshake required before TsFileSealV2",
+                ));
+            }
             server.storage.check_writable()?;
             let safe_name = sanitize_pipe_filename(&file_name)?;
             let part_path = server
@@ -1095,6 +1228,7 @@ fn apply_pipe_frame(server: &ClientRpcServer, frame: &PipeTransferFrame) -> Resu
                     &server.tree_write_config,
                     &opts,
                 )?;
+                server.tree_last_cache.invalidate_prefix("root.");
             }
             Ok(())
         }
@@ -1703,7 +1837,15 @@ fn execute_pipe_cmd(
 
 fn format_param_map(map: &BTreeMap<String, String>) -> String {
     map.iter()
-        .map(|(k, v)| format!("'{k}'='{v}'"))
+        .map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            let shown = if kl.contains("password") || kl.contains("secret") {
+                "******".to_string()
+            } else {
+                v.replace('\'', "''")
+            };
+            format!("'{k}'='{shown}'")
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }

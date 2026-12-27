@@ -18,10 +18,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/apache/iotdb"
+repository = "https://github.com/liusw144/uu_iotdb"
 rust-version = "1.85"
 
 [workspace.dependencies]

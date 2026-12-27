@@ -21,6 +21,7 @@ use crate::ainode_ops::{
     try_execute_tree_inference_or_forecast_async,
 };
 use crate::auth::TablePrivilege;
+use crate::auth::TreePrivilege;
 use crate::catalog::normalize_ident;
 use crate::cluster::execute_tree_insert_tablet_local;
 use crate::cq::try_execute_cq_sql;
@@ -30,7 +31,7 @@ use crate::pipe_runtime::try_execute_pipe_sql;
 use crate::rpc::ClientRpcServer;
 use crate::session::{ClientSession, SqlDialect};
 use crate::subscription_runtime::try_execute_subscription_sql;
-use crate::tree_executor::execute_tree_statement;
+use crate::tree_executor::{check_tree_ddl_or_dml_rbac, execute_tree_statement};
 use crate::tree_write::execute_tree_ddl_or_insert_sql;
 use crate::trigger_udf_runtime::try_execute_trigger_udf_sql;
 use crate::tsblock::TsBlock;
@@ -375,7 +376,7 @@ impl RestServer {
                 r
             }
             ("POST", "/rest/v1/insertTablet") | ("POST", "/rest/v2/insertTablet") => {
-                let r = self.handle_tree_insert_tablet(body).await;
+                let r = self.handle_tree_insert_tablet(&username, body).await;
                 self.server.write_latency.observe(t0.elapsed());
                 r
             }
@@ -456,6 +457,29 @@ impl RestServer {
                 );
             }
         };
+        let upper_trimmed = req
+            .sql
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_ascii_uppercase();
+        if upper_trimmed == "LOAD CONFIGURATION" || upper_trimmed.starts_with("LOAD CONFIGURATION ")
+        {
+            let resp = self.server.handle_load_configuration(username, &req.sql);
+            let msg = resp
+                .status
+                .message
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "EXECUTE_STATEMENT_SUCCESS".to_string());
+            return (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: resp.status.code,
+                    message: msg,
+                }),
+            );
+        }
         if let Some(resp) = try_execute_ainode_sql_async(&self.server, &req.sql, username, false)
             .await
             .or_else(|| {
@@ -473,7 +497,12 @@ impl RestServer {
                     &self.server.storage,
                     &self.server.tree_write_config,
                 ) {
-                    Ok(opt) => opt,
+                    Ok(opt) => {
+                        if opt.is_some() {
+                            self.server.tree_last_cache.invalidate_prefix("root.");
+                        }
+                        opt
+                    }
                     Err(e) => Some(iotdb_thrift::client::TsExecuteStatementResp {
                         status: iotdb_thrift::common::TsStatus {
                             code: e.status_code().code(),
@@ -505,6 +534,19 @@ impl RestServer {
                 }),
             );
         }
+        if let Err(e) = check_tree_ddl_or_dml_rbac(&self.server.auth, username, &req.sql) {
+            self.server
+                .audit
+                .record(username, "REST_TREE_NONQUERY", &req.sql, e.status_code());
+            return (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: e.status_code().code(),
+                    message: e.to_string(),
+                }),
+            );
+        }
         let cluster_rt = self.server.cluster.read().clone();
         let res = match cluster_rt {
             Some(rt) => {
@@ -519,14 +561,17 @@ impl RestServer {
             ),
         };
         match res {
-            Ok(()) => (
-                200,
-                "OK",
-                json!(ExecutionStatusResp {
-                    code: TSStatusCode::SuccessStatus.code(),
-                    message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
-                }),
-            ),
+            Ok(()) => {
+                self.server.tree_last_cache.invalidate_prefix("root.");
+                (
+                    200,
+                    "OK",
+                    json!(ExecutionStatusResp {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
+                    }),
+                )
+            }
             Err(e) => (
                 200,
                 "OK",
@@ -809,7 +854,11 @@ impl RestServer {
         )
     }
 
-    async fn handle_tree_insert_tablet(&self, body: &[u8]) -> (u16, &'static str, Value) {
+    async fn handle_tree_insert_tablet(
+        &self,
+        username: &str,
+        body: &[u8],
+    ) -> (u16, &'static str, Value) {
         let req: TreeInsertTabletJson = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => {
@@ -823,6 +872,40 @@ impl RestServer {
                 );
             }
         };
+        let dev_path = match PartialPath::parse(&req.device) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    200,
+                    "OK",
+                    json!(ExecutionStatusResp {
+                        code: e.status_code().code(),
+                        message: e.to_string(),
+                    }),
+                );
+            }
+        };
+        if let Err(e) =
+            self.server
+                .auth
+                .check_tree_privilege(username, &dev_path, TreePrivilege::WriteData)
+        {
+            self.server.audit.record(
+                username,
+                "REST_TREE_INSERT_TABLET",
+                &req.device,
+                e.status_code(),
+            );
+            return (
+                200,
+                "OK",
+                json!(ExecutionStatusResp {
+                    code: e.status_code().code(),
+                    message: e.to_string(),
+                }),
+            );
+        }
+        self.server.tree_last_cache.invalidate_prefix(&req.device);
         let cluster_rt = self.server.cluster.read().clone();
         let res = match cluster_rt {
             Some(rt) => {
@@ -850,14 +933,17 @@ impl RestServer {
             ),
         };
         match res {
-            Ok(()) => (
-                200,
-                "OK",
-                json!(ExecutionStatusResp {
-                    code: TSStatusCode::SuccessStatus.code(),
-                    message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
-                }),
-            ),
+            Ok(()) => {
+                self.server.tree_last_cache.invalidate_prefix("root.");
+                (
+                    200,
+                    "OK",
+                    json!(ExecutionStatusResp {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
+                    }),
+                )
+            }
             Err(e) => (
                 200,
                 "OK",
@@ -960,14 +1046,17 @@ impl RestServer {
             ),
         };
         match res {
-            Ok(()) => (
-                200,
-                "OK",
-                json!(ExecutionStatusResp {
-                    code: TSStatusCode::SuccessStatus.code(),
-                    message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
-                }),
-            ),
+            Ok(()) => {
+                self.server.tree_last_cache.invalidate_prefix("root.");
+                (
+                    200,
+                    "OK",
+                    json!(ExecutionStatusResp {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: "EXECUTE_STATEMENT_SUCCESS".to_string(),
+                    }),
+                )
+            }
             Err(e) => (
                 200,
                 "OK",
@@ -1212,7 +1301,17 @@ impl RestServer {
             f.eq_ignore_ascii_case("iso8601") || f.eq_ignore_ascii_case("rfc3339")
         });
         let _ = password;
-        let resp = if let Some(ai_resp) =
+        let upper_trimmed = req
+            .sql
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_ascii_uppercase();
+        let resp = if upper_trimmed == "LOAD CONFIGURATION"
+            || upper_trimmed.starts_with("LOAD CONFIGURATION ")
+        {
+            self.server.handle_load_configuration(username, &req.sql)
+        } else if let Some(ai_resp) =
             try_execute_ainode_sql_async(&self.server, &req.sql, username, true).await
         {
             ai_resp

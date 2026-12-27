@@ -136,10 +136,14 @@ impl TieredStoragePolicy {
             .collect();
 
         for (path, status, max_end_time) in all_files {
+            // Longest-prefix match so nested tier paths (e.g. `/data` vs `/data/warm`) classify accurately.
             let cur_idx = self
                 .tiers
                 .iter()
-                .position(|t| path.starts_with(&t.dir))
+                .enumerate()
+                .filter(|(_, t)| path.starts_with(&t.dir))
+                .max_by_key(|(_, t)| t.dir.as_os_str().len())
+                .map(|(idx, _)| idx)
                 .unwrap_or(0);
             let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             tier_used_bytes[cur_idx] = tier_used_bytes[cur_idx].saturating_add(sz);
@@ -182,12 +186,26 @@ impl TieredStoragePolicy {
             if target_idx == c.current_tier_idx {
                 continue;
             }
-            let Some(file_name) = c.old_path.file_name() else {
-                continue;
+            // Preserve relative directory hierarchy (`<seq|unseq>/<db>/<region>/<partition>/<fname>`)
+            // so migrated files never collide across partitions/regions.
+            let rel_path = match c.old_path.strip_prefix(&self.tiers[c.current_tier_idx].dir) {
+                Ok(rel) => rel.to_path_buf(),
+                Err(_) => match c.old_path.file_name() {
+                    Some(fname) => PathBuf::from(fname),
+                    None => continue,
+                },
             };
-            let new_path = self.tiers[target_idx].dir.join(file_name);
+            let new_path = self.tiers[target_idx].dir.join(rel_path);
             if new_path == c.old_path {
                 continue;
+            }
+            if let Some(parent) = new_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    IoTDBError::status(
+                        TSStatusCode::InternalServerError,
+                        format!("create tier subdir {}: {e}", parent.display()),
+                    )
+                })?;
             }
 
             // Copy TsFile + optional sidecars safely to target tier (works across filesystems & Windows).
@@ -218,7 +236,7 @@ impl TieredStoragePolicy {
             report.bytes_moved = report.bytes_moved.saturating_add(c.size_bytes);
         }
 
-        // Compute final per-tier file counts.
+        // Compute final per-tier file counts using longest-prefix matching.
         for r in manager
             .all_sequence_files()
             .into_iter()
@@ -227,7 +245,8 @@ impl TieredStoragePolicy {
             let tier = self
                 .tiers
                 .iter()
-                .find(|t| r.tsfile_path.starts_with(&t.dir))
+                .filter(|t| r.tsfile_path.starts_with(&t.dir))
+                .max_by_key(|t| t.dir.as_os_str().len())
                 .map(|t| t.tier)
                 .unwrap_or(self.tiers[0].tier);
             *report.per_tier_counts.entry(tier).or_insert(0) += 1;

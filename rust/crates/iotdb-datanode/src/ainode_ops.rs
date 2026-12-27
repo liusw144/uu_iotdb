@@ -1763,7 +1763,7 @@ fn try_parse_call_inference(raw_sql: &str) -> Option<Result<ParsedCallInference>
                 generate_time = val_unq.eq_ignore_ascii_case("true");
             }
             "outputlength" | "output_length" => match val_unq.parse::<usize>() {
-                Ok(n) if n > 0 => output_length = n,
+                Ok(n) if (1..=100_000).contains(&n) => output_length = n,
                 _ => {
                     return Some(Err(IoTDBError::status(
                         TSStatusCode::IllegalParameter,
@@ -1875,7 +1875,7 @@ fn try_parse_tree_select_forecast(raw_sql: &str) -> Option<Result<ParsedTreeFore
             match key.as_str() {
                 "MODEL_ID" => model_id = Some(val),
                 "OUTPUT_LENGTH" => match val.parse::<usize>() {
-                    Ok(n) if n > 0 => output_length = n,
+                    Ok(n) if (1..=100_000).contains(&n) => output_length = n,
                     _ => {
                         return Some(Err(IoTDBError::status(
                             TSStatusCode::IllegalParameter,

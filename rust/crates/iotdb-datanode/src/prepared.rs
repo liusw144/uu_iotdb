@@ -564,7 +564,7 @@ pub fn decode_prepared_parameters(buf: &[u8]) -> Result<Vec<PreparedLiteral>> {
                     PreparedLiteral::String(s)
                 }
             }
-            TSDataType::Blob => {
+            TSDataType::Blob | TSDataType::Object => {
                 let len = read_i32_slice(&mut cur)?;
                 if len == -1 {
                     PreparedLiteral::Null

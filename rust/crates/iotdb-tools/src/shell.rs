@@ -136,11 +136,11 @@ pub fn run_shell(mut cfg: ShellConfig) -> Result<()> {
         }
 
         if !buffer.is_empty() {
-            buffer.push(' ');
+            buffer.push('\n');
         }
         buffer.push_str(trimmed);
 
-        if buffer.ends_with(';') || !buffer.contains('\n') {
+        if trimmed.ends_with(';') {
             let stmt = buffer.trim().trim_end_matches(';').trim().to_string();
             buffer.clear();
             if stmt.is_empty() {
@@ -284,7 +284,7 @@ pub fn is_query_sql(sql: &str) -> bool {
         .to_ascii_uppercase();
     matches!(
         first.as_str(),
-        "SELECT" | "SHOW" | "COUNT" | "DESCRIBE" | "DESC" | "EXPLAIN"
+        "SELECT" | "SHOW" | "COUNT" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH" | "CALL"
     )
 }
 

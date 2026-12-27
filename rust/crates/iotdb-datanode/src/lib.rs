@@ -40,8 +40,9 @@ pub use ainode_ops::{
     DataNodeForecastBackend, LocalAINodeRegistry,
 };
 pub use auth::{
-    md5_hex, Authorizer, ExternalAuthProvider, LdapAuthConfig, LdapAuthProvider, PrivilegeSet,
-    RoleRecord, SystemPrivilege, TablePrivilege, TableScope, TreePrivilege, UserRecord,
+    escape_ldap_dn_value, md5_hex, Authorizer, ExternalAuthProvider, LdapAuthConfig,
+    LdapAuthProvider, PrivilegeSet, RoleRecord, SystemPrivilege, TablePrivilege, TableScope,
+    TreePrivilege, UserRecord,
 };
 pub use catalog::{
     Catalog, ColumnCategory, ColumnSchema, DatabaseMeta, DeviceEntry, TableMeta, TableViewMeta,
@@ -61,9 +62,9 @@ pub use executor::{
 };
 pub use guard::{
     detect_cgroup_memory_limit, parse_cgroup_memory_limit, reload_runtime_configuration,
-    resolve_effective_memory_budget_bytes, AuditEvent, AuditLogger, DiskSpaceProbe,
-    DiskWatermarkMonitor, MemoryManager, MemoryReservation, OsDiskSpaceProbe, ReloadConfigReport,
-    DEFAULT_MEMORY_BUDGET_BYTES,
+    reload_runtime_configuration_with_override, resolve_effective_memory_budget_bytes, AuditEvent,
+    AuditLogger, DiskSpaceProbe, DiskWatermarkMonitor, MemoryManager, MemoryReservation,
+    OsDiskSpaceProbe, ReloadConfigReport, DEFAULT_MEMORY_BUDGET_BYTES,
 };
 pub use load_export::{
     export_tree_to_csv, import_tree_from_csv, load_tsfile_into_table_with_options,

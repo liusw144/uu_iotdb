@@ -4,15 +4,17 @@
 
 | 层面 | 兼容级别 | 验证状态 |
 |------|----------|----------|
-| TsFile 2.5.0（v3/v4）非对齐/对齐/表模型 | **逐字节双向兼容** | 全部 Golden 双向校验通过 |
+| TsFile 2.5.0（v3/v4）非对齐/对齐/表模型（含 `DATE`/`STRING`/`BLOB`/`OBJECT`） | **逐字节双向兼容** | 全部 Golden 双向校验通过 |
+| TsFile 块级透明静态加密（纯 Rust `AES-128-CTR` / 国密 `SM4-CTR`） | **完整支持** | FIPS-197 & GB/T 32907 官方向量 + 64+64 无碰撞计数器验证通过 |
 | 编码（PLAIN/RLE/TS_2DIFF/GORILLA/ZIGZAG/CHIMP/SPRINTZ/RLBE/DICTIONARY） | **逐字节双向兼容** | Golden + Proptest 校验通过 |
 | 压缩（UNCOMPRESSED/SNAPPY/GZIP/LZ4/ZSTD/LZMA2） | **逐字节双向兼容** | 6 种编解码全通 |
 | WAL & Write `PlanNode` 二进制格式 | **逐字节双向兼容** | Golden 校验通过 |
-| `.resource` & `.mods`/`.mods2` | **逐字节双向兼容** | Golden 校验通过 |
-| Client Thrift RPC（Binary & Compact 协议） | **协议完全兼容** | Java 2.0.12 JDBC & `TableSession` 实测通过 |
-| `TsBlock` 列式结果集序列化 | **协议完全兼容** | Java `IoTDBRpcDataSet` 实测通过 |
-| `PipeTransferFrame`（HandshakeV2 / Tablet / TsFilePiece / SealV2） | **协议对齐** | 跨语言帧编解码 & 分片重组测试通过 |
-| RBAC 密码哈希（MD5 Hex） | **逐字节兼容** | 与 Java `AuthUtils.encryptPassword` 一致 |
+| `.resource` & `.mods`/`.mods2` & 冷温热分级存储（`TieredStoragePolicy`） | **逐字节双向兼容** | Golden + Pin 安全迁移校验通过 |
+| Client Thrift RPC（Binary & Compact 协议 + 原生 Session API + `PreparedStatement`） | **协议完全兼容** | Java 2.0.12 JDBC & Python `apache-iotdb` 实测通过 |
+| ConfigNode `10710` 双协议复用（JSON 控制面 + Thrift `IConfigNodeRPCService`）与官方 Python 3.11 AINode 互操作 | **协议完全兼容** | 未修改官方 Python 3.11 AINode 节点注册/探活/`sktime` 推理实测通过 |
+| `TsBlock` 列式结果集序列化 | **协议完全兼容** | Java `IoTDBRpcDataSet` & Python AINode `serde.py` 实测通过 |
+| `PipeTransferFrame` & `pipeSubscribe`（HandshakeV2 / Tablet / TsFilePiece / SealV2 / Poll / Commit） | **协议对齐** | 双节点历史 TsFile + 实时流式同步与断点续传测试通过 |
+| RBAC 密码哈希（MD5 Hex）+ RFC 4511 LDAP v3 外部认证 + 零停机热重载 TLS/mTLS | **逐字节兼容 / 完整支持** | 与 Java `AuthUtils.encryptPassword` 一致，支持热轮换 PEM 证书 |
 | ConfigRegion / SchemaRegion Raft 日志 | **不兼容（状态机语义一致）** | 见 `INCOMPATIBLE.md`（通过 Pipe 或重启快照迁移） |
 
 ## 2. 功能与 SQL 兼容矩阵

@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-common"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "parking_lot 0.13.0",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-confignode"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-consensus"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "iotdb-common",
  "parking_lot 0.13.0",
@@ -1732,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-datanode"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-plan-serde"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "iotdb-common",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-plugin-host"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-query"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-schema"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "iotdb-common",
  "parking_lot 0.13.0",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-sql"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "iotdb-common",
  "sqlparser 0.55.0",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-storage"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "iotdb-common",
  "iotdb-plan-serde",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-thrift"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "pilota",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-tools"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "iotdb-wal"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "iotdb-common",
@@ -3656,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "tsfile"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",

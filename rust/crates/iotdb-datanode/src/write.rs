@@ -607,6 +607,7 @@ enum LiteralVal {
     Int(i64),
     Float(f64),
     Str(String),
+    Blob(Vec<u8>),
 }
 
 fn eval_literal_expr(expr: &Expr) -> Result<Option<LiteralVal>> {
@@ -628,6 +629,26 @@ fn eval_literal_expr(expr: &Expr) -> Result<Option<LiteralVal>> {
             }
             SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
                 Ok(Some(LiteralVal::Str(s.clone())))
+            }
+            SqlValue::HexStringLiteral(hex) => {
+                let clean = hex.trim();
+                if clean.len() % 2 != 0 {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::SqlParseError,
+                        format!("hex literal X'{clean}' must have an even number of digits"),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(clean.len() / 2);
+                for i in (0..clean.len()).step_by(2) {
+                    let b = u8::from_str_radix(&clean[i..i + 2], 16).map_err(|_| {
+                        IoTDBError::status(
+                            TSStatusCode::SqlParseError,
+                            format!("invalid hex literal X'{clean}'"),
+                        )
+                    })?;
+                    bytes.push(b);
+                }
+                Ok(Some(LiteralVal::Blob(bytes)))
             }
             other => Err(IoTDBError::status(
                 TSStatusCode::UnsupportedOperation,
@@ -663,6 +684,7 @@ fn infer_data_type(vals: &[Option<LiteralVal>]) -> TSDataType {
             LiteralVal::Int(_) => TSDataType::Int64,
             LiteralVal::Float(_) => TSDataType::Double,
             LiteralVal::Str(_) => TSDataType::String,
+            LiteralVal::Blob(_) => TSDataType::Blob,
         };
     }
     TSDataType::String
@@ -694,6 +716,9 @@ fn coerce_literal_to_tsvalue(lit: &LiteralVal, target: TSDataType) -> Result<TsV
         (TSDataType::Text, LiteralVal::Str(s)) => Ok(TsValue::Text(Binary::from(s.as_str()))),
         (TSDataType::Blob | TSDataType::Object, LiteralVal::Str(s)) => {
             Ok(TsValue::Blob(Binary::from(s.as_str())))
+        }
+        (TSDataType::Blob | TSDataType::Object, LiteralVal::Blob(bytes)) => {
+            Ok(TsValue::Blob(Binary::new(bytes.clone())))
         }
         (TSDataType::Date, LiteralVal::Int(i)) => Ok(TsValue::Date(*i as i32)),
         (TSDataType::Date, LiteralVal::Str(s)) => Ok(TsValue::Date(parse_date_str(s)?)),

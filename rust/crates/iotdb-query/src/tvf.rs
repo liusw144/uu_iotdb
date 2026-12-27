@@ -437,10 +437,10 @@ fn find_first_tvf_invocation(sql: &str, registry: &TvfRegistry) -> Option<TvfMat
             continue;
         }
 
-        // Check for FROM or JOIN keyword boundary.
+        // Check for FROM or JOIN keyword boundary (byte-slice safe for multi-byte UTF-8).
         let is_from_or_join = i + 4 <= n
-            && (sql[i..i + 4].eq_ignore_ascii_case("FROM")
-                || sql[i..i + 4].eq_ignore_ascii_case("JOIN"))
+            && (bytes[i..i + 4].eq_ignore_ascii_case(b"FROM")
+                || bytes[i..i + 4].eq_ignore_ascii_case(b"JOIN"))
             && is_word_boundary(bytes, i, 4);
 
         if is_from_or_join {
@@ -465,7 +465,7 @@ fn try_match_tvf_at(sql: &str, start: usize, registry: &TvfRegistry) -> Option<T
 
     // Check optional `TABLE( ... )` outer wrapper.
     let (ident_start, outer_table_close) = if start + 5 <= n
-        && sql[start..start + 5].eq_ignore_ascii_case("TABLE")
+        && bytes[start..start + 5].eq_ignore_ascii_case(b"TABLE")
         && (start + 5 == n || !is_ident_char(bytes[start + 5]))
     {
         let after_kw = skip_ws(bytes, start + 5);
@@ -553,7 +553,7 @@ fn parse_tvf_arg_value(key: &str, raw: &str) -> Result<TvfArg> {
 
     // `TABLE(<tbl_or_subquery> [PARTITION BY ...] [ORDER BY ...])`
     if trimmed.len() >= 6
-        && trimmed[..5].eq_ignore_ascii_case("TABLE")
+        && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"TABLE")
         && trimmed[5..].trim_start().starts_with('(')
         && trimmed.ends_with(')')
     {
@@ -1267,10 +1267,14 @@ impl TvfHandler for TumbleTvf {
 
         for (ri, t_opt) in times.iter().enumerate() {
             if let Some(t) = *t_opt {
-                let ws = origin + (t - origin).div_euclid(size) * size;
+                let ws_128 = (origin as i128)
+                    + ((t as i128) - (origin as i128)).div_euclid(size as i128) * (size as i128);
+                let we_128 = ws_128 + (size as i128);
+                let ws = ws_128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                let we = we_128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 kept_rows.push(ri);
                 w_starts.push(ws);
-                w_ends.push(ws + size);
+                w_ends.push(we);
             }
         }
 
@@ -1350,7 +1354,7 @@ impl TvfHandler for HopTvf {
                 for ws in containing_window_starts(t, origin, size, slide)? {
                     kept_rows.push(ri);
                     w_starts.push(ws);
-                    w_ends.push(ws + size);
+                    w_ends.push(ws.saturating_add(size));
                 }
             }
         }
@@ -1430,7 +1434,7 @@ impl TvfHandler for SessionTvf {
                 let mut session_end = session_start + 1;
                 while session_end < row_indices.len() {
                     let cur_t = times[row_indices[session_end]].unwrap();
-                    if cur_t - last_t <= gap {
+                    if (cur_t as i128) - (last_t as i128) <= (gap as i128) {
                         last_t = cur_t;
                         session_end += 1;
                     } else {
@@ -1804,10 +1808,10 @@ impl TvfHandler for ForecastTvf {
         let output_length = args
             .get_usize(&["output_length"], Some(2))?
             .unwrap_or(FORECAST_DEFAULT_OUTPUT_LEN);
-        if output_length == 0 {
+        if output_length == 0 || output_length > 100_000 {
             return Err(IoTDBError::status(
                 TSStatusCode::SemanticError,
-                "FORECAST OUTPUT_LENGTH must be greater than 0",
+                format!("FORECAST OUTPUT_LENGTH must be in 1..=100000, got {output_length}"),
             ));
         }
         let output_start_time = args.get_i64(&["output_start_time"], None)?;
@@ -2274,8 +2278,12 @@ fn stat_holt_double_exp(vals: &[f64], out_len: usize, alpha: f64, beta: f64) -> 
 // ===========================================================================
 
 fn containing_window_starts(t: i64, origin: i64, size: i64, slide: i64) -> Result<Vec<i64>> {
-    let k_max = (t - origin).div_euclid(slide);
-    let k_min = (t - size - origin).div_euclid(slide) + 1;
+    let t128 = t as i128;
+    let o128 = origin as i128;
+    let sz128 = size as i128;
+    let sl128 = slide as i128;
+    let k_max = (t128 - o128).div_euclid(sl128);
+    let k_min = (t128 - sz128 - o128).div_euclid(sl128) + 1;
     let count = (k_max - k_min + 1).max(0);
     if count > 10_000 {
         return Err(IoTDBError::status(
@@ -2285,9 +2293,9 @@ fn containing_window_starts(t: i64, origin: i64, size: i64, slide: i64) -> Resul
     }
     let mut starts = Vec::with_capacity(count as usize);
     for k in k_min..=k_max {
-        let ws = origin + k * slide;
-        if ws <= t && t < ws + size {
-            starts.push(ws);
+        let ws = o128 + k * sl128;
+        if ws <= t128 && t128 < ws + sz128 && ws >= i64::MIN as i128 && ws <= i64::MAX as i128 {
+            starts.push(ws as i64);
         }
     }
     Ok(starts)
@@ -3177,12 +3185,12 @@ fn split_top_level_two_words<'a>(s: &'a str, w1: &str, w2: &str) -> Option<(&'a 
             }
             _ => {
                 if depth == 0
-                    && s[i..i + w1.len()].eq_ignore_ascii_case(w1)
+                    && bytes[i..i + w1.len()].eq_ignore_ascii_case(w1.as_bytes())
                     && is_word_boundary(bytes, i, w1.len())
                 {
                     let after_w1 = skip_ws(bytes, i + w1.len());
                     if after_w1 + w2.len() <= n
-                        && s[after_w1..after_w1 + w2.len()].eq_ignore_ascii_case(w2)
+                        && bytes[after_w1..after_w1 + w2.len()].eq_ignore_ascii_case(w2.as_bytes())
                         && is_word_boundary(bytes, after_w1, w2.len())
                     {
                         return Some((&s[..i], &s[after_w1 + w2.len()..]));

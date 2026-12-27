@@ -672,6 +672,7 @@ fn parse_data_type_name(s: &str) -> Result<TSDataType> {
         "TEXT" => Ok(TSDataType::Text),
         "STRING" => Ok(TSDataType::String),
         "BLOB" => Ok(TSDataType::Blob),
+        "OBJECT" => Ok(TSDataType::Object),
         "TIMESTAMP" => Ok(TSDataType::Timestamp),
         "DATE" => Ok(TSDataType::Date),
         other => Err(TsFileError::InvalidArgument(format!(
@@ -737,7 +738,7 @@ fn parse_ts_value(dt: TSDataType, v: &Value) -> Result<TsValue> {
             .as_str()
             .map(|s| TsValue::String(Binary::from_str_utf8(s)))
             .ok_or_else(|| TsFileError::InvalidArgument("expected string value".into())),
-        TSDataType::Blob => {
+        TSDataType::Blob | TSDataType::Object => {
             let s = v.as_str().ok_or_else(|| {
                 TsFileError::InvalidArgument("expected hex string for blob".into())
             })?;

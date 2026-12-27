@@ -85,10 +85,15 @@ sequenceDiagram
 | REST API v2 (Tree) & Table v1 (Keep-Alive + Chunked) | HTTP/1.1 / HTTPS (`18080`) | `verify_clients.py` + `tls_mtls_tests` |
 | MQTT 3.1.1 / 5.0 | TCP / TLS (`1883`) | `protocol_service_tests` + `tls_mtls_tests` |
 
-Launch the interactive SQL shell:
+Launch the interactive SQL shell (or run batch import/export/schema utilities):
 
 ```bash
-iotdb-tools shell --host 127.0.0.1 --port 18080 -u root -p root
+iotdb-tools shell --host 127.0.0.1 --port 18080 -u root -P root
+iotdb-tools import-data --host 127.0.0.1 --port 18080 -u root -P root --in ./data.csv
+iotdb-tools export-data --host 127.0.0.1 --port 18080 -u root -P root --sql "SELECT * FROM root.sg.d1" --out ./out.csv
+iotdb-tools load-tsfile --host 127.0.0.1 --port 18080 -u root -P root --path ./ext.tsfile --on-success none
+iotdb-tools export-schema --host 127.0.0.1 --port 18080 -u root -P root --out ./schema.sql
+iotdb-tools import-schema --host 127.0.0.1 --port 18080 -u root -P root --in ./schema.sql
 ```
 
 ## 5. Benchmarks & Verification

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
@@ -28,7 +28,7 @@ use iotdb_plugin_host::{
 use iotdb_thrift::client::TsExecuteStatementResp;
 use iotdb_thrift::common::TsStatus;
 use iotdb_thrift::pilota::FastStr;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tracing::warn;
 use tsfile::device_id::DeviceID;
 use tsfile::enums::TSDataType;
@@ -41,6 +41,20 @@ use crate::tsblock::{TsBlock, TsColumn};
 
 /// Default per-invocation timeout for a trigger handler (prevents slow triggers stalling writes).
 pub const DEFAULT_TRIGGER_TIMEOUT_MS: u64 = 500;
+
+const MAX_RECORDED_ALERTS: usize = 1024;
+const TRIGGER_WORKER_THREADS: usize = 4;
+const TRIGGER_QUEUE_CAP: usize = 256;
+type TriggerJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn push_bounded_alert(alerts: &RwLock<Vec<String>>, msg: String) {
+    let mut g = alerts.write();
+    if g.len() >= MAX_RECORDED_ALERTS {
+        let excess = g.len() + 1 - MAX_RECORDED_ALERTS;
+        g.drain(0..excess);
+    }
+    g.push(msg);
+}
 
 /// Factory callback producing a [`TriggerHandler`] from trigger attributes.
 pub type TriggerHandlerFactory =
@@ -76,27 +90,33 @@ impl TriggerHandler for AlertThresholdTrigger {
                     let v = arr.value(row);
                     if let Some(hi) = self.max {
                         if v > hi {
-                            self.alerts.write().push(format!(
-                                "trigger={} device={} col={} val={} > max={}",
-                                self.name,
-                                device_path,
-                                batch.schema().field(col_idx).name(),
-                                v,
-                                hi
-                            ));
+                            push_bounded_alert(
+                                &self.alerts,
+                                format!(
+                                    "trigger={} device={} col={} val={} > max={}",
+                                    self.name,
+                                    device_path,
+                                    batch.schema().field(col_idx).name(),
+                                    v,
+                                    hi
+                                ),
+                            );
                             violated = true;
                         }
                     }
                     if let Some(lo) = self.min {
                         if v < lo {
-                            self.alerts.write().push(format!(
-                                "trigger={} device={} col={} val={} < min={}",
-                                self.name,
-                                device_path,
-                                batch.schema().field(col_idx).name(),
-                                v,
-                                lo
-                            ));
+                            push_bounded_alert(
+                                &self.alerts,
+                                format!(
+                                    "trigger={} device={} col={} val={} < min={}",
+                                    self.name,
+                                    device_path,
+                                    batch.schema().field(col_idx).name(),
+                                    v,
+                                    lo
+                                ),
+                            );
                             violated = true;
                         }
                     }
@@ -138,12 +158,15 @@ struct PassThroughRecordingTrigger {
 
 impl TriggerHandler for PassThroughRecordingTrigger {
     fn evaluate(&self, device_path: &str, batch: &RecordBatch) -> Result<bool> {
-        self.alerts.write().push(format!(
-            "trigger={} fired device={} rows={}",
-            self.name,
-            device_path,
-            batch.num_rows()
-        ));
+        push_bounded_alert(
+            &self.alerts,
+            format!(
+                "trigger={} fired device={} rows={}",
+                self.name,
+                device_path,
+                batch.num_rows()
+            ),
+        );
         Ok(true)
     }
 }
@@ -166,6 +189,7 @@ pub struct TriggerRuntime {
     timed_out_total: AtomicU64,
     rejected_total: AtomicU64,
     alerts: Arc<RwLock<Vec<String>>>,
+    worker_tx: OnceLock<mpsc::SyncSender<TriggerJob>>,
 }
 
 impl TriggerRuntime {
@@ -184,6 +208,7 @@ impl TriggerRuntime {
             timed_out_total: AtomicU64::new(0),
             rejected_total: AtomicU64::new(0),
             alerts: Arc::new(RwLock::new(Vec::new())),
+            worker_tx: OnceLock::new(),
         };
         if snapshot_path.exists() {
             if let Ok(bytes) = std::fs::read(&snapshot_path) {
@@ -400,6 +425,29 @@ impl TriggerRuntime {
         self.execute_matched(&table_prefix, matched, Arc::new(batch))
     }
 
+    fn worker_sender(&self) -> &mpsc::SyncSender<TriggerJob> {
+        self.worker_tx.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<TriggerJob>(TRIGGER_QUEUE_CAP);
+            let rx_shared = Arc::new(Mutex::new(rx));
+            for idx in 0..TRIGGER_WORKER_THREADS {
+                let rx_cl = Arc::clone(&rx_shared);
+                let _ = std::thread::Builder::new()
+                    .name(format!("iotdb-trigger-worker-{idx}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let guard = rx_cl.lock();
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(f) => f(),
+                            Err(_) => break,
+                        }
+                    });
+            }
+            tx
+        })
+    }
+
     fn execute_matched(
         &self,
         target: &str,
@@ -420,15 +468,25 @@ impl TriggerRuntime {
             let (tx, rx) = mpsc::channel();
             let target_owned = target.to_string();
             let batch_ref = Arc::clone(&batch);
-            std::thread::spawn(move || {
+            let job: TriggerJob = Box::new(move || {
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     handler.evaluate(&target_owned, &batch_ref)
                 }));
                 let _ = tx.send(res);
             });
 
-            let failure_reason: Option<String> =
-                match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+            let failure_reason: Option<String> = match self.worker_sender().try_send(job) {
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.timed_out_total.fetch_add(1, Ordering::Relaxed);
+                    Some(format!(
+                        "trigger '{}' worker queue saturated ({TRIGGER_QUEUE_CAP} pending)",
+                        meta.name
+                    ))
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    Some(format!("trigger '{}' worker pool disconnected", meta.name))
+                }
+                Ok(()) => match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
                     Ok(Ok(Ok(true))) => None,
                     Ok(Ok(Ok(false))) => Some(format!("trigger '{}' rejected write", meta.name)),
                     Ok(Ok(Err(e))) => Some(e.to_string()),
@@ -446,7 +504,8 @@ impl TriggerRuntime {
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         Some(format!("trigger '{}' worker disconnected", meta.name))
                     }
-                };
+                },
+            };
 
             if let Some(detail) = failure_reason {
                 match meta.failure_strategy {

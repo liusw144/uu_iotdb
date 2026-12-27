@@ -95,6 +95,7 @@ pub fn load_tsfile_into_tree_with_options(
 ) -> Result<LoadTsFileReport> {
     // Upstream #19534: reject LOAD when target disk is low / node is read-only.
     storage.check_writable()?;
+    validate_load_source_path(path.as_ref(), storage)?;
 
     let mut effective_cfg = cfg.clone();
     if let Some(level) = opts.database_level {
@@ -220,6 +221,7 @@ pub fn load_tsfile_into_table_with_options(
     opts: &LoadTsFileOptions,
 ) -> Result<LoadTsFileReport> {
     storage.check_writable()?;
+    validate_load_source_path(path.as_ref(), storage)?;
     storage.check_database_space_quota(target_database)?;
     if !catalog.database_exists(target_database) {
         catalog.create_database(target_database, true, BTreeMap::new())?;
@@ -322,6 +324,42 @@ pub fn load_tsfile_into_table_with_options(
     Ok(report)
 }
 
+fn validate_load_source_path(src: &Path, storage: &StorageEngine) -> Result<()> {
+    if !src.is_absolute() {
+        for comp in src.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err(IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!(
+                        "relative LOAD path '{}' must not contain '..' traversal segments",
+                        src.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if let (Ok(canon_src), Ok(canon_dn)) =
+        (src.canonicalize(), storage.datanode_dir().canonicalize())
+    {
+        let pipe_recv_dir = canon_dn.join("system").join("pipe_receiver");
+        if !canon_src.starts_with(&pipe_recv_dir) {
+            for protected in ["data", "wal", "system"] {
+                let pdir = canon_dn.join(protected);
+                if canon_src.starts_with(&pdir) {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!(
+                            "LOAD source '{}' cannot point inside active DataNode '{protected}' directory",
+                            src.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_tsfiles_recursive(path: &Path) -> Result<Vec<PathBuf>> {
     if !path.exists() {
         return Err(IoTDBError::status(
@@ -421,6 +459,7 @@ pub fn import_tree_from_csv(
     cfg: &TreeWriteConfig,
 ) -> Result<usize> {
     storage.check_writable()?;
+    validate_load_source_path(csv_path.as_ref(), storage)?;
     let content = fs::read_to_string(csv_path).map_err(|e| {
         IoTDBError::status(TSStatusCode::IllegalParameter, format!("read csv: {e}"))
     })?;

@@ -76,13 +76,11 @@ async fn rest_post(
     serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON `{body}`: {e}"))
 }
 
-fn thrift_pipe_subscribe_call(
-    port: u16,
+fn thrift_pipe_subscribe_on_stream(
+    s: &mut StdTcpStream,
     op: PipeSubscribeRequestType,
     body: Vec<u8>,
 ) -> TPipeSubscribeResp {
-    let mut s = StdTcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = TPipeSubscribeReq {
         version: 1,
         r#type: op as i16,
@@ -144,6 +142,30 @@ fn thrift_pipe_subscribe_call(
         iprot.read_field_end().unwrap();
     }
     resp
+}
+
+fn thrift_pipe_subscribe_call(
+    port: u16,
+    op: PipeSubscribeRequestType,
+    body: Vec<u8>,
+) -> TPipeSubscribeResp {
+    let mut s = StdTcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    if op != PipeSubscribeRequestType::Handshake {
+        let hs = thrift_pipe_subscribe_on_stream(
+            &mut s,
+            PipeSubscribeRequestType::Handshake,
+            serde_json::to_vec(&SubscribeHandshakeBody {
+                consumer_id: "c1".into(),
+                consumer_group_id: "cg1".into(),
+                username: "root".into(),
+                password: "root".into(),
+            })
+            .unwrap(),
+        );
+        assert_eq!(hs.status.code, 200);
+    }
+    thrift_pipe_subscribe_on_stream(&mut s, op, body)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

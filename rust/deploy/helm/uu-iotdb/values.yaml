@@ -2,7 +2,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/liusw144/uu_iotdb
-  tag: "v0.3.0"
+  tag: "v0.6.0"
   pullPolicy: IfNotPresent
 
 service:
@@ -12,6 +12,7 @@ service:
   mqttPort: 1883
   metricsPort: 9091
   internalPort: 10730
+  dataConsensusPort: 10760
 
 config:
   memoryBudgetMb: 2048

@@ -497,7 +497,7 @@ fn parse_template_measurement_specs(inner: &str) -> Result<Vec<MeasurementSpec>>
 fn parse_tree_view_mappings(lhs: &str, rhs: &str) -> Result<Vec<(PartialPath, PartialPath)>> {
     // Support `CREATE VIEW root.v.d1.s1 AS SELECT s1 FROM root.sg.d1`
     let rhs_trim = rhs.trim();
-    if rhs_trim.len() >= 7 && rhs_trim[..7].eq_ignore_ascii_case("SELECT ") {
+    if rhs_trim.len() >= 7 && rhs_trim.as_bytes()[..7].eq_ignore_ascii_case(b"SELECT ") {
         let after_sel = rhs_trim[7..].trim();
         let (sel_part, from_part) = split_top_level_kw(after_sel, "FROM")
             .ok_or_else(|| syntax_err("CREATE VIEW AS SELECT missing FROM clause"))?;
@@ -784,10 +784,24 @@ fn find_first_table_view_ref(
             i += 1;
             continue;
         }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
 
         let is_from_or_join = i + 4 <= n
-            && (sql[i..i + 4].eq_ignore_ascii_case("FROM")
-                || sql[i..i + 4].eq_ignore_ascii_case("JOIN"))
+            && (bytes[i..i + 4].eq_ignore_ascii_case(b"FROM")
+                || bytes[i..i + 4].eq_ignore_ascii_case(b"JOIN"))
             && is_word_boundary(bytes, i, 4);
 
         if is_from_or_join {
@@ -1026,7 +1040,7 @@ fn find_keyword_end(s: &str, keywords: &[&str]) -> Option<usize> {
         pos = skip_ws(bytes, pos);
         let end = pos + kw.len();
         if end > bytes.len()
-            || !s[pos..end].eq_ignore_ascii_case(kw)
+            || !bytes[pos..end].eq_ignore_ascii_case(kw.as_bytes())
             || !is_word_boundary(bytes, pos, kw.len())
         {
             return None;
@@ -1060,7 +1074,7 @@ fn split_top_level_kw<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0
-                && s[i..i + kw.len()].eq_ignore_ascii_case(kw)
+                && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw.as_bytes())
                 && is_word_boundary(bytes, i, kw.len()) =>
             {
                 return Some((&s[..i], &s[i + kw.len()..]));

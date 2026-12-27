@@ -267,7 +267,7 @@ async fn try_execute_table_signal_query(
     sql: &str,
 ) -> Result<Option<QueryResultSet>> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("SELECT ") {
+    if trimmed.len() < 7 || !trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"SELECT ") {
         return Ok(None);
     }
     let after_select = trimmed[7..].trim();
@@ -430,7 +430,7 @@ fn split_top_level_keyword<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str
                 i += 1;
             }
             _ => {
-                if depth == 0 && s[i..i + kw_len].eq_ignore_ascii_case(kw) {
+                if depth == 0 && bytes[i..i + kw_len].eq_ignore_ascii_case(kw.as_bytes()) {
                     let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
                     let next_ok =
                         i + kw_len == bytes.len() || bytes[i + kw_len].is_ascii_whitespace();
@@ -497,21 +497,39 @@ pub(crate) fn rewrite_iotdb_query_sql(raw: &str) -> String {
         let b = bytes[i];
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
-            out.push(b as char);
+            let lit_start = i;
             i += 1;
             while i < n {
-                let c = bytes[i];
-                out.push(c as char);
-                i += 1;
-                if c == q {
+                if bytes[i] == q {
+                    i += 1;
                     if i < n && bytes[i] == q {
-                        out.push(bytes[i] as char);
                         i += 1;
                     } else {
                         break;
                     }
+                } else {
+                    i += 1;
                 }
             }
+            out.push_str(&raw[lit_start..i]);
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            let c_start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&raw[c_start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let c_start = i;
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push_str(&raw[c_start..i]);
             continue;
         }
 
@@ -536,10 +554,11 @@ pub(crate) fn rewrite_iotdb_query_sql(raw: &str) -> String {
             }
             let word = &raw[start..i];
             let prev_trimmed = out.trim_end();
-            let after_as = prev_trimmed.len() >= 2
-                && prev_trimmed[prev_trimmed.len() - 2..].eq_ignore_ascii_case("AS")
-                && (prev_trimmed.len() == 2
-                    || !prev_trimmed.as_bytes()[prev_trimmed.len() - 3].is_ascii_alphanumeric());
+            let prev_bytes = prev_trimmed.as_bytes();
+            let after_as = prev_bytes.len() >= 2
+                && prev_bytes[prev_bytes.len() - 2..].eq_ignore_ascii_case(b"AS")
+                && (prev_bytes.len() == 2
+                    || !prev_bytes[prev_bytes.len() - 3].is_ascii_alphanumeric());
             if after_as {
                 match word.to_ascii_uppercase().as_str() {
                     "INT32" => out.push_str("INT"),

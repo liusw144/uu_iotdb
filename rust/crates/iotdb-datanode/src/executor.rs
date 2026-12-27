@@ -202,7 +202,7 @@ fn exec_ast(
         Statement::ExecutePrepared { name, parameters } => {
             let entry = sessions.get_prepared_statement(session.session_id, &name)?;
             let bound_sql = bind_prepared_sql(&entry.sql, &parameters)?;
-            Ok(execute_statement_with_auth(
+            Ok(execute_statement_with_forecast_backend(
                 &bound_sql,
                 session.session_id,
                 statement_id,
@@ -211,11 +211,12 @@ fn exec_ast(
                 storage,
                 auth,
                 audit,
+                forecast_backend,
             ))
         }
         Statement::ExecuteImmediate { sql, parameters } => {
             let bound_sql = bind_prepared_sql(&sql, &parameters)?;
-            Ok(execute_statement_with_auth(
+            Ok(execute_statement_with_forecast_backend(
                 &bound_sql,
                 session.session_id,
                 statement_id,
@@ -224,6 +225,7 @@ fn exec_ast(
                 storage,
                 auth,
                 audit,
+                forecast_backend,
             ))
         }
         Statement::DeallocatePrepare { name } => {
@@ -883,6 +885,11 @@ fn exec_ast(
                 .trim()
                 .trim_end_matches(';')
                 .trim();
+            if let Some(a) = auth {
+                let expanded_for_auth =
+                    expand_table_views_in_sql(trimmed, session.database.as_deref(), catalog)?;
+                check_ext_query_select_privileges(a, user, &expanded_for_auth, session, catalog)?;
+            }
             execute_select_query(
                 trimmed,
                 session,
@@ -1814,6 +1821,70 @@ fn extract_update_target(stmt: &SpStatement, session: &ClientSession) -> Result<
     resolve_object_name(&name.to_string(), session)
 }
 
+fn check_ext_query_select_privileges(
+    auth: &Authorizer,
+    username: &str,
+    sql: &str,
+    session: &ClientSession,
+    catalog: &Catalog,
+) -> Result<()> {
+    // Strip single-quoted string literals so string values cannot masquerade as table names,
+    // then verify `TablePrivilege::Select` against any catalog table referenced in the query.
+    let mut stripped = String::with_capacity(sql.len());
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            stripped.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            let ch = sql[i..].chars().next().unwrap();
+            if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '$' | '"' | '`') {
+                stripped.push(ch);
+            } else {
+                stripped.push(' ');
+            }
+            i += ch.len_utf8();
+        }
+    }
+
+    let cur_db = session.database.as_deref().map(normalize_ident);
+    for raw_tok in stripped.split_whitespace() {
+        let tok = raw_tok
+            .trim_matches('.')
+            .trim_matches('"')
+            .trim_matches('`');
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((d, t)) = tok.split_once('.') {
+            let db = normalize_ident(d.trim_matches('"').trim_matches('`'));
+            let tbl = normalize_ident(t.trim_matches('"').trim_matches('`'));
+            if db != INFORMATION_SCHEMA_DB && catalog.get_table(&db, &tbl).is_some() {
+                auth.check_table_privilege(username, &db, Some(&tbl), TablePrivilege::Select)?;
+            }
+        } else if let Some(ref db) = cur_db {
+            let tbl = normalize_ident(tok);
+            if db != INFORMATION_SCHEMA_DB && catalog.get_table(db, &tbl).is_some() {
+                auth.check_table_privilege(username, db, Some(&tbl), TablePrivilege::Select)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_query_select_privileges(
     auth: &Authorizer,
     username: &str,
@@ -1886,7 +1957,35 @@ fn collect_factor_table_refs(
 ) {
     match factor {
         TableFactor::Table { name, args, .. } => {
-            if args.is_none() {
+            if let Some(tf_args) = args {
+                for (idx, farg) in tf_args.args.iter().enumerate() {
+                    let (param_name, arg_expr) = match farg {
+                        sqlparser::ast::FunctionArg::Named { name, arg, .. } => {
+                            (Some(name.value.to_ascii_uppercase()), arg)
+                        }
+                        sqlparser::ast::FunctionArg::ExprNamed { arg, .. } => (None, arg),
+                        sqlparser::ast::FunctionArg::Unnamed(arg) => (None, arg),
+                    };
+                    let is_table_param = match param_name.as_deref() {
+                        Some("DATA" | "INPUT" | "TABLE" | "TARGETS") => true,
+                        None => idx == 0,
+                        _ => false,
+                    };
+                    if let sqlparser::ast::FunctionArgExpr::Expr(e) = arg_expr {
+                        match e {
+                            SpExpr::Identifier(ident) if is_table_param => {
+                                out.push(ident.value.clone());
+                            }
+                            SpExpr::CompoundIdentifier(idents)
+                                if is_table_param && idents.len() == 2 =>
+                            {
+                                out.push(format!("{}.{}", idents[0].value, idents[1].value));
+                            }
+                            other => collect_expr_subquery_refs(other, cte_names, out),
+                        }
+                    }
+                }
+            } else {
                 out.push(name.to_string());
             }
         }

@@ -310,6 +310,9 @@ pub fn parse_tree_data_type(name: &str) -> Result<TSDataType> {
         "DOUBLE" => Ok(TSDataType::Double),
         "TEXT" => Ok(TSDataType::Text),
         "STRING" => Ok(TSDataType::String),
+        "BLOB" => Ok(TSDataType::Blob),
+        "OBJECT" => Ok(TSDataType::Object),
+        "DATE" => Ok(TSDataType::Date),
         "TIMESTAMP" => Ok(TSDataType::Timestamp),
         other => Err(IoTDBError::status(
             TSStatusCode::IllegalParameter,
@@ -329,6 +332,11 @@ pub fn json_to_ts_value(v: &Value, dt: TSDataType) -> Option<TsValue> {
         TSDataType::Int64 | TSDataType::Timestamp => v.as_i64().map(TsValue::Int64),
         TSDataType::Float => v.as_f64().map(|f| TsValue::Float(f as f32)),
         TSDataType::Double => v.as_f64().map(TsValue::Double),
+        TSDataType::Date => v.as_i64().map(|i| TsValue::Date(i as i32)),
+        TSDataType::Blob | TSDataType::Object => v
+            .as_str()
+            .map(|s| TsValue::Blob(Binary::from_str_utf8(s)))
+            .or_else(|| Some(TsValue::Blob(Binary::from_str_utf8(&v.to_string())))),
         _ => v
             .as_str()
             .map(|s| TsValue::Text(Binary::from_str_utf8(s)))
@@ -4255,24 +4263,43 @@ impl ClusterRuntime {
                 | TreeStatement::CreateAlignedTimeseries { .. }
                 | TreeStatement::DeleteTimeseries { .. }
                 | TreeStatement::AlterTimeseries { .. },
-            ) => match self.execute_tree_non_query(server, sql).await {
-                Ok(()) => TsExecuteStatementResp {
-                    status: TsStatus {
-                        code: TSStatusCode::SuccessStatus.code(),
-                        message: Some("EXECUTE_STATEMENT_SUCCESS".into()),
+            ) => {
+                if let Err(e) = crate::tree_executor::check_tree_ddl_or_dml_rbac(
+                    &server.auth,
+                    &session.username,
+                    sql,
+                ) {
+                    return TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: e.status_code().code(),
+                            message: Some(e.to_string().into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                }
+                match self
+                    .execute_tree_non_query_as_user(server, &session.username, sql)
+                    .await
+                {
+                    Ok(()) => TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: TSStatusCode::SuccessStatus.code(),
+                            message: Some("EXECUTE_STATEMENT_SUCCESS".into()),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
-                    ..Default::default()
-                },
-                Err(e) => TsExecuteStatementResp {
-                    status: TsStatus {
-                        code: e.status_code().code(),
-                        message: Some(e.to_string().into()),
+                    Err(e) => TsExecuteStatementResp {
+                        status: TsStatus {
+                            code: e.status_code().code(),
+                            message: Some(e.to_string().into()),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
-                    ..Default::default()
-                },
-            },
+                }
+            }
             _ => execute_tree_statement(
                 sql,
                 session,

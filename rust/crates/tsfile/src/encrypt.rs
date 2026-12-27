@@ -83,15 +83,28 @@ impl EncryptConfig {
     }
 
     /// Encrypts or decrypts (symmetric CTR mode) a chunk's payload bytes anchored at `chunk_offset`.
+    ///
+    /// Uses a collision-free 64+64 bit partitioned counter:
+    /// - High 64 bits: `u64::from_be_bytes(iv[0..8]) ^ chunk_offset` (unique per chunk in the file)
+    /// - Low 64 bits: `u64::from_be_bytes(iv[8..16]).wrapping_add(block_index)` (unique per block in chunk)
+    ///
+    /// Because `chunk_offset` is strictly unique across chunks in a TsFile and `block_index` only
+    /// advances the low 64-bit word, keystream counters across distinct chunks are provably disjoint.
     pub fn apply_ctr(&self, chunk_offset: u64, data: &[u8]) -> Vec<u8> {
         if self.algorithm == EncryptAlgorithm::Unencrypted || data.is_empty() {
             return data.to_vec();
         }
         let mut out = data.to_vec();
-        // Derive a chunk-specific 128-bit initial counter by XORing the low 8 bytes with chunk_offset.
-        let mut base_ctr = u128::from_be_bytes(self.iv) ^ (chunk_offset as u128);
+        let mut iv_hi = [0u8; 8];
+        let mut iv_lo = [0u8; 8];
+        iv_hi.copy_from_slice(&self.iv[..8]);
+        iv_lo.copy_from_slice(&self.iv[8..]);
+        let hi_word = u64::from_be_bytes(iv_hi) ^ chunk_offset;
+        let mut lo_word = u64::from_be_bytes(iv_lo);
+        let mut ctr_bytes = [0u8; 16];
+        ctr_bytes[..8].copy_from_slice(&hi_word.to_be_bytes());
         for block in out.chunks_mut(16) {
-            let ctr_bytes = base_ctr.to_be_bytes();
+            ctr_bytes[8..].copy_from_slice(&lo_word.to_be_bytes());
             let keystream = match self.algorithm {
                 EncryptAlgorithm::Aes128Ctr => aes128_encrypt_block(&self.key, &ctr_bytes),
                 EncryptAlgorithm::Sm4Ctr => sm4_encrypt_block(&self.key, &ctr_bytes),
@@ -100,7 +113,7 @@ impl EncryptConfig {
             for (b, k) in block.iter_mut().zip(keystream.iter()) {
                 *b ^= *k;
             }
-            base_ctr = base_ctr.wrapping_add(1);
+            lo_word = lo_word.wrapping_add(1);
         }
         out
     }

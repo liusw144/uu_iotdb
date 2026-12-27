@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: uu-iotdb:0.1.0
+    image: uu-iotdb:0.6.0
     container_name: uu-iotdb-datanode
     restart: unless-stopped
     command:

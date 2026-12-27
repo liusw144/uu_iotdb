@@ -314,13 +314,17 @@ impl ExternalAuthProvider for LdapAuthProvider {
     }
 
     fn authenticate(&self, username: &str, password: &str) -> Result<()> {
-        if password.is_empty() {
+        if username.trim().is_empty() || password.is_empty() {
             return Err(IoTDBError::status(
                 TSStatusCode::WrongLoginPassword,
-                "LDAP simple bind rejects empty password",
+                "LDAP simple bind rejects empty username or password",
             ));
         }
-        let dn = self.config.bind_dn_template.replace("{username}", username);
+        let escaped_user = escape_ldap_dn_value(username);
+        let dn = self
+            .config
+            .bind_dn_template
+            .replace("{username}", &escaped_user);
         let req = Self::encode_simple_bind_request(&dn, password);
         let timeout = Duration::from_millis(self.config.timeout_ms.max(200));
         let addr_str = format!("{}:{}", self.config.host, self.config.port);
@@ -348,14 +352,8 @@ impl ExternalAuthProvider for LdapAuthProvider {
                 format!("LDAP write BindRequest failed: {e}"),
             )
         })?;
-        let mut buf = [0u8; 512];
-        let n = stream.read(&mut buf).map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::WrongLoginPassword,
-                format!("LDAP read BindResponse failed: {e}"),
-            )
-        })?;
-        let code = Self::decode_bind_response_code(&buf[..n])?;
+        let frame = read_ldap_ber_frame(&mut stream)?;
+        let code = Self::decode_bind_response_code(&frame)?;
         if code == 0 {
             Ok(())
         } else {
@@ -367,6 +365,79 @@ impl ExternalAuthProvider for LdapAuthProvider {
     }
 }
 
+/// Escapes an attribute value for safe insertion into an RFC 4514 Distinguished Name (DN),
+/// preventing LDAP DN injection (`alice,ou=admins` -> `alice\,ou\=admins`).
+pub fn escape_ldap_dn_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let chars: Vec<char> = raw.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let is_leading_special = i == 0 && (c == ' ' || c == '#');
+        let is_trailing_space = i + 1 == chars.len() && c == ' ';
+        if is_leading_special
+            || is_trailing_space
+            || matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=')
+        {
+            out.push('\\');
+            out.push(c);
+        } else if c == '\0' {
+            out.push_str("\\00");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn read_ldap_ber_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::WrongLoginPassword,
+            format!("LDAP read BindResponse header failed: {e}"),
+        )
+    })?;
+    let mut frame = vec![head[0], head[1]];
+    let body_len = if (head[1] & 0x80) == 0 {
+        head[1] as usize
+    } else {
+        let n_octets = (head[1] & 0x7F) as usize;
+        if n_octets == 0 || n_octets > 4 {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                "invalid LDAP BindResponse BER length octets",
+            ));
+        }
+        let mut len_bytes = vec![0u8; n_octets];
+        stream.read_exact(&mut len_bytes).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("LDAP read BindResponse length failed: {e}"),
+            )
+        })?;
+        let mut l = 0usize;
+        for &b in &len_bytes {
+            l = (l << 8) | (b as usize);
+        }
+        frame.extend_from_slice(&len_bytes);
+        l
+    };
+    if body_len > 64 * 1024 {
+        return Err(IoTDBError::status(
+            TSStatusCode::WrongLoginPassword,
+            format!("LDAP BindResponse too large ({body_len} bytes)"),
+        ));
+    }
+    let start = frame.len();
+    frame.resize(start + body_len, 0);
+    stream.read_exact(&mut frame[start..]).map_err(|e| {
+        IoTDBError::status(
+            TSStatusCode::WrongLoginPassword,
+            format!("LDAP read BindResponse body failed: {e}"),
+        )
+    })?;
+    Ok(frame)
+}
+
 fn encode_ber_tlv(tag: u8, value: &[u8], out: &mut Vec<u8>) {
     out.push(tag);
     let len = value.len();
@@ -375,10 +446,14 @@ fn encode_ber_tlv(tag: u8, value: &[u8], out: &mut Vec<u8>) {
     } else if len <= 0xFF {
         out.push(0x81);
         out.push(len as u8);
-    } else {
+    } else if len <= 0xFFFF {
         out.push(0x82);
         out.push((len >> 8) as u8);
         out.push((len & 0xFF) as u8);
+    } else {
+        let b = (len as u32).to_be_bytes();
+        out.push(0x84);
+        out.extend_from_slice(&b);
     }
     out.extend_from_slice(value);
 }
@@ -498,19 +573,37 @@ impl Authorizer {
     pub fn authenticate(&self, username: &str, password: &str) -> Result<()> {
         if username != SUPER_USER {
             if let Some(ext) = self.external_auth.read().clone() {
-                ext.authenticate(username, password)?;
-                // Ensure an RBAC principal entry exists for externally authenticated users.
-                let mut guard = self.state.write();
-                guard
-                    .users
-                    .entry(username.to_string())
-                    .or_insert_with(|| UserRecord {
-                        name: username.to_string(),
-                        password_hash: String::new(),
-                        roles: BTreeSet::new(),
-                        privileges: PrivilegeSet::default(),
-                    });
-                return Ok(());
+                match ext.authenticate(username, password) {
+                    Ok(()) => {
+                        let exists = self.state.read().users.contains_key(username);
+                        if !exists {
+                            let mut guard = self.state.write();
+                            guard
+                                .users
+                                .entry(username.to_string())
+                                .or_insert_with(|| UserRecord {
+                                    name: username.to_string(),
+                                    password_hash: String::new(),
+                                    roles: BTreeSet::new(),
+                                    privileges: PrivilegeSet::default(),
+                                });
+                            let _ = self.persist_locked(&guard);
+                        }
+                        return Ok(());
+                    }
+                    Err(ext_err) => {
+                        // Fall back to locally created RBAC user if one exists with a local password hash.
+                        let guard = self.state.read();
+                        if let Some(local_user) = guard.users.get(username) {
+                            if !local_user.password_hash.is_empty()
+                                && local_user.password_hash == md5_hex(password.as_bytes())
+                            {
+                                return Ok(());
+                            }
+                        }
+                        return Err(ext_err);
+                    }
+                }
             }
         }
         let guard = self.state.read();

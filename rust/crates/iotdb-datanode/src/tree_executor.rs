@@ -34,6 +34,41 @@ impl TreeDataSource for StorageTreeDataSource<'_> {
     }
 }
 
+/// Verifies Tree-model RBAC privileges for a non-query DDL/DML SQL statement before execution
+/// on REST (`/rest/v1|v2/nonQuery`) or clustered Tree coordinators.
+pub fn check_tree_ddl_or_dml_rbac(auth: &Authorizer, user: &str, sql: &str) -> Result<()> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let Ok(stmt) = parse_tree_sql(trimmed) else {
+        return Ok(());
+    };
+    match stmt {
+        TreeStatement::CreateDatabase { path, .. }
+        | TreeStatement::CreateTimeseries { path, .. }
+        | TreeStatement::AlterTimeseries { path, .. } => {
+            let pat = PartialPath::parse(&path)?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)
+        }
+        TreeStatement::CreateAlignedTimeseries { device_path, .. } => {
+            let pat = PartialPath::parse(&device_path)?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)
+        }
+        TreeStatement::DeleteDatabase { patterns }
+        | TreeStatement::DeleteTimeseries { patterns } => {
+            for p in patterns {
+                let pat = PartialPath::parse(&p)?;
+                auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)?;
+            }
+            Ok(())
+        }
+        TreeStatement::Insert { device_path, .. } => {
+            let pat = PartialPath::parse(&device_path)?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::WriteData)
+        }
+        TreeStatement::Flush { .. } => auth.check_system_privilege(user, SystemPrivilege::Maintain),
+        _ => Ok(()),
+    }
+}
+
 /// Executes a tree-model SQL statement with RBAC privilege checks and encodes
 /// query/show results into `TsExecuteStatementResp` (`TsBlock` wire frames).
 #[allow(clippy::too_many_arguments)]
@@ -232,19 +267,26 @@ fn execute_tree_statement_inner(
             execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
             Ok(ok_empty_resp())
         }
-        TreeStatement::DeleteDatabase { patterns }
-        | TreeStatement::DeleteTimeseries { patterns } => {
+        TreeStatement::DeleteDatabase { ref patterns }
+        | TreeStatement::DeleteTimeseries { ref patterns } => {
             for p in patterns {
                 let pat = PartialPath::parse(p)?;
                 auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)?;
             }
             execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            for p in patterns {
+                let prefix = p.trim_end_matches(".*").trim_end_matches(".**");
+                last_cache.invalidate_prefix(prefix);
+            }
             Ok(ok_empty_resp())
         }
-        TreeStatement::Insert { device_path, .. } => {
+        TreeStatement::Insert {
+            ref device_path, ..
+        } => {
             let pat = PartialPath::parse(device_path)?;
             auth.check_tree_privilege(user, &pat, TreePrivilege::WriteData)?;
             execute_tree_ddl_or_insert_sql(sql, schema, storage, write_cfg)?;
+            last_cache.invalidate_prefix(device_path);
             let _ = storage.maybe_auto_flush();
             Ok(ok_empty_resp())
         }

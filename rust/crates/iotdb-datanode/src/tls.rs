@@ -59,6 +59,16 @@ struct CertFileStamp {
     key_mtime: Option<SystemTime>,
     key_len: u64,
     cert_bytes_hash: u64,
+    key_bytes_hash: u64,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 fn read_file_stamp(cert_path: &Path, key_path: &Path) -> Result<CertFileStamp> {
@@ -68,18 +78,15 @@ fn read_file_stamp(cert_path: &Path, key_path: &Path) -> Result<CertFileStamp> {
         .with_context(|| format!("stat TLS key {}", key_path.display()))?;
     let cbytes = std::fs::read(cert_path)
         .with_context(|| format!("read TLS cert {}", cert_path.display()))?;
-    // FNV-1a 64-bit fingerprint so rapid same-second cert swaps (common on Windows NTFS) are detected.
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &b in &cbytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
+    let kbytes =
+        std::fs::read(key_path).with_context(|| format!("read TLS key {}", key_path.display()))?;
     Ok(CertFileStamp {
         cert_mtime: cm.modified().ok(),
         cert_len: cm.len(),
         key_mtime: km.modified().ok(),
         key_len: km.len(),
-        cert_bytes_hash: hash,
+        cert_bytes_hash: fnv1a_64(&cbytes),
+        key_bytes_hash: fnv1a_64(&kbytes),
     })
 }
 
@@ -94,7 +101,10 @@ fn load_certified_key(
         .key_provider
         .load_private_key(key)
         .context("load TLS signing key")?;
-    Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+    let ck = CertifiedKey::new(certs, signing_key);
+    ck.keys_match()
+        .context("TLS server certificate public key does not match private key")?;
+    Ok(Arc::new(ck))
 }
 
 /// Dynamic [`ResolvesServerCert`] implementation supporting zero-downtime TLS certificate
@@ -214,7 +224,9 @@ impl HotReloadCertResolver {
                         }
                     }
                     _ = ticker.tick() => {
-                        if let Err(e) = me.reload_if_changed() {
+                        let me_b = Arc::clone(&me);
+                        let res = tokio::task::spawn_blocking(move || me_b.reload_if_changed()).await;
+                        if let Ok(Err(e)) = res {
                             warn!("TLS hot-reload check failed (keeping current cert): {e}");
                         }
                     }
@@ -226,20 +238,7 @@ impl HotReloadCertResolver {
 
 impl ResolvesServerCert for HotReloadCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let should_poll = {
-            let mut last = self.last_check.lock();
-            if last.elapsed() >= self.poll_interval {
-                *last = Instant::now();
-                true
-            } else {
-                false
-            }
-        };
-        if should_poll {
-            if let Err(e) = self.reload_if_changed() {
-                warn!("TLS handshake-time hot-reload failed (keeping previous cert): {e}");
-            }
-        }
+        let _ = &self.last_check;
         Some(Arc::clone(&self.current.read()))
     }
 }

@@ -239,6 +239,11 @@ impl SubscriptionBroker {
             return Ok(());
         }
         log.push(event);
+        const MAX_TOPIC_LOG_EVENTS: usize = 8_192;
+        if log.len() > MAX_TOPIC_LOG_EVENTS {
+            let drop_n = log.len() - MAX_TOPIC_LOG_EVENTS;
+            log.drain(0..drop_n);
+        }
         self.persist_locked(&guard)
     }
 
@@ -320,6 +325,18 @@ impl SubscriptionBroker {
             .or_insert(0);
         if commit_index > *cur {
             *cur = commit_index;
+        }
+        // Evict log entries already acknowledged by ALL consumer groups subscribed to `topic_name`.
+        let min_acked = guard
+            .groups
+            .values()
+            .filter(|g| g.subscribed_topics.contains(topic_name))
+            .map(|g| g.committed_offsets.get(topic_name).copied().unwrap_or(0))
+            .min();
+        if let Some(floor) = min_acked.filter(|&f| f > 0) {
+            if let Some(log) = guard.topic_logs.get_mut(topic_name) {
+                log.retain(|e| e.commit_index() > floor);
+            }
         }
         self.persist_locked(&guard)
     }

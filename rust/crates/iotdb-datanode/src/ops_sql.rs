@@ -243,7 +243,7 @@ pub fn parse_load_tsfile_sql(sql: &str) -> Result<(String, LoadTsFileOptions)> {
             .to_ascii_uppercase();
         let v = v_raw.trim().trim_matches('\'').trim_matches('"').trim();
         match k.as_str() {
-            "ON_SUCCESS" => {
+            "ON_SUCCESS" | "ON-SUCCESS" => {
                 if v.eq_ignore_ascii_case("delete") {
                     opts.on_success_delete = true;
                 } else if v.eq_ignore_ascii_case("none") {
@@ -255,7 +255,7 @@ pub fn parse_load_tsfile_sql(sql: &str) -> Result<(String, LoadTsFileOptions)> {
                     ));
                 }
             }
-            "DATABASE_LEVEL" | "SGLEVEL" => {
+            "DATABASE_LEVEL" | "DATABASE-LEVEL" | "SGLEVEL" => {
                 let lvl: usize = v.parse().map_err(|_| {
                     IoTDBError::status(
                         TSStatusCode::IllegalParameter,
@@ -264,7 +264,7 @@ pub fn parse_load_tsfile_sql(sql: &str) -> Result<(String, LoadTsFileOptions)> {
                 })?;
                 opts.database_level = Some(lvl);
             }
-            "DATABASE_NAME" | "DATABASE" => {
+            "DATABASE_NAME" | "DATABASE-NAME" | "DATABASE" => {
                 opts.database_name = Some(v.to_string());
             }
             "VERIFY" => {
