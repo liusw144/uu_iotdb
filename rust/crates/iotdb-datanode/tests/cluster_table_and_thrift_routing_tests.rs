@@ -685,6 +685,35 @@ async fn cluster_3c3d_table_rest_and_thrift_binary_compact_routing_with_failover
         "Table COUNT(*) on DN103 after DN102 shutdown mismatch: {q_after}"
     );
 
+    // Verify `IOTDB_QUERY_EXT` (Table FORECAST() TVF) and SQL:2016 named-arg TVF (`TUMBLE`)
+    // route transparently to owning replicas from EVERY surviving DataNode (101 and 103),
+    // even when the receiving coordinator does not hold a local replica of `factory.sensors`.
+    for dn_id in [101i32, 103i32] {
+        let fc_resp = rest_post(
+            dn_rest_addrs[&dn_id],
+            "/rest/table/v1/query",
+            r#"{"database":"factory","sql":"SELECT * FROM FORECAST(TARGETS => (SELECT time, temp FROM sensors ORDER BY time), MODEL_ID => 'holtwinters', OUTPUT_LENGTH => 2, OUTPUT_INTERVAL => 1s, PRESERVE_INPUT => true) WHERE is_input = false"}"#,
+        )
+        .await;
+        assert_eq!(
+            fc_resp["dataset"].as_array().map(|a| a.len()),
+            Some(2),
+            "Table FORECAST() TVF routed from DN{dn_id} failed: {fc_resp}"
+        );
+
+        let tumble_resp = rest_post(
+            dn_rest_addrs[&dn_id],
+            "/rest/table/v1/query",
+            r#"{"database":"factory","sql":"SELECT COUNT(*) FROM TUMBLE(DATA => sensors, TIMECOL => 'time', SIZE => 10s)"}"#,
+        )
+        .await;
+        assert_eq!(
+            tumble_resp["dataset"],
+            serde_json::json!([[5]]),
+            "Table TUMBLE() TVF routed from DN{dn_id} failed: {tumble_resp}"
+        );
+    }
+
     let sel_after: TsExecuteStatementResp = rpc_call_binary(
         &mut bin_tree_stream,
         "executeStatementV2",

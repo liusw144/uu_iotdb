@@ -5024,10 +5024,35 @@ impl ClusterRuntime {
                 )
                 .await
             }
+            Statement::IoTDBAdmin { kind, .. } if kind == "IOTDB_QUERY_EXT" => {
+                let mut refs = Vec::new();
+                extract_tables_from_ext_sql(sql, session_db.as_deref(), &server.catalog, &mut refs);
+                self.route_table_read_query(
+                    server,
+                    sql,
+                    username,
+                    session_db,
+                    caller_session_id,
+                    stmt_id,
+                    &refs,
+                )
+                .await
+            }
             Statement::Explain { statement, .. } => {
                 let mut refs = Vec::new();
-                if let Statement::Query(q) = statement.as_ref() {
-                    extract_tables_from_query(q, session_db.as_deref(), &mut refs);
+                match statement.as_ref() {
+                    Statement::Query(q) => {
+                        extract_tables_from_query(q, session_db.as_deref(), &mut refs);
+                    }
+                    Statement::IoTDBAdmin { kind, .. } if kind == "IOTDB_QUERY_EXT" => {
+                        extract_tables_from_ext_sql(
+                            sql,
+                            session_db.as_deref(),
+                            &server.catalog,
+                            &mut refs,
+                        );
+                    }
+                    _ => {}
                 }
                 self.route_table_read_query(
                     server,
@@ -5570,8 +5595,49 @@ fn extract_tables_from_factor(
     out: &mut Vec<(String, String)>,
 ) {
     match factor {
-        TableFactor::Table { name, .. } => {
-            if let Some(pair) = split_qualified_name(&name.to_string(), default_db) {
+        TableFactor::Table { name, args, .. } => {
+            if let Some(tf_args) = args {
+                for (idx, farg) in tf_args.args.iter().enumerate() {
+                    let (param_name, arg_expr) = match farg {
+                        sqlparser::ast::FunctionArg::Named { name, arg, .. } => {
+                            (Some(name.value.to_ascii_uppercase()), arg)
+                        }
+                        sqlparser::ast::FunctionArg::ExprNamed { arg, .. } => (None, arg),
+                        sqlparser::ast::FunctionArg::Unnamed(arg) => (None, arg),
+                    };
+                    let is_table_param = match param_name.as_deref() {
+                        Some("DATA" | "INPUT" | "TABLE" | "TARGETS") => true,
+                        None => idx == 0,
+                        _ => false,
+                    };
+                    if let sqlparser::ast::FunctionArgExpr::Expr(e) = arg_expr {
+                        match e {
+                            sqlparser::ast::Expr::Identifier(ident) if is_table_param => {
+                                if let Some(pair) = split_qualified_name(&ident.value, default_db) {
+                                    out.push(pair);
+                                }
+                            }
+                            sqlparser::ast::Expr::CompoundIdentifier(idents)
+                                if is_table_param && idents.len() == 2 =>
+                            {
+                                let q = format!("{}.{}", idents[0].value, idents[1].value);
+                                if let Some(pair) = split_qualified_name(&q, default_db) {
+                                    out.push(pair);
+                                }
+                            }
+                            sqlparser::ast::Expr::Subquery(sub) => {
+                                extract_tables_from_query(sub, default_db, out);
+                            }
+                            sqlparser::ast::Expr::Nested(inner) => {
+                                if let sqlparser::ast::Expr::Subquery(sub) = inner.as_ref() {
+                                    extract_tables_from_query(sub, default_db, out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if let Some(pair) = split_qualified_name(&name.to_string(), default_db) {
                 out.push(pair);
             }
         }
@@ -5587,6 +5653,83 @@ fn extract_tables_from_factor(
             }
         }
         _ => {}
+    }
+}
+
+fn extract_tables_from_ext_sql(
+    sql: &str,
+    default_db: Option<&str>,
+    catalog: &crate::catalog::Catalog,
+    out: &mut Vec<(String, String)>,
+) {
+    let mut stripped = String::with_capacity(sql.len());
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'\'' {
+            stripped.push(' ');
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < n && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if bytes[i] == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            stripped.push(' ');
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            stripped.push(' ');
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+        } else {
+            let ch = sql[i..].chars().next().unwrap();
+            if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '$' | '"' | '`') {
+                stripped.push(ch);
+            } else {
+                stripped.push(' ');
+            }
+            i += ch.len_utf8();
+        }
+    }
+
+    let cur_db = default_db.map(strip_ident_quotes);
+    for raw_tok in stripped.split_whitespace() {
+        let tok = raw_tok
+            .trim_matches('.')
+            .trim_matches('"')
+            .trim_matches('`');
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((d, t)) = tok.split_once('.') {
+            let db = strip_ident_quotes(d);
+            let tbl = strip_ident_quotes(t);
+            if !db.eq_ignore_ascii_case("information_schema")
+                && catalog.get_table(&db, &tbl).is_some()
+            {
+                out.push((db, tbl));
+            }
+        } else if let Some(ref db) = cur_db {
+            let tbl = strip_ident_quotes(tok);
+            if !db.eq_ignore_ascii_case("information_schema")
+                && catalog.get_table(db, &tbl).is_some()
+            {
+                out.push((db.clone(), tbl));
+            }
+        }
     }
 }
 
