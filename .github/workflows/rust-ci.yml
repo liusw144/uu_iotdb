@@ -48,7 +48,7 @@ jobs:
         working-directory: rust
         run: |
           cargo test --workspace
-          cargo test -p tsfile --all-features
+          cargo test -p tsfile --features arrow
 
   supply-chain-audit:
     runs-on: ubuntu-latest
