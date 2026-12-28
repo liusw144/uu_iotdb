@@ -51,6 +51,7 @@ use tsfile::utils::Binary;
 
 use crate::ainode_client::{
     pack_ainode_input_tsblock, unpack_ainode_forecast_tsblocks, NullPolicy, ThriftAINodeClient,
+    MAX_AINODE_INPUT_POINTS,
 };
 use crate::auth::{Authorizer, SystemPrivilege};
 use crate::metrics::LatencyHistogram;
@@ -1164,8 +1165,10 @@ fn execute_forecast_with_handles(
     }
 
     // Zero-dependency standalone pure-Rust statistical forecast fallback (`iotdb-plugin-host`).
+    let tail_start = req.times.len().saturating_sub(MAX_AINODE_INPUT_POINTS);
+    let eff_times = &req.times[tail_start..];
     let pred_times = ForecastTimeCalculator::generate_forecast_timestamps(
-        &req.times,
+        eff_times,
         req.output_length,
         req.output_start_time,
         req.output_interval,
@@ -1175,9 +1178,10 @@ fn execute_forecast_with_handles(
     let backend = BuiltinForecastBackend;
     let mut pred_cols = Vec::with_capacity(req.columns.len());
     for (_, col_vals) in &req.columns {
-        let mut series = Vec::with_capacity(req.times.len());
+        let eff_vals = &col_vals[tail_start..];
+        let mut series = Vec::with_capacity(eff_times.len());
         let mut last_valid: Option<f64> = None;
-        for (i, v) in col_vals.iter().enumerate() {
+        for (i, v) in eff_vals.iter().enumerate() {
             let num = match v {
                 Some(TsValue::Double(x)) => Some(*x),
                 Some(TsValue::Float(x)) => Some(f64::from(*x)),
@@ -1187,7 +1191,7 @@ fn execute_forecast_with_handles(
             };
             if let Some(x) = num {
                 last_valid = Some(x);
-                series.push((req.times[i], x));
+                series.push((eff_times[i], x));
             }
         }
         if series.is_empty() {
@@ -1404,7 +1408,82 @@ fn run_inner_tree_query_sync(
 
 type MergedSeries = (Vec<i64>, Vec<(TSDataType, Vec<Option<TsValue>>)>);
 
-fn extract_merged_series(blocks: Vec<TsBlock>, window: &InferenceWindow) -> Result<MergedSeries> {
+/// Checks whether `sql` already contains any of `keywords` as a standalone ASCII word outside
+/// quoted literals, so pushdown rewrites never conflict with explicit user clauses.
+fn sql_has_clause_keyword(sql: &str, keywords: &[&str]) -> bool {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < n {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                if i + 1 < n && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let prev_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            if prev_ok {
+                let word = &bytes[start..i];
+                if keywords
+                    .iter()
+                    .any(|kw| word.eq_ignore_ascii_case(kw.as_bytes()))
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Pushes down `ORDER BY time DESC LIMIT <k>` (or `LIMIT <k>` for `Head`) onto unbounded Tree
+/// `SELECT` queries so `SELECT forecast(...)` and `CALL INFERENCE(...)` use `v0.5.2`'s O(1)
+/// reverse early-stop scan instead of loading unbounded historical series into RAM.
+/// Returns `(rewritten_sql, needs_reverse_to_asc)`.
+fn rewrite_tree_sql_with_window_pushdown(sql: &str, window: &InferenceWindow) -> (String, bool) {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if sql_has_clause_keyword(trimmed, &["ORDER", "LIMIT", "OFFSET", "GROUP", "ALIGN"]) {
+        return (trimmed.to_string(), false);
+    }
+    match *window {
+        InferenceWindow::Tail(k) if k > 0 => {
+            let lim = k.min(MAX_AINODE_INPUT_POINTS);
+            (format!("{trimmed} ORDER BY time DESC LIMIT {lim}"), true)
+        }
+        InferenceWindow::Head(k) if k > 0 => (format!("{trimmed} LIMIT {k}"), false),
+        InferenceWindow::All => (
+            format!("{trimmed} ORDER BY time DESC LIMIT {MAX_AINODE_INPUT_POINTS}"),
+            true,
+        ),
+        _ => (trimmed.to_string(), false),
+    }
+}
+
+fn extract_merged_series(
+    blocks: Vec<TsBlock>,
+    window: &InferenceWindow,
+    reverse_to_asc: bool,
+) -> Result<MergedSeries> {
     let mut times: Vec<i64> = Vec::new();
     let mut cols: Vec<(TSDataType, Vec<Option<TsValue>>)> = Vec::new();
     for blk in blocks {
@@ -1429,6 +1508,12 @@ fn extract_merged_series(blocks: Vec<TsBlock>, window: &InferenceWindow) -> Resu
             "input query for inference/forecast returned 0 rows",
         ));
     }
+    if reverse_to_asc {
+        times.reverse();
+        for (_, vals) in &mut cols {
+            vals.reverse();
+        }
+    }
     let n = times.len();
     let (start, end) = match *window {
         InferenceWindow::All => (0, n),
@@ -1448,9 +1533,10 @@ async fn execute_call_inference_async(
     parsed: &ParsedCallInference,
     session: &ClientSession,
 ) -> Result<TsExecuteStatementResp> {
-    let (_in_cols, blocks) =
-        run_inner_tree_query_async(server, &parsed.select_sql, session).await?;
-    let (times, cols) = extract_merged_series(blocks, &parsed.window)?;
+    let (inner_sql, reversed) =
+        rewrite_tree_sql_with_window_pushdown(&parsed.select_sql, &parsed.window);
+    let (_in_cols, blocks) = run_inner_tree_query_async(server, &inner_sql, session).await?;
+    let (times, cols) = extract_merged_series(blocks, &parsed.window, reversed)?;
     let req = ForecastTvfRequest {
         model_id: parsed.model_id.clone(),
         times,
@@ -1472,8 +1558,10 @@ fn execute_call_inference_sync(
     parsed: &ParsedCallInference,
     session: &ClientSession,
 ) -> Result<TsExecuteStatementResp> {
-    let (_in_cols, blocks) = run_inner_tree_query_sync(server, &parsed.select_sql, session)?;
-    let (times, cols) = extract_merged_series(blocks, &parsed.window)?;
+    let (inner_sql, reversed) =
+        rewrite_tree_sql_with_window_pushdown(&parsed.select_sql, &parsed.window);
+    let (_in_cols, blocks) = run_inner_tree_query_sync(server, &inner_sql, session)?;
+    let (times, cols) = extract_merged_series(blocks, &parsed.window, reversed)?;
     let req = ForecastTvfRequest {
         model_id: parsed.model_id.clone(),
         times,
@@ -1539,13 +1627,15 @@ async fn execute_tree_select_forecast_async(
     parsed: &ParsedTreeForecast,
     session: &ClientSession,
 ) -> Result<TsExecuteStatementResp> {
-    let inner_sql = format!(
+    let base_sql = format!(
         "SELECT {} FROM {}",
         parsed.target_exprs.join(", "),
         parsed.from_tail
     );
+    let (inner_sql, reversed) =
+        rewrite_tree_sql_with_window_pushdown(&base_sql, &InferenceWindow::All);
     let (in_col_names, blocks) = run_inner_tree_query_async(server, &inner_sql, session).await?;
-    let (times, cols) = extract_merged_series(blocks, &InferenceWindow::All)?;
+    let (times, cols) = extract_merged_series(blocks, &InferenceWindow::All, reversed)?;
     let req = ForecastTvfRequest {
         model_id: parsed.model_id.clone(),
         times: times.clone(),
@@ -1567,13 +1657,15 @@ fn execute_tree_select_forecast_sync(
     parsed: &ParsedTreeForecast,
     session: &ClientSession,
 ) -> Result<TsExecuteStatementResp> {
-    let inner_sql = format!(
+    let base_sql = format!(
         "SELECT {} FROM {}",
         parsed.target_exprs.join(", "),
         parsed.from_tail
     );
+    let (inner_sql, reversed) =
+        rewrite_tree_sql_with_window_pushdown(&base_sql, &InferenceWindow::All);
     let (in_col_names, blocks) = run_inner_tree_query_sync(server, &inner_sql, session)?;
-    let (times, cols) = extract_merged_series(blocks, &InferenceWindow::All)?;
+    let (times, cols) = extract_merged_series(blocks, &InferenceWindow::All, reversed)?;
     let req = ForecastTvfRequest {
         model_id: parsed.model_id.clone(),
         times: times.clone(),

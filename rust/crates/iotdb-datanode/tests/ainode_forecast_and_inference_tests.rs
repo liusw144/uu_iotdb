@@ -590,3 +590,83 @@ async fn table_and_tree_forecast_route_to_live_remote_thrift_ainode() {
     ai_stop.store(true, Ordering::Relaxed);
     let _ = ai_handle.join();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_forecast_and_call_inference_reverse_limit_pushdown_on_large_history() {
+    let dir = tempdir().unwrap();
+    let server = Arc::new(ClientRpcServer::open(dir.path()).unwrap());
+    let sid = open_session(&server, "root", "root", "tree");
+
+    assert_eq!(
+        exec_sql(&server, sid, "CREATE DATABASE root.hist")
+            .status
+            .code,
+        200
+    );
+    assert_eq!(
+        exec_sql(
+            &server,
+            sid,
+            "CREATE TIMESERIES root.hist.d1.s1 WITH DATATYPE=DOUBLE, ENCODING=PLAIN"
+        )
+        .status
+        .code,
+        200
+    );
+
+    // Insert 6,000 points across multiple flushes (exceeding MAX_AINODE_INPUT_POINTS = 2880)
+    // and verify reverse LIMIT pushdown returns exact tail-anchored forecasts in ascending order.
+    let mut batch = Vec::with_capacity(500);
+    for i in 1..=6_000i64 {
+        batch.push(format!("({}, {})", i * 1000, i as f64));
+        if batch.len() == 500 {
+            let sql = format!(
+                "INSERT INTO root.hist.d1(timestamp, s1) VALUES {}",
+                batch.join(",")
+            );
+            assert_eq!(exec_sql(&server, sid, &sql).status.code, 200);
+            batch.clear();
+            if i % 2_000 == 0 {
+                server.storage.flush_all().unwrap();
+            }
+        }
+    }
+
+    // 1. Tree `SELECT forecast(...)` -> tail-anchored at t=6,000,000 -> predicts 6,001,000..6,003,000.
+    let r_fc = exec_sql(
+        &server,
+        sid,
+        "SELECT forecast(s1, 'MODEL_ID'='holtwinters', 'OUTPUT_LENGTH'='3') FROM root.hist.d1",
+    );
+    assert_eq!(r_fc.status.code, 200, "{:?}", r_fc.status.message);
+    let (fc_t, fc_v) = decode_time_and_doubles(&r_fc);
+    assert_eq!(fc_t, vec![6_001_000, 6_002_000, 6_003_000]);
+    assert!(
+        (fc_v[0] - 6001.0).abs() < 1.0 && (fc_v[2] - 6003.0).abs() < 1.0,
+        "unexpected forecast values: {fc_v:?}"
+    );
+
+    // 2. Tree `CALL INFERENCE(..., window=tail(12))` -> pushes down `ORDER BY time DESC LIMIT 12`.
+    let r_ci = exec_sql(
+        &server,
+        sid,
+        "CALL INFERENCE(holtwinters, \"SELECT s1 FROM root.hist.d1\", window=tail(12), generateTime=true, outputLength=3)",
+    );
+    assert_eq!(r_ci.status.code, 200, "{:?}", r_ci.status.message);
+    let (ci_t, ci_v) = decode_time_and_doubles(&r_ci);
+    assert_eq!(ci_t, vec![6_001_000, 6_002_000, 6_003_000]);
+    assert!(
+        (ci_v[0] - 6001.0).abs() < 1.0 && (ci_v[2] - 6003.0).abs() < 1.0,
+        "unexpected CALL INFERENCE values: {ci_v:?}"
+    );
+
+    // 3. Tree `CALL INFERENCE(..., window=head(10))` -> pushes down `LIMIT 10` (anchored at t=10,000).
+    let r_head = exec_sql(
+        &server,
+        sid,
+        "CALL INFERENCE(holtwinters, \"SELECT s1 FROM root.hist.d1\", window=head(10), generateTime=true, outputLength=2)",
+    );
+    assert_eq!(r_head.status.code, 200, "{:?}", r_head.status.message);
+    let (hd_t, _) = decode_time_and_doubles(&r_head);
+    assert_eq!(hd_t, vec![11_000, 12_000]);
+}
