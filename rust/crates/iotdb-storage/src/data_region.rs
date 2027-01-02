@@ -72,11 +72,24 @@ pub struct DataRegion {
     immutable_memtables: Vec<Arc<PrimitiveMemTable>>,
     /// Last flushed timestamp per `(time_partition, DeviceID)` for seq vs unseq classification.
     last_flush_time: HashMap<(i64, DeviceID), i64>,
-    wal_node: Option<WALNode>,
+    wal_node: Option<Arc<WALNode>>,
+    /// Shared/exclusive barrier allowing multiple concurrent writers to coalesce inside
+    /// `WALNode::log` off-lock (`read()`), while `prepare_flush_tasks` acquires `write()` to
+    /// ensure no in-flight WAL-logged write can race a MemTable rotation.
+    flush_gate: Arc<parking_lot::RwLock<()>>,
     compression_ratio: Option<CompressionRatio>,
     next_file_version: i64,
     next_memtable_id: i64,
     ttl_lower_bound: Option<i64>,
+    /// Highest MemTable id already registered in the WAL checkpoint log (`on_memtable_created`).
+    registered_wal_memtable_id: i64,
+    /// `DELETE`s that arrived while immutable MemTables were flushing off-lock, paired with the
+    /// in-flight MemTables they must be re-applied to (as `.mods2`) once their TsFile is committed.
+    inflight_flush_deletes: Vec<(DeleteDataNode, Vec<Arc<PrimitiveMemTable>>)>,
+    /// Source-file sets of compactions currently running off-lock.
+    inflight_compactions: Vec<Vec<PathBuf>>,
+    /// `DELETE`s that arrived while a compaction over the paired source set was running off-lock.
+    inflight_compaction_deletes: Vec<(DeleteDataNode, Vec<PathBuf>)>,
 }
 
 /// Detached MemTable flush task that executes heavy TsFile encoding, compression, and disk I/O
@@ -238,6 +251,9 @@ pub struct CompletedFlush {
     pub mem_size: u64,
     pub tsfile_size: u64,
     pub resource: TsFileResource,
+    /// The exact immutable MemTable that was flushed (identity-compared on commit so sibling
+    /// partitions sharing the same `memtable_id` are never evicted prematurely).
+    pub memtable: Arc<PrimitiveMemTable>,
 }
 
 impl PendingFlushTask {
@@ -248,7 +264,7 @@ impl PendingFlushTask {
         let mut writer = TsFileIOWriter::new(&self.tsfile_path)?;
         let mut resource = TsFileResource::new(&self.tsfile_path, self.is_seq);
         let stats = MemTableFlushTask::flush(&self.memtable, &mut writer, &mut resource)?;
-        let tsfile_bytes = writer.end_file()?;
+        let tsfile_size = writer.end_file_to_disk()?;
         resource.status = TsFileResourceStatus::Normal;
         resource.serialize_to_file()?;
         Ok(CompletedFlush {
@@ -256,8 +272,9 @@ impl PendingFlushTask {
             is_seq: self.is_seq,
             memtable_id: self.memtable.memtable_id(),
             mem_size: stats.mem_size as u64,
-            tsfile_size: tsfile_bytes.len() as u64,
+            tsfile_size,
             resource,
+            memtable: self.memtable,
         })
     }
 }
@@ -349,12 +366,17 @@ impl DataRegion {
         let mut active_seq_memtables: BTreeMap<i64, PrimitiveMemTable> = BTreeMap::new();
         let mut active_unseq_memtables: BTreeMap<i64, PrimitiveMemTable> = BTreeMap::new();
         let mut max_mid = 0i64;
+        let mut legacy_replayed = false;
+        let mut recovered_active_mids: Vec<i64> = Vec::new();
 
         if wal_dir.exists() {
             let recovered = recover_wal_dir(&wal_dir)?;
+            max_mid = max_mid.max(recovered.max_memtable_id);
             for &mid in recovered.active_memtables.keys() {
                 max_mid = max_mid.max(mid);
+                recovered_active_mids.push(mid);
             }
+            legacy_replayed = !recovered.checkpoint_aware && !recovered.entries.is_empty();
             for (mid, node) in recovered.entries {
                 max_mid = max_mid.max(mid);
                 apply_node_to_memtables(
@@ -375,7 +397,27 @@ impl DataRegion {
         } else {
             let mut wal_cfg = WALNodeConfig::new(&wal_dir);
             wal_cfg.wal_mode = config.wal_mode;
-            Some(WALNode::open(wal_cfg)?)
+            let node = Arc::new(WALNode::open(wal_cfg)?);
+            // Retire any orphan checkpoint memtable_ids that produced no live MemTable entries
+            // (e.g. crash right after CreateMemoryTable before any write, or delete-only entries).
+            let mut retired_any = false;
+            for mid in recovered_active_mids {
+                let referenced = active_seq_memtables
+                    .values()
+                    .chain(active_unseq_memtables.values())
+                    .any(|m| m.wal_memtable_ids().contains(&mid));
+                if !referenced {
+                    node.on_memtable_flushed(mid)?;
+                    retired_any = true;
+                }
+            }
+            if retired_any {
+                let _ = node.delete_outdated_files();
+            }
+            if config.wal_mode == WALMode::Async {
+                let _ = node.spawn_async_flusher(std::time::Duration::from_millis(500));
+            }
+            Some(node)
         };
 
         let compression_ratio = if config.read_only {
@@ -385,7 +427,7 @@ impl DataRegion {
             Some(CompressionRatio::open(cr_dir)?)
         };
 
-        Ok(Self {
+        let mut region = Self {
             config,
             partition_calc,
             tsfile_manager,
@@ -394,11 +436,22 @@ impl DataRegion {
             immutable_memtables: Vec::new(),
             last_flush_time,
             wal_node,
+            flush_gate: Arc::new(parking_lot::RwLock::new(())),
             compression_ratio,
             next_file_version: max_file_version + 1,
             next_memtable_id: max_mid + 1,
             ttl_lower_bound: None,
-        })
+            registered_wal_memtable_id: max_mid,
+            inflight_flush_deletes: Vec::new(),
+            inflight_compactions: Vec::new(),
+            inflight_compaction_deletes: Vec::new(),
+        };
+        if legacy_replayed && !region.config.read_only {
+            // Legacy WAL (no MemTable-create checkpoint records): persist replayed data into TsFiles
+            // immediately so the new checkpoint-based WAL GC can never drop the only copy.
+            region.sync_flush()?;
+        }
+        Ok(region)
     }
 
     pub fn database(&self) -> &str {
@@ -438,7 +491,84 @@ impl DataRegion {
 
     /// Exposes the underlying [`WALNode`] for group-commit observability/testing.
     pub fn wal_node(&self) -> Option<&WALNode> {
-        self.wal_node.as_ref()
+        self.wal_node.as_deref()
+    }
+
+    /// Returns the shared flush barrier coordinating off-lock WAL group commits with MemTable rotation.
+    pub fn flush_gate(&self) -> Arc<parking_lot::RwLock<()>> {
+        Arc::clone(&self.flush_gate)
+    }
+
+    /// Executes a write through **off-lock WAL group commit** (`DataRegion` mutex is NOT held
+    /// across `wal.log()` `fdatasync`), allowing concurrent writers on the same `DataRegion` to
+    /// coalesce into shared WAL sync batches while remaining strictly serialized against flushes
+    /// via `flush_gate`.
+    pub fn write_with_group_commit(
+        region: &parking_lot::Mutex<Self>,
+        node: &WritePlanNode,
+    ) -> Result<()> {
+        if matches!(node, WritePlanNode::DeleteData(_)) {
+            return region.lock().write(node);
+        }
+        let (flush_gate, wal_opt) = {
+            let guard = region.lock();
+            if guard.config.read_only {
+                return Err(IoTDBError::status(
+                    TSStatusCode::SystemReadOnly,
+                    "DataRegion opened in read-only mode",
+                ));
+            }
+            (Arc::clone(&guard.flush_gate), guard.wal_node.clone())
+        };
+        let Some(wal) = wal_opt else {
+            return region.lock().write(node);
+        };
+
+        let _write_shared = flush_gate.read();
+        let memtable_id = {
+            let mut guard = region.lock();
+            if guard.config.read_only {
+                return Err(IoTDBError::status(
+                    TSStatusCode::SystemReadOnly,
+                    "DataRegion opened in read-only mode",
+                ));
+            }
+            let mid = guard.next_memtable_id;
+            guard.ensure_wal_memtable_registered(mid)?;
+            mid
+        };
+
+        // Release `DataRegion` mutex across WAL group-commit I/O so concurrent threads coalesce!
+        wal.log(memtable_id, node)?;
+
+        let mut guard = region.lock();
+        let reg = &mut *guard;
+        let affected_partitions = apply_node_to_memtables(
+            node,
+            &reg.partition_calc,
+            &reg.last_flush_time,
+            &reg.config.database,
+            &reg.config.region_id,
+            memtable_id,
+            &mut reg.active_seq_memtables,
+            &mut reg.active_unseq_memtables,
+        )?;
+        let threshold = reg.config.memtable_size_threshold;
+        for (part_id, is_seq) in affected_partitions {
+            let should_flush = if is_seq {
+                reg.active_seq_memtables
+                    .get(&part_id)
+                    .is_some_and(|m| m.mem_size() >= threshold)
+            } else {
+                reg.active_unseq_memtables
+                    .get(&part_id)
+                    .is_some_and(|m| m.mem_size() >= threshold)
+            };
+            if should_flush {
+                reg.flush_partition(part_id, is_seq)?;
+            }
+        }
+        Ok(())
     }
 
     /// Executes a write or delete `WritePlanNode` through WAL -> MemTable (and `.mods2` for deletes),
@@ -456,6 +586,7 @@ impl DataRegion {
         }
 
         let memtable_id = self.next_memtable_id;
+        self.ensure_wal_memtable_registered(memtable_id)?;
         if let Some(ref wal) = self.wal_node {
             wal.log(memtable_id, node)?;
         }
@@ -490,26 +621,59 @@ impl DataRegion {
         Ok(())
     }
 
-    fn delete_data(&mut self, del: &DeleteDataNode) -> Result<()> {
+    fn ensure_wal_memtable_registered(&mut self, memtable_id: i64) -> Result<()> {
+        if memtable_id <= self.registered_wal_memtable_id {
+            return Ok(());
+        }
         if let Some(ref wal) = self.wal_node {
-            let wrap = WritePlanNode::DeleteData(del.clone());
-            wal.log(self.next_memtable_id, &wrap)?;
+            wal.on_memtable_created(memtable_id, String::new())?;
         }
-        for mt in self
-            .active_seq_memtables
-            .values_mut()
-            .chain(self.active_unseq_memtables.values_mut())
-        {
-            mt.delete(del)?;
-        }
-        let entries: Vec<ModEntry> = del
-            .paths
+        self.registered_wal_memtable_id = memtable_id;
+        Ok(())
+    }
+
+    fn delete_mod_entries(del: &DeleteDataNode) -> Vec<ModEntry> {
+        del.paths
             .iter()
             .map(|p| ModEntry::TreeDeletion {
                 path_pattern: p.clone(),
                 time_range: TimeRange::new(del.start_time, del.end_time),
             })
-            .collect();
+            .collect()
+    }
+
+    fn delete_data(&mut self, del: &DeleteDataNode) -> Result<()> {
+        let has_active =
+            !self.active_seq_memtables.is_empty() || !self.active_unseq_memtables.is_empty();
+        if has_active {
+            let mid = self.next_memtable_id;
+            self.ensure_wal_memtable_registered(mid)?;
+            if let Some(ref wal) = self.wal_node {
+                let wrap = WritePlanNode::DeleteData(del.clone());
+                wal.log(mid, &wrap)?;
+            }
+            for mt in self
+                .active_seq_memtables
+                .values_mut()
+                .chain(self.active_unseq_memtables.values_mut())
+            {
+                mt.record_wal_memtable_id(mid);
+                mt.delete(del)?;
+            }
+        }
+        // Immutable MemTables are being flushed off-lock and cannot be mutated: remember the delete
+        // so it is re-applied (as `.mods2`) to each resulting TsFile when the flush commits.
+        if !self.immutable_memtables.is_empty() {
+            self.inflight_flush_deletes
+                .push((del.clone(), self.immutable_memtables.clone()));
+        }
+        // Likewise, compactions running off-lock will register a target file that never saw this
+        // delete; remember it per source-set and re-apply to the target on commit.
+        for srcs in &self.inflight_compactions {
+            self.inflight_compaction_deletes
+                .push((del.clone(), srcs.clone()));
+        }
+        let entries = Self::delete_mod_entries(del);
         for res in self
             .tsfile_manager
             .all_sequence_files()
@@ -561,6 +725,7 @@ impl DataRegion {
                     continue;
                 };
                 if mt.is_empty() {
+                    let _ = self.retire_unused_wal_memtable_ids(mt.wal_memtable_ids());
                     continue;
                 }
                 let arc_mt = Arc::new(mt);
@@ -585,6 +750,11 @@ impl DataRegion {
                 });
             }
         }
+        if !tasks.is_empty() {
+            // All active MemTables were detached: new writes must use a fresh MemTable id so the
+            // WAL checkpoint for the in-flight generation can be retired independently.
+            self.next_memtable_id += 1;
+        }
         tasks
     }
 
@@ -601,18 +771,77 @@ impl DataRegion {
                     *entry = end_t;
                 }
             }
+            const MAX_LAST_FLUSH_ENTRIES: usize = 200_000;
+            if self.last_flush_time.len() > MAX_LAST_FLUSH_ENTRIES {
+                let drop_n = self.last_flush_time.len() - (MAX_LAST_FLUSH_ENTRIES * 9 / 10);
+                let mut oldest: Vec<(i64, (i64, DeviceID))> = self
+                    .last_flush_time
+                    .iter()
+                    .map(|(k, &t)| (t, k.clone()))
+                    .collect();
+                oldest.sort_by_key(|(t, _)| *t);
+                for (_, k) in oldest.into_iter().take(drop_n) {
+                    self.last_flush_time.remove(&k);
+                }
+            }
         }
         if let Some(ref cr) = self.compression_ratio {
             cr.update_ratio(done.mem_size, done.tsfile_size, &self.config.region_id)?;
         }
-        if let Some(ref wal) = self.wal_node {
-            wal.on_memtable_flushed(done.memtable_id)?;
-            let _ = wal.delete_outdated_files();
+
+        // Re-apply DELETEs that raced with this off-lock flush onto the freshly written TsFile.
+        let mut raced: Vec<DeleteDataNode> = Vec::new();
+        for (del, targets) in self.inflight_flush_deletes.iter_mut() {
+            if let Some(pos) = targets.iter().position(|m| Arc::ptr_eq(m, &done.memtable)) {
+                targets.remove(pos);
+                if done.resource.max_end_time() >= del.start_time
+                    && done.resource.min_start_time() <= del.end_time
+                {
+                    raced.push(del.clone());
+                }
+            }
         }
-        self.next_memtable_id += 1;
+        self.inflight_flush_deletes
+            .retain(|(_, targets)| !targets.is_empty());
+        for del in &raced {
+            let entries = Self::delete_mod_entries(del);
+            ModificationFile::for_tsfile(&done.resource.tsfile_path).append_entries(&entries)?;
+        }
+
         self.tsfile_manager.add(done.partition_id, done.resource);
         self.immutable_memtables
-            .retain(|m| m.memtable_id() != done.memtable_id);
+            .retain(|m| !Arc::ptr_eq(m, &done.memtable));
+        self.retire_unused_wal_memtable_ids(done.memtable.wal_memtable_ids())?;
+        Ok(())
+    }
+
+    fn retire_unused_wal_memtable_ids(
+        &mut self,
+        candidate_ids: &std::collections::BTreeSet<i64>,
+    ) -> Result<()> {
+        let mut retired_any = false;
+        for &done_id in candidate_ids {
+            let still_used = self
+                .active_seq_memtables
+                .values()
+                .chain(self.active_unseq_memtables.values())
+                .chain(self.immutable_memtables.iter().map(|m| m.as_ref()))
+                .any(|m| m.wal_memtable_ids().contains(&done_id));
+            if !still_used {
+                if let Some(ref wal) = self.wal_node {
+                    wal.on_memtable_flushed(done_id)?;
+                    retired_any = true;
+                }
+                if done_id >= self.next_memtable_id {
+                    self.next_memtable_id = done_id + 1;
+                }
+            }
+        }
+        if retired_any {
+            if let Some(ref wal) = self.wal_node {
+                let _ = wal.delete_outdated_files();
+            }
+        }
         Ok(())
     }
 
@@ -626,6 +855,7 @@ impl DataRegion {
             return Ok(false);
         };
         if mt.is_empty() {
+            let _ = self.retire_unused_wal_memtable_ids(mt.wal_memtable_ids());
             return Ok(false);
         }
         let arc_mt = Arc::new(mt);
@@ -899,6 +1129,7 @@ impl DataRegion {
                     for p in &src_paths {
                         self.tsfile_manager.pin_file(p.clone());
                     }
+                    self.inflight_compactions.push(src_paths.clone());
                     tasks.push(PendingCompaction {
                         partition_id: part,
                         src_paths,
@@ -944,6 +1175,7 @@ impl DataRegion {
                 for p in &src_paths {
                     self.tsfile_manager.pin_file(p.clone());
                 }
+                self.inflight_compactions.push(src_paths.clone());
                 tasks.push(PendingCompaction {
                     partition_id: part,
                     src_paths,
@@ -962,10 +1194,38 @@ impl DataRegion {
             self.tsfile_manager.unpin_file(p);
         }
         self.tsfile_manager.remove_by_paths(&done.src_paths);
+
+        // Re-apply DELETEs that raced with this off-lock compaction onto the merged target so
+        // deleted points can never resurrect.
+        let mut raced: Vec<DeleteDataNode> = Vec::new();
+        let new_res = &done.new_resource;
+        self.inflight_compaction_deletes.retain(|(del, srcs)| {
+            if *srcs == done.src_paths {
+                if new_res.max_end_time() >= del.start_time
+                    && new_res.min_start_time() <= del.end_time
+                {
+                    raced.push(del.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.inflight_compactions.retain(|s| *s != done.src_paths);
+        for del in &raced {
+            let entries = Self::delete_mod_entries(del);
+            let _ = ModificationFile::for_tsfile(&done.new_resource.tsfile_path)
+                .append_entries(&entries);
+        }
+
         self.tsfile_manager
             .add(done.partition_id, done.new_resource);
-        done.task.remove_compaction_log();
         self.tsfile_manager.delete_or_defer_files(&done.src_paths);
+        // Crash safety: only retire `.compaction.log` once every source file is really gone; if a
+        // reader pin deferred deletion, the log stays so restart recovery rolls forward.
+        if done.src_paths.iter().all(|p| !p.exists()) {
+            done.task.remove_compaction_log();
+        }
     }
 
     /// Releases source file pins if an off-lock [`PendingCompaction::execute`] fails.
@@ -973,6 +1233,10 @@ impl DataRegion {
         for p in src_paths {
             self.tsfile_manager.unpin_file(p);
         }
+        self.inflight_compactions
+            .retain(|s| s.as_slice() != src_paths);
+        self.inflight_compaction_deletes
+            .retain(|(_, s)| s.as_slice() != src_paths);
     }
 
     /// Runs one inner-space compaction pass across all time partitions that have at least
@@ -995,7 +1259,8 @@ impl DataRegion {
     ) -> Result<usize> {
         let tasks = self.prepare_inner_compaction_tasks(min_file_num, max_file_num);
         let mut completed = 0usize;
-        for pending in tasks {
+        let mut iter = tasks.into_iter();
+        while let Some(pending) = iter.next() {
             let src_paths = pending.src_paths.clone();
             match pending.execute(rate_limiter) {
                 Ok(done) => {
@@ -1004,6 +1269,10 @@ impl DataRegion {
                 }
                 Err(e) => {
                     self.abort_compaction(&src_paths);
+                    // Release pins of all remaining not-yet-run tasks so files are never leaked.
+                    for rest in iter {
+                        self.abort_compaction(&rest.src_paths);
+                    }
                     return Err(e);
                 }
             }
@@ -1020,7 +1289,8 @@ impl DataRegion {
     ) -> Result<usize> {
         let tasks = self.prepare_cross_compaction_tasks();
         let mut completed = 0usize;
-        for pending in tasks {
+        let mut iter = tasks.into_iter();
+        while let Some(pending) = iter.next() {
             let src_paths = pending.src_paths.clone();
             match pending.execute(rate_limiter) {
                 Ok(done) => {
@@ -1029,6 +1299,9 @@ impl DataRegion {
                 }
                 Err(e) => {
                     self.abort_compaction(&src_paths);
+                    for rest in iter {
+                        self.abort_compaction(&rest.src_paths);
+                    }
                     return Err(e);
                 }
             }
@@ -1169,21 +1442,57 @@ fn apply_node_to_memtables(
             touched.push((part, is_seq));
         }
         WritePlanNode::InsertTablet(t) => {
-            let min_t = t.times.iter().copied().min().unwrap_or(0);
-            let part = partition_calc.time_partition_id(min_t);
+            if t.times.is_empty() {
+                return Ok(touched);
+            }
             let dev = parse_tree_device_id(&t.device_path)?;
-            let is_seq = last_flush_time
-                .get(&(part, dev))
-                .is_none_or(|&last_t| min_t > last_t);
-            let mt = get_or_create_mt(
-                if is_seq { seq_mts } else { unseq_mts },
-                part,
-                memtable_id,
-                database,
-                region_id,
-            );
-            mt.insert_tablet(t)?;
-            touched.push((part, is_seq));
+            let mut groups: BTreeMap<(i64, bool), Vec<usize>> = BTreeMap::new();
+            for (idx, &ts) in t.times.iter().enumerate() {
+                let part = partition_calc.time_partition_id(ts);
+                let is_seq = last_flush_time
+                    .get(&(part, dev.clone()))
+                    .is_none_or(|&last_t| ts > last_t);
+                groups.entry((part, is_seq)).or_default().push(idx);
+            }
+            if groups.len() == 1 {
+                let ((part, is_seq), _) = groups.into_iter().next().unwrap();
+                let mt = get_or_create_mt(
+                    if is_seq { seq_mts } else { unseq_mts },
+                    part,
+                    memtable_id,
+                    database,
+                    region_id,
+                );
+                mt.insert_tablet(t)?;
+                touched.push((part, is_seq));
+            } else {
+                for ((part, is_seq), indices) in groups {
+                    let sub_times: Vec<i64> = indices.iter().map(|&i| t.times[i]).collect();
+                    let sub_cols: Vec<Vec<Option<TsValue>>> = t
+                        .columns
+                        .iter()
+                        .map(|col| indices.iter().map(|&i| col[i].clone()).collect())
+                        .collect();
+                    let sub = iotdb_plan_serde::InsertTabletNode {
+                        plan_node_id: t.plan_node_id.clone(),
+                        search_index: t.search_index,
+                        device_path: t.device_path.clone(),
+                        is_aligned: t.is_aligned,
+                        schemas: t.schemas.clone(),
+                        times: sub_times,
+                        columns: sub_cols,
+                    };
+                    let mt = get_or_create_mt(
+                        if is_seq { seq_mts } else { unseq_mts },
+                        part,
+                        memtable_id,
+                        database,
+                        region_id,
+                    );
+                    mt.insert_tablet(&sub)?;
+                    touched.push((part, is_seq));
+                }
+            }
         }
         WritePlanNode::InsertRows(rs) => {
             for r in &rs.rows {
@@ -1202,16 +1511,92 @@ fn apply_node_to_memtables(
         }
         WritePlanNode::RelationalInsertRow(r) => {
             let part = partition_calc.time_partition_id(r.inner.time);
-            let mt = get_or_create_mt(seq_mts, part, memtable_id, database, region_id);
+            let dev = relational_row_device_id(r)?;
+            let is_seq = last_flush_time
+                .get(&(part, dev))
+                .is_none_or(|&last_t| r.inner.time > last_t);
+            let mt = get_or_create_mt(
+                if is_seq { seq_mts } else { unseq_mts },
+                part,
+                memtable_id,
+                database,
+                region_id,
+            );
             mt.insert_relational_row(r)?;
-            touched.push((part, true));
+            touched.push((part, is_seq));
         }
         WritePlanNode::RelationalInsertTablet(t) => {
-            let min_t = t.inner.times.iter().copied().min().unwrap_or(0);
-            let part = partition_calc.time_partition_id(min_t);
-            let mt = get_or_create_mt(seq_mts, part, memtable_id, database, region_id);
-            mt.insert_relational_tablet(t)?;
-            touched.push((part, true));
+            if t.inner.times.is_empty() {
+                return Ok(touched);
+            }
+            let table_name = t.inner.device_path.to_ascii_lowercase();
+            let tag_indices: Vec<usize> = t
+                .column_categories
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &c)| {
+                    (c == iotdb_plan_serde::TsTableColumnCategory::Tag).then_some(i)
+                })
+                .collect();
+            let mut groups: BTreeMap<(i64, bool), Vec<usize>> = BTreeMap::new();
+            for (row_idx, &ts) in t.inner.times.iter().enumerate() {
+                let part = partition_calc.time_partition_id(ts);
+                let mut segs = Vec::with_capacity(1 + tag_indices.len());
+                segs.push(Some(table_name.clone()));
+                for &ti in &tag_indices {
+                    segs.push(ts_val_to_tag_opt(&t.inner.columns[ti][row_idx]));
+                }
+                let dev = DeviceID::StringArray(
+                    tsfile::device_id::StringArrayDeviceID::from_segments(segs)?,
+                );
+                let is_seq = last_flush_time
+                    .get(&(part, dev))
+                    .is_none_or(|&last_t| ts > last_t);
+                groups.entry((part, is_seq)).or_default().push(row_idx);
+            }
+            if groups.len() == 1 {
+                let ((part, is_seq), _) = groups.into_iter().next().unwrap();
+                let mt = get_or_create_mt(
+                    if is_seq { seq_mts } else { unseq_mts },
+                    part,
+                    memtable_id,
+                    database,
+                    region_id,
+                );
+                mt.insert_relational_tablet(t)?;
+                touched.push((part, is_seq));
+            } else {
+                for ((part, is_seq), indices) in groups {
+                    let sub_times: Vec<i64> = indices.iter().map(|&i| t.inner.times[i]).collect();
+                    let sub_cols: Vec<Vec<Option<TsValue>>> = t
+                        .inner
+                        .columns
+                        .iter()
+                        .map(|col| indices.iter().map(|&i| col[i].clone()).collect())
+                        .collect();
+                    let sub = iotdb_plan_serde::RelationalInsertTabletNode {
+                        inner: iotdb_plan_serde::InsertTabletNode {
+                            plan_node_id: t.inner.plan_node_id.clone(),
+                            search_index: t.inner.search_index,
+                            device_path: t.inner.device_path.clone(),
+                            is_aligned: t.inner.is_aligned,
+                            schemas: t.inner.schemas.clone(),
+                            times: sub_times,
+                            columns: sub_cols,
+                        },
+                        column_categories: t.column_categories.clone(),
+                    };
+                    let mt = get_or_create_mt(
+                        if is_seq { seq_mts } else { unseq_mts },
+                        part,
+                        memtable_id,
+                        database,
+                        region_id,
+                    );
+                    mt.insert_relational_tablet(&sub)?;
+                    touched.push((part, is_seq));
+                }
+            }
         }
         WritePlanNode::RelationalInsertRows(rs) => {
             for r in &rs.rows {
@@ -1230,11 +1615,33 @@ fn apply_node_to_memtables(
         }
         WritePlanNode::DeleteData(del) => {
             for mt in seq_mts.values_mut().chain(unseq_mts.values_mut()) {
+                mt.record_wal_memtable_id(memtable_id);
                 mt.delete(del)?;
             }
         }
     }
     Ok(touched)
+}
+
+fn relational_row_device_id(r: &iotdb_plan_serde::RelationalInsertRowNode) -> Result<DeviceID> {
+    let table_name = r.inner.device_path.to_ascii_lowercase();
+    let mut segs = vec![Some(table_name)];
+    for (i, &cat) in r.column_categories.iter().enumerate() {
+        if cat == iotdb_plan_serde::TsTableColumnCategory::Tag {
+            segs.push(ts_val_to_tag_opt(&r.inner.values[i]));
+        }
+    }
+    Ok(DeviceID::StringArray(
+        tsfile::device_id::StringArrayDeviceID::from_segments(segs)?,
+    ))
+}
+
+fn ts_val_to_tag_opt(val: &Option<TsValue>) -> Option<String> {
+    match val {
+        None => None,
+        Some(TsValue::String(b) | TsValue::Text(b)) => Some(b.to_string_lossy().into_owned()),
+        Some(other) => Some(format!("{other:?}")),
+    }
 }
 
 fn get_or_create_mt<'a>(
@@ -1244,8 +1651,11 @@ fn get_or_create_mt<'a>(
     database: &str,
     region_id: &str,
 ) -> &'a mut PrimitiveMemTable {
-    map.entry(partition_id)
-        .or_insert_with(|| PrimitiveMemTable::new(memtable_id, database, region_id))
+    let mt = map
+        .entry(partition_id)
+        .or_insert_with(|| PrimitiveMemTable::new(memtable_id, database, region_id));
+    mt.record_wal_memtable_id(memtable_id);
+    mt
 }
 
 /// Discovers all region IDs belonging to `database` under `datanode_dir` (scanning both `data/` and `wal/`)

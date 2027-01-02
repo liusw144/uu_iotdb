@@ -6,6 +6,7 @@ pub mod fs_util;
 pub mod net_addr;
 pub mod path;
 pub mod properties;
+pub mod security;
 pub mod status;
 pub mod time_partition;
 

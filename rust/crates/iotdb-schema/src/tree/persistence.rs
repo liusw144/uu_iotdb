@@ -130,6 +130,12 @@ impl SchemaLogFile {
                 format!("flush mlog: {e}"),
             )
         })?;
+        self.file.sync_data().map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("fsync mlog: {e}"),
+            )
+        })?;
         Ok(())
     }
 

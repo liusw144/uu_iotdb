@@ -52,6 +52,7 @@ pub use cluster::{
     spawn_datanode_cluster_loop, ClusterCacheBroadcaster, ClusterPartitionCache, ClusterRuntime,
     DataNodeInternalRpcClient, DataNodeInternalRpcServer, DataRegionConsensusManager,
     DistributedQueryResult, DistributedTcpExchange, InternalRpcCommand, InternalRpcResponse,
+    WriteConsistency,
 };
 pub use cq::{
     parse_cq_sql, try_execute_cq_sql, ContinuousQueryMeta, ContinuousQueryRuntime, CqSqlCommand,
@@ -59,6 +60,7 @@ pub use cq::{
 };
 pub use executor::{
     execute_statement, execute_statement_with_auth, execute_statement_with_forecast_backend,
+    execute_statement_with_options, DEFAULT_MAX_SCAN_ROWS,
 };
 pub use guard::{
     detect_cgroup_memory_limit, parse_cgroup_memory_limit, reload_runtime_configuration,
@@ -79,7 +81,9 @@ pub use pipe_runtime::{
 pub use prepared::{
     bind_prepared_sql, decode_prepared_parameters, encode_prepared_parameters, prepare_sql_template,
 };
-pub use query_manager::{ActiveQueryInfo, QueryManager};
+pub use query_manager::{
+    ActiveQueryInfo, QueryManager, RunningQueryGuard, DEFAULT_CURSOR_IDLE_TTL,
+};
 pub use region_migrate::{
     parse_cluster_ops_sql, sha256_hex, ClusterOpsCommand, RegionSnapshotManifest,
     SnapshotFileEntry, SNAPSHOT_CHUNK_BYTES,

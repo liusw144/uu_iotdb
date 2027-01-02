@@ -30,7 +30,6 @@ use iotdb_thrift::common::TsStatus;
 use iotdb_thrift::pilota::FastStr;
 use parking_lot::{Mutex, RwLock};
 use tracing::warn;
-use tsfile::device_id::DeviceID;
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
@@ -1341,7 +1340,8 @@ fn execute_trigger_udf_cmd(
     }
 }
 
-/// Evaluates `SELECT <registered_udf>(<measurement>) FROM <prefix_path>` against stored Tree data.
+/// Evaluates `SELECT <registered_udf>(<measurement>) FROM <prefix_path> [WHERE ...] [ORDER BY ...] [LIMIT n] [OFFSET m]`
+/// against stored Tree data, preserving `WHERE`, `ORDER BY`, `LIMIT`, and `OFFSET` clauses.
 fn try_execute_tree_udf_select(
     server: &ClientRpcServer,
     raw_sql: &str,
@@ -1379,9 +1379,20 @@ fn try_execute_tree_udf_select(
         return None;
     }
 
-    match run_tree_udf_select(server, username, fn_name, arg_meas, prefix) {
+    match run_tree_udf_select(server, username, fn_name, arg_meas, prefix, after_from) {
         Ok(resp) => Some(resp),
         Err(e) => Some(sql_err_resp(e.status_code(), e.to_string())),
+    }
+}
+
+struct StorageTreeSource<'a>(&'a crate::storage_engine::StorageEngine);
+
+impl iotdb_query::TreeDataSource for StorageTreeSource<'_> {
+    fn get_region(
+        &self,
+        database: &str,
+    ) -> Result<Option<Arc<parking_lot::Mutex<iotdb_storage::DataRegion>>>> {
+        Ok(Some(self.0.get_or_open_tree_region(database)?))
     }
 }
 
@@ -1391,6 +1402,7 @@ fn run_tree_udf_select(
     fn_name: &str,
     measurement: &str,
     prefix: &str,
+    after_from: &str,
 ) -> Result<TsExecuteStatementResp> {
     let full_path = PartialPath::parse(&format!("{prefix}.{measurement}"))?;
     server
@@ -1400,23 +1412,51 @@ fn run_tree_udf_select(
     let matched = server
         .tree_schema
         .show_timeseries(&full_path, false, None)?;
-    let series = matched.first().ok_or_else(|| {
-        IoTDBError::status(
+    if matched.is_empty() {
+        return Err(IoTDBError::status(
             TSStatusCode::PathNotExist,
             format!("timeseries {full_path} does not exist"),
-        )
-    })?;
-    let region = server.storage.get_or_open_tree_region(&series.database)?;
-    let dev_id = DeviceID::from_path_str(prefix)?;
-    let snap = region.lock().snapshot_series(&dev_id, measurement, None);
-    let points = snap.scan_asc(None, None)?;
+        ));
+    }
 
-    let mut times = Vec::with_capacity(points.len());
-    let mut vals = Vec::with_capacity(points.len());
-    for (t, v) in points {
-        if let Some(f) = ts_val_to_f64(&v) {
-            times.push(t);
-            vals.push(f);
+    // Parse full `FROM <prefix> [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]` via the
+    // canonical Tree SQL parser so WHERE time/value filters, ORDER BY, LIMIT & OFFSET are honored.
+    let inner_sql = format!("SELECT {measurement} FROM {after_from}");
+    let parsed = iotdb_sql::parse_tree_sql(&inner_sql)?;
+    let iotdb_sql::TreeStatement::Select(mut inner_sel) = parsed else {
+        return Err(IoTDBError::status(
+            TSStatusCode::SqlParseError,
+            format!("invalid UDF query tail: {after_from}"),
+        ));
+    };
+    let out_limit = inner_sel.limit.map(|l| l.max(0) as usize);
+    let out_offset = inner_sel.offset.unwrap_or(0).max(0) as usize;
+    let out_desc = inner_sel
+        .order_by
+        .as_deref()
+        .is_some_and(|ob| ob.to_ascii_uppercase().contains("DESC"));
+
+    // Evaluate input scan in ascending time order with full WHERE filtering (no early limit before UDF).
+    inner_sel.limit = None;
+    inner_sel.offset = None;
+    inner_sel.order_by = None;
+
+    let plan = iotdb_query::tree::planner::plan_tree_select(&inner_sel, &server.tree_schema)?;
+    let src = StorageTreeSource(&server.storage);
+    let rs = iotdb_query::tree::planner::execute_tree_plan(&plan, &src)?;
+
+    let mut times = Vec::with_capacity(rs.row_count);
+    let mut vals = Vec::with_capacity(rs.row_count);
+    if rs.columns.len() >= 2 {
+        for r in 0..rs.row_count {
+            let t = match rs.columns[0].values[r] {
+                Some(TsValue::Timestamp(t) | TsValue::Int64(t)) => t,
+                _ => continue,
+            };
+            if let Some(f) = rs.columns[1].values[r].as_ref().and_then(ts_val_to_f64) {
+                times.push(t);
+                vals.push(f);
+            }
         }
     }
 
@@ -1455,16 +1495,30 @@ fn run_tree_udf_select(
             )
         })?;
 
-    let mut res_times = Vec::with_capacity(out_batch.num_rows());
-    let mut res_vals = Vec::with_capacity(out_batch.num_rows());
+    let mut pairs: Vec<(i64, Option<TsValue>)> = Vec::with_capacity(out_batch.num_rows());
     for i in 0..out_batch.num_rows() {
-        res_times.push(out_t.value(i));
-        res_vals.push(if out_v.is_null(i) {
+        let v = if out_v.is_null(i) {
             None
         } else {
             Some(TsValue::Double(out_v.value(i)))
-        });
+        };
+        pairs.push((out_t.value(i), v));
     }
+    if out_desc {
+        pairs.reverse();
+    }
+    if out_offset > 0 {
+        if out_offset >= pairs.len() {
+            pairs.clear();
+        } else {
+            pairs.drain(0..out_offset);
+        }
+    }
+    if let Some(lim) = out_limit {
+        pairs.truncate(lim);
+    }
+
+    let (res_times, res_vals): (Vec<i64>, Vec<Option<TsValue>>) = pairs.into_iter().unzip();
     let col_label = format!("{fn_name}({prefix}.{measurement})");
     build_dataset(
         vec![(&col_label, TSDataType::Double, res_vals)],

@@ -22,15 +22,18 @@ use iotdb_consensus::{
     ConsensusGroupId, ConsensusGroupType, ConsensusRequest, ConsensusResponse, IoTConsensusNode,
     MultiGroupTcpIoTServer, StateMachine, TcpIoTTransport,
 };
-use iotdb_schema::SchemaRegion;
+use iotdb_schema::{decode_client_serialized_template, MeasurementSpec, SchemaRegion};
 use iotdb_sql::{
     parse_sql, parse_tree_sql, Statement, TableAuthStatement, TreeLiteral, TreeStatement,
 };
 use iotdb_storage::{SnapshotLoader, SnapshotTaker, SNAPSHOT_LOG_FILENAME};
 use iotdb_thrift::client::{
-    TsExecuteStatementResp, TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq,
-    TsInsertStringRecordReq, TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq,
-    TsInsertTabletReq, TsInsertTabletsReq,
+    TCreateTimeseriesUsingSchemaTemplateReq, TsAppendSchemaTemplateReq,
+    TsCreateAlignedTimeseriesReq, TsCreateMultiTimeseriesReq, TsCreateSchemaTemplateReq,
+    TsCreateTimeseriesReq, TsDeleteDataReq, TsDropSchemaTemplateReq, TsExecuteStatementResp,
+    TsInsertRecordReq, TsInsertRecordsOfOneDeviceReq, TsInsertRecordsReq, TsInsertStringRecordReq,
+    TsInsertStringRecordsOfOneDeviceReq, TsInsertStringRecordsReq, TsInsertTabletReq,
+    TsInsertTabletsReq, TsPruneSchemaTemplateReq, TsSetSchemaTemplateReq, TsUnsetSchemaTemplateReq,
 };
 use iotdb_thrift::common::TsStatus;
 use iotdb_thrift::pilota::thrift::binary::TBinaryProtocol;
@@ -48,6 +51,8 @@ use tsfile::utils::Binary;
 
 use crate::auth::SystemPrivilege;
 use crate::executor::execute_statement_with_forecast_backend;
+use crate::mqtt::MqttMessage;
+use crate::ops_sql::parse_load_tsfile_sql;
 use crate::prepared::bind_prepared_sql;
 use crate::region_migrate::{
     cleanup_migrated_region_local, load_region_snapshot_local, parse_cluster_ops_sql,
@@ -59,7 +64,9 @@ use crate::session::{ClientSession, SqlDialect};
 use crate::storage_engine::StorageEngine;
 use crate::tree_executor::execute_tree_statement;
 use crate::tree_write::{
-    execute_tree_ddl_or_insert_sql, execute_tree_insert_record, execute_tree_insert_records,
+    execute_tree_create_aligned_timeseries, execute_tree_create_multi_timeseries,
+    execute_tree_create_timeseries, execute_tree_ddl_or_insert_sql, execute_tree_delete_data,
+    execute_tree_insert_record, execute_tree_insert_records,
     execute_tree_insert_records_of_one_device, execute_tree_insert_string_record,
     execute_tree_insert_string_records, execute_tree_insert_string_records_of_one_device,
     execute_tree_insert_tablet, execute_tree_insert_tablets, write_tree_row, TreeWriteConfig,
@@ -69,6 +76,29 @@ use crate::write::handle_insert_tablet_rpc;
 
 const MAX_INTERNAL_RPC_FRAME: usize = 64 * 1024 * 1024;
 const MAX_PENDING_HINTS_PER_NODE: usize = 4096;
+
+/// Cluster write durability / consistency mode (`--write-consistency local|quorum`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WriteConsistency {
+    /// Local WAL durability + asynchronous `IoTConsensus` background replication (default).
+    #[default]
+    Local,
+    /// Synchronous majority replica acknowledgement (`1 + synced_peers >= total / 2 + 1`, RPO=0).
+    Quorum,
+}
+
+impl WriteConsistency {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" | "async" | "one" => Ok(Self::Local),
+            "quorum" | "sync" | "majority" => Ok(Self::Quorum),
+            other => Err(IoTDBError::status(
+                TSStatusCode::IllegalParameter,
+                format!("invalid --write-consistency '{other}' (expected 'local' or 'quorum')"),
+            )),
+        }
+    }
+}
 
 /// Response returned by [`DataNodeInternalRpcServer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,7 +250,12 @@ pub enum InternalRpcCommand {
         sql: String,
         username: String,
     },
-    /// Native Thrift write RPC (`insertTablet`, `insertRecord`, etc.) forwarded losslessly.
+    /// Tree-model admin/RBAC SQL (`CREATE USER`, `GRANT`, `SET SYSTEM`, etc.) replicated to peers.
+    ForwardTreeAdminSql {
+        sql: String,
+        username: String,
+    },
+    /// Native Thrift write/DDL RPC (`insertTablet`, `createTimeseries`, `deleteData`, etc.) forwarded losslessly.
     ForwardThriftWrite {
         method: String,
         is_table: bool,
@@ -561,6 +596,7 @@ pub struct DataNodeInternalRpcServer {
     server: Arc<ClientRpcServer>,
     partition_cache: Arc<ClusterPartitionCache>,
     consensus: RwLock<Option<Arc<DataRegionConsensusManager>>>,
+    security: RwLock<Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>>,
 }
 
 impl DataNodeInternalRpcServer {
@@ -569,7 +605,19 @@ impl DataNodeInternalRpcServer {
             server,
             partition_cache,
             consensus: RwLock::new(None),
+            security: RwLock::new(Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            )),
         }
+    }
+
+    /// Configures TLS/mTLS, shared cluster token, and connection concurrency limits on port 10730.
+    pub fn set_security(
+        &self,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) {
+        *self.security.write() = security;
     }
 
     /// Attaches a durable [`DataRegionConsensusManager`] so `ReplicateInRegion` RPCs forwarded
@@ -592,6 +640,13 @@ impl DataNodeInternalRpcServer {
         listener: TcpListener,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
+        use iotdb_common::security::cluster_transport::{
+            accept_cluster_stream, read_authed_frame_len_async,
+        };
+        let sec_snapshot = self.security.read().clone();
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(
+            sec_snapshot.effective_max_connections(),
+        ));
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -600,20 +655,35 @@ impl DataNodeInternalRpcServer {
                     }
                 }
                 res = listener.accept() => {
-                    let (mut stream, _) = res?;
-                    let _ = stream.set_nodelay(true);
+                    let (raw_stream, _) = res?;
+                    let _ = raw_stream.set_nodelay(true);
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(raw_stream);
+                        continue;
+                    };
                     let this = Arc::clone(&self);
+                    let sec = this.security.read().clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let io_timeout = Duration::from_secs(10);
-                        let mut len_buf = [0u8; 4];
-                        if tokio::time::timeout(io_timeout, stream.read_exact(&mut len_buf))
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .is_none()
+                        let mut stream = match tokio::time::timeout(
+                            io_timeout,
+                            accept_cluster_stream(raw_stream, &sec),
+                        )
+                        .await
                         {
-                            return;
-                        }
+                            Ok(Ok(s)) => s,
+                            _ => return,
+                        };
+                        let len_buf = match tokio::time::timeout(
+                            io_timeout,
+                            read_authed_frame_len_async(&mut stream, &sec),
+                        )
+                        .await
+                        {
+                            Ok(Ok(b)) => b,
+                            _ => return,
+                        };
                         let len = u32::from_be_bytes(len_buf) as usize;
                         if len == 0 || len > MAX_INTERNAL_RPC_FRAME {
                             return;
@@ -900,6 +970,26 @@ fn execute_local_internal_command(
             let _ = server.sessions.close_session(sid);
             InternalRpcResponse::from_ts_execute_resp(resp)
         }
+        InternalRpcCommand::ForwardTreeAdminSql { sql, username } => {
+            let sess = ClientSession {
+                session_id: 0,
+                username,
+                zone_id: "UTC".to_string(),
+                database: None,
+                sql_dialect: SqlDialect::Tree,
+                statement_ids: Default::default(),
+            };
+            let resp = execute_tree_statement(
+                &sql,
+                &sess,
+                &server.auth,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+                &server.tree_last_cache,
+            );
+            InternalRpcResponse::from_ts_execute_resp(resp)
+        }
         InternalRpcCommand::ForwardThriftWrite {
             method,
             is_table,
@@ -1034,6 +1124,133 @@ fn handle_local_thrift_write_on_server(
                 &server.tree_write_config,
             )
         }
+        "createTimeseries" => {
+            let req: TsCreateTimeseriesReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_create_timeseries(&req, &server.tree_schema)
+        }
+        "createAlignedTimeseries" => {
+            let req: TsCreateAlignedTimeseriesReq = decode_thrift_msg(thrift_bytes)?;
+            execute_tree_create_aligned_timeseries(&req, &server.tree_schema)
+        }
+        "createMultiTimeseries" => {
+            let req: TsCreateMultiTimeseriesReq = decode_thrift_msg(thrift_bytes)?;
+            let (all_ok, sub) = execute_tree_create_multi_timeseries(&req, &server.tree_schema)?;
+            if all_ok {
+                Ok(())
+            } else {
+                let first_err = sub
+                    .into_iter()
+                    .find(|s| s.code != TSStatusCode::SuccessStatus.code())
+                    .map(|s| {
+                        (
+                            TSStatusCode::from_code(s.code).unwrap_or(TSStatusCode::MultipleError),
+                            s.message
+                                .map(|m| m.to_string())
+                                .unwrap_or_else(|| "createMultiTimeseries partial error".into()),
+                        )
+                    })
+                    .unwrap_or((
+                        TSStatusCode::MultipleError,
+                        "createMultiTimeseries partial error".into(),
+                    ));
+                Err(IoTDBError::status(first_err.0, first_err.1))
+            }
+        }
+        "deleteData" => {
+            let req: TsDeleteDataReq = decode_thrift_msg(thrift_bytes)?;
+            let paths: Vec<String> = req.paths.iter().map(|s| s.to_string()).collect();
+            execute_tree_delete_data(
+                &paths,
+                req.start_time,
+                req.end_time,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_last_cache,
+            )
+        }
+        "createSchemaTemplate" => {
+            let req: TsCreateSchemaTemplateReq = decode_thrift_msg(thrift_bytes)?;
+            let (decoded_name, is_aligned, specs) =
+                decode_client_serialized_template(req.serialized_template.as_ref())?;
+            let final_name = if req.name.is_empty() {
+                decoded_name
+            } else {
+                req.name.to_string()
+            };
+            server
+                .tree_schema
+                .templates()
+                .create_template(final_name, is_aligned, specs)?;
+            Ok(())
+        }
+        "appendSchemaTemplate" => {
+            let req: TsAppendSchemaTemplateReq = decode_thrift_msg(thrift_bytes)?;
+            let n = req.measurements.len();
+            if req.data_types.len() != n || req.encodings.len() != n || req.compressors.len() != n {
+                return Err(IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    "appendSchemaTemplate arrays have mismatched lengths",
+                ));
+            }
+            let mut specs = Vec::with_capacity(n);
+            for i in 0..n {
+                let dt = TSDataType::deserialize(req.data_types[i] as u8)?;
+                let enc = tsfile::enums::TSEncoding::deserialize(req.encodings[i] as u8)?;
+                let comp = tsfile::enums::CompressionType::deserialize(req.compressors[i] as u8)?;
+                specs.push(MeasurementSpec::new(
+                    req.measurements[i].to_string(),
+                    dt,
+                    enc,
+                    comp,
+                ));
+            }
+            server.tree_schema.templates().alter_template_append(
+                req.name.as_str(),
+                specs,
+                &server.tree_schema,
+            )
+        }
+        "pruneSchemaTemplate" => {
+            let req: TsPruneSchemaTemplateReq = decode_thrift_msg(thrift_bytes)?;
+            server
+                .tree_schema
+                .templates()
+                .prune_template(req.name.as_str(), req.path.as_str())
+        }
+        "setSchemaTemplate" => {
+            let req: TsSetSchemaTemplateReq = decode_thrift_msg(thrift_bytes)?;
+            let mount_path = iotdb_common::PartialPath::parse(req.prefix_path.as_str())?;
+            server
+                .tree_schema
+                .templates()
+                .set_template(req.template_name.as_str(), &mount_path)
+        }
+        "unsetSchemaTemplate" => {
+            let req: TsUnsetSchemaTemplateReq = decode_thrift_msg(thrift_bytes)?;
+            let mount_path = iotdb_common::PartialPath::parse(req.prefix_path.as_str())?;
+            server
+                .tree_schema
+                .templates()
+                .unset_template(req.template_name.as_str(), &mount_path)
+        }
+        "dropSchemaTemplate" => {
+            let req: TsDropSchemaTemplateReq = decode_thrift_msg(thrift_bytes)?;
+            server
+                .tree_schema
+                .templates()
+                .drop_template(req.template_name.as_str())
+        }
+        "createTimeseriesUsingSchemaTemplate" => {
+            let req: TCreateTimeseriesUsingSchemaTemplateReq = decode_thrift_msg(thrift_bytes)?;
+            for dev in &req.device_path_list {
+                let dev_path = iotdb_common::PartialPath::parse(dev.as_str())?;
+                server
+                    .tree_schema
+                    .templates()
+                    .activate_template(&dev_path, &server.tree_schema)?;
+            }
+            Ok(())
+        }
         other => Err(IoTDBError::status(
             TSStatusCode::UnsupportedOperation,
             format!("unsupported forwarded Thrift write method: {other}"),
@@ -1162,6 +1379,7 @@ pub struct DataRegionConsensusManager {
     peer_backoff: RwLock<HashMap<i32, Instant>>,
     /// Tracks last registered `peer_id -> endpoint` to clear backoff immediately on port/IP change.
     peer_endpoints: RwLock<HashMap<i32, String>>,
+    write_consistency: RwLock<WriteConsistency>,
     sync_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1176,7 +1394,27 @@ impl DataRegionConsensusManager {
         server: Arc<ClientRpcServer>,
         partition_cache: Arc<ClusterPartitionCache>,
     ) -> Arc<Self> {
-        let transport = Arc::new(TcpIoTTransport::new(IOT_PEER_CONNECT_TIMEOUT));
+        Self::new_with_security(
+            initial_node_id,
+            data_dir,
+            server,
+            partition_cache,
+            Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            ),
+        )
+    }
+
+    pub fn new_with_security(
+        initial_node_id: i32,
+        data_dir: PathBuf,
+        server: Arc<ClientRpcServer>,
+        partition_cache: Arc<ClusterPartitionCache>,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) -> Arc<Self> {
+        let transport =
+            Arc::new(TcpIoTTransport::new(IOT_PEER_CONNECT_TIMEOUT).with_security(security));
         let iot_server = MultiGroupTcpIoTServer::new();
         let mgr = Arc::new(Self {
             node_id: RwLock::new(initial_node_id),
@@ -1189,6 +1427,7 @@ impl DataRegionConsensusManager {
             group_db_hints: RwLock::new(HashMap::new()),
             peer_backoff: RwLock::new(HashMap::new()),
             peer_endpoints: RwLock::new(HashMap::new()),
+            write_consistency: RwLock::new(WriteConsistency::Local),
             sync_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
@@ -1223,6 +1462,14 @@ impl DataRegionConsensusManager {
 
     pub fn node_id(&self) -> i32 {
         *self.node_id.read()
+    }
+
+    pub fn set_write_consistency(&self, consistency: WriteConsistency) {
+        *self.write_consistency.write() = consistency;
+    }
+
+    pub fn write_consistency(&self) -> WriteConsistency {
+        *self.write_consistency.read()
     }
 
     /// Updates the local DataNode ID (once assigned by ConfigNode) and re-opens any persisted
@@ -1461,9 +1708,16 @@ impl DataRegionConsensusManager {
                 format!("encode ConsensusLogPayload: {e}"),
             )
         })?;
-        let (_idx, resp) = node.write_local_only(ConsensusRequest(payload))?;
-        self.sync_node_best_effort(&node, true);
-        self.sync_notify.notify_one();
+        let resp = if self.write_consistency() == WriteConsistency::Quorum {
+            // Synchronous majority replication (RPO=0): persists WAL-first locally and waits
+            // for quorum peer acks before returning success.
+            node.write_quorum(ConsensusRequest(payload))?
+        } else {
+            let (_idx, r) = node.write_local_only(ConsensusRequest(payload))?;
+            self.sync_node_best_effort(&node, true);
+            self.sync_notify.notify_one();
+            r
+        };
 
         match resp.payload {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
@@ -1501,9 +1755,16 @@ impl DataRegionConsensusManager {
                 format!("encode schema ConsensusLogPayload: {e}"),
             )
         })?;
-        let (_idx, resp) = node.write_local_only(ConsensusRequest(payload))?;
-        self.sync_node_best_effort(&node, true);
-        self.sync_notify.notify_one();
+        let resp = if self.write_consistency() == WriteConsistency::Quorum {
+            // Synchronous majority replication (RPO=0): persists WAL-first locally and waits
+            // for quorum peer acks before returning success.
+            node.write_quorum(ConsensusRequest(payload))?
+        } else {
+            let (_idx, r) = node.write_local_only(ConsensusRequest(payload))?;
+            self.sync_node_best_effort(&node, true);
+            self.sync_notify.notify_one();
+            r
+        };
 
         match resp.payload {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
@@ -1620,21 +1881,36 @@ pub struct DataNodeInternalRpcClient;
 
 impl DataNodeInternalRpcClient {
     pub async fn send(addr: SocketAddr, cmd: &InternalRpcCommand) -> Result<InternalRpcResponse> {
-        let stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
-            .await
-            .map_err(|_| {
-                IoTDBError::status(
-                    TSStatusCode::InternalRequestTimeOut,
-                    format!("connect timeout to DataNode internal RPC {addr}"),
-                )
-            })?
-            .map_err(|e| {
-                IoTDBError::status(
-                    TSStatusCode::InternalRequestTimeOut,
-                    format!("connect to DataNode internal RPC {addr}: {e}"),
-                )
-            })?;
-        Self::exchange_on_stream(stream, cmd).await
+        Self::send_with_security(
+            addr,
+            cmd,
+            &iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(),
+        )
+        .await
+    }
+
+    pub async fn send_with_security(
+        addr: SocketAddr,
+        cmd: &InternalRpcCommand,
+        security: &iotdb_common::security::cluster_transport::ClusterSecurityConfig,
+    ) -> Result<InternalRpcResponse> {
+        let raw_stream =
+            tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
+                .await
+                .map_err(|_| {
+                    IoTDBError::status(
+                        TSStatusCode::InternalRequestTimeOut,
+                        format!("connect timeout to DataNode internal RPC {addr}"),
+                    )
+                })?
+                .map_err(|e| {
+                    IoTDBError::status(
+                        TSStatusCode::InternalRequestTimeOut,
+                        format!("connect to DataNode internal RPC {addr}: {e}"),
+                    )
+                })?;
+        let ep_str = addr.to_string();
+        Self::exchange_on_stream(raw_stream, &ep_str, security, cmd).await
     }
 
     /// Resolves `endpoint` (`host:port` or `[ipv6]:port`) dynamically via DNS and sends `cmd`
@@ -1642,6 +1918,19 @@ impl DataNodeInternalRpcClient {
     pub async fn send_endpoint(
         endpoint: &str,
         cmd: &InternalRpcCommand,
+    ) -> Result<InternalRpcResponse> {
+        Self::send_endpoint_with_security(
+            endpoint,
+            cmd,
+            &iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(),
+        )
+        .await
+    }
+
+    pub async fn send_endpoint_with_security(
+        endpoint: &str,
+        cmd: &InternalRpcCommand,
+        security: &iotdb_common::security::cluster_transport::ClusterSecurityConfig,
     ) -> Result<InternalRpcResponse> {
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host(endpoint)
             .await
@@ -1660,7 +1949,27 @@ impl DataNodeInternalRpcClient {
         }
         let mut last_err: Option<IoTDBError> = None;
         for sock in addrs {
-            match Self::send(sock, cmd).await {
+            let raw =
+                match tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(sock))
+                    .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        last_err = Some(IoTDBError::status(
+                            TSStatusCode::InternalRequestTimeOut,
+                            format!("connect to DataNode internal RPC {sock}: {e}"),
+                        ));
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(IoTDBError::status(
+                            TSStatusCode::InternalRequestTimeOut,
+                            format!("connect timeout to DataNode internal RPC {sock}"),
+                        ));
+                        continue;
+                    }
+                };
+            match Self::exchange_on_stream(raw, endpoint, security, cmd).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => last_err = Some(e),
             }
@@ -1674,10 +1983,16 @@ impl DataNodeInternalRpcClient {
     }
 
     async fn exchange_on_stream(
-        mut stream: TcpStream,
+        raw_stream: TcpStream,
+        endpoint: &str,
+        security: &iotdb_common::security::cluster_transport::ClusterSecurityConfig,
         cmd: &InternalRpcCommand,
     ) -> Result<InternalRpcResponse> {
-        let _ = stream.set_nodelay(true);
+        use iotdb_common::security::cluster_transport::{
+            connect_cluster_stream, write_cluster_token_async,
+        };
+        let _ = raw_stream.set_nodelay(true);
+        let mut stream = connect_cluster_stream(raw_stream, endpoint, security).await?;
         let payload = serde_json::to_vec(cmd).map_err(|e| {
             IoTDBError::status(
                 TSStatusCode::InternalServerError,
@@ -1685,6 +2000,7 @@ impl DataNodeInternalRpcClient {
             )
         })?;
         tokio::time::timeout(Duration::from_secs(5), async {
+            write_cluster_token_async(&mut stream, security).await?;
             stream
                 .write_all(&(payload.len() as u32).to_be_bytes())
                 .await?;
@@ -2334,6 +2650,8 @@ pub struct ClusterRuntime {
     overview: RwLock<Option<ClusterOverview>>,
     pending_hints: RwLock<HashMap<i32, Vec<InternalRpcCommand>>>,
     consensus: RwLock<Option<Arc<DataRegionConsensusManager>>>,
+    security: RwLock<Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>>,
+    write_consistency: RwLock<WriteConsistency>,
     series_exec: SeriesPartitionExecutor,
     time_calc: TimePartitionCalculator,
 }
@@ -2368,9 +2686,53 @@ impl ClusterRuntime {
             overview: RwLock::new(None),
             pending_hints: RwLock::new(HashMap::new()),
             consensus: RwLock::new(None),
+            security: RwLock::new(Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            )),
+            write_consistency: RwLock::new(WriteConsistency::Local),
             series_exec: SeriesPartitionExecutor::default(),
             time_calc: TimePartitionCalculator::new(0, 604_800_000),
         }
+    }
+
+    /// Configures cluster write consistency (`Local` vs `Quorum`).
+    pub fn with_write_consistency(self, consistency: WriteConsistency) -> Self {
+        *self.write_consistency.write() = consistency;
+        self
+    }
+
+    pub fn write_consistency(&self) -> WriteConsistency {
+        *self.write_consistency.read()
+    }
+
+    /// Configures TLS/mTLS and shared cluster token for all outbound cluster RPCs.
+    pub fn with_security(
+        self,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) -> Self {
+        *self.security.write() = security;
+        self
+    }
+
+    pub fn security(
+        &self,
+    ) -> Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig> {
+        self.security.read().clone()
+    }
+
+    async fn call_confignode(&self, req: &ConfigControlRequest) -> Result<ConfigControlResponse> {
+        let sec = self.security();
+        ConfigControlClient::call_any_with_security(&self.seed_config_nodes, req, &sec).await
+    }
+
+    async fn send_internal_ep(
+        &self,
+        ep: &str,
+        cmd: &InternalRpcCommand,
+    ) -> Result<InternalRpcResponse> {
+        let sec = self.security();
+        DataNodeInternalRpcClient::send_endpoint_with_security(ep, cmd, &sec).await
     }
 
     /// Configures the advertised `--data-consensus-port` for durable `IoTConsensus` replication.
@@ -2383,6 +2745,7 @@ impl ClusterRuntime {
 
     /// Attaches a durable [`DataRegionConsensusManager`] replacing volatile in-memory hints.
     pub fn attach_consensus(&self, consensus: Arc<DataRegionConsensusManager>) {
+        consensus.set_write_consistency(self.write_consistency());
         let nid = self.node_id();
         if nid > 0 {
             consensus.set_node_id(nid);
@@ -2399,6 +2762,10 @@ impl ClusterRuntime {
 
     pub fn node_id(&self) -> i32 {
         *self.node_id.read()
+    }
+
+    pub fn set_write_consistency(&self, consistency: WriteConsistency) {
+        *self.write_consistency.write() = consistency;
     }
 
     pub fn cached_overview(&self) -> Option<ClusterOverview> {
@@ -2442,7 +2809,7 @@ impl ClusterRuntime {
             cpu_cores: cores,
             max_memory_bytes: 2 * 1024 * 1024 * 1024,
         };
-        match ConfigControlClient::call_any(&self.seed_config_nodes, &req).await? {
+        match self.call_confignode(&req).await? {
             ConfigControlResponse::RegisteredDataNode { node_id, overview } => {
                 *self.node_id.write() = node_id;
                 self.persist_node_id(node_id);
@@ -2474,11 +2841,9 @@ impl ClusterRuntime {
             }
             return;
         }
-        let resp = ConfigControlClient::call_any(
-            &self.seed_config_nodes,
-            &ConfigControlRequest::Heartbeat { node_id: nid },
-        )
-        .await;
+        let resp = self
+            .call_confignode(&ConfigControlRequest::Heartbeat { node_id: nid })
+            .await;
         match resp {
             Ok(ConfigControlResponse::Overview(ov)) => {
                 if let Some(cm) = self.consensus_manager() {
@@ -2539,7 +2904,7 @@ impl ClusterRuntime {
                     remaining.push(cmd);
                     continue;
                 }
-                match DataNodeInternalRpcClient::send_endpoint(&ep, &cmd).await {
+                match self.send_internal_ep(&ep, &cmd).await {
                     Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => {}
                     _ => {
                         failed = true;
@@ -2559,11 +2924,9 @@ impl ClusterRuntime {
     }
 
     pub async fn refresh_overview(&self) -> Option<ClusterOverview> {
-        if let Ok(ConfigControlResponse::Overview(ov)) = ConfigControlClient::call_any(
-            &self.seed_config_nodes,
-            &ConfigControlRequest::GetClusterOverview,
-        )
-        .await
+        if let Ok(ConfigControlResponse::Overview(ov)) = self
+            .call_confignode(&ConfigControlRequest::GetClusterOverview)
+            .await
         {
             if let Some(cm) = self.consensus_manager() {
                 cm.sync_from_overview(&ov);
@@ -2631,23 +2994,26 @@ impl ClusterRuntime {
                     format!("no internal RPC endpoint found for DataNode {dn_id}"),
                 )
             })?;
-            DataNodeInternalRpcClient::send_endpoint(&ep, &cmd).await
+            self.send_internal_ep(&ep, &cmd).await
         }
     }
 
     async fn broadcast_partition_cache_invalidation(&self, ov: &ClusterOverview) {
         self.partition_cache.clear_all_partitions();
         let self_id = self.node_id();
+        let sec = self.security();
         let mut tasks = Vec::new();
         for dn in &ov.data_nodes {
             if dn.location.node_id == self_id || dn.status != NodeStatus::Running {
                 continue;
             }
             let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
+            let sec_c = Arc::clone(&sec);
             tasks.push(tokio::spawn(async move {
-                let _ = DataNodeInternalRpcClient::send_endpoint(
+                let _ = DataNodeInternalRpcClient::send_endpoint_with_security(
                     &ep,
                     &InternalRpcCommand::InvalidateAllPartitions,
+                    &sec_c,
                 )
                 .await;
             }));
@@ -2661,7 +3027,7 @@ impl ClusterRuntime {
         &self,
         req: &ConfigControlRequest,
     ) -> Result<ClusterOverview> {
-        match ConfigControlClient::call_any(&self.seed_config_nodes, req).await? {
+        match self.call_confignode(req).await? {
             ConfigControlResponse::Overview(ov) => {
                 if let Some(cm) = self.consensus_manager() {
                     cm.sync_from_overview(&ov);
@@ -3297,11 +3663,9 @@ impl ClusterRuntime {
     }
 
     async fn submit_ddl_procedure_best_effort(&self, kind: ProcedureKind) {
-        let _ = ConfigControlClient::call_any(
-            &self.seed_config_nodes,
-            &ConfigControlRequest::SubmitProcedure { kind },
-        )
-        .await;
+        let _ = self
+            .call_confignode(&ConfigControlRequest::SubmitProcedure { kind })
+            .await;
     }
 
     /// Executes `MIGRATE REGION`, `EXTEND REGION`, `REMOVE REGION`, or `REMOVE DATANODE` SQL
@@ -3576,16 +3940,14 @@ impl ClusterRuntime {
         if let Some(hit) = self.partition_cache.get_data_partition(db, s_slot, t_slot) {
             return Ok(hit);
         }
-        let resp = ConfigControlClient::call_any(
-            &self.seed_config_nodes,
-            &ConfigControlRequest::GetOrCreateDataPartition {
+        let resp = self
+            .call_confignode(&ConfigControlRequest::GetOrCreateDataPartition {
                 database: db.to_string(),
                 device_id: device.to_string(),
                 timestamp,
                 replication_factor: self.data_replication_factor,
-            },
-        )
-        .await?;
+            })
+            .await?;
         match resp {
             ConfigControlResponse::Partition { region } => {
                 self.partition_cache
@@ -3662,7 +4024,7 @@ impl ClusterRuntime {
                 let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) else {
                     continue;
                 };
-                match DataNodeInternalRpcClient::send_endpoint(&ep, &wrapped).await {
+                match self.send_internal_ep(&ep, &wrapped).await {
                     Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => return Ok(()),
                     Ok(r) => {
                         let err = IoTDBError::status(
@@ -3711,11 +4073,13 @@ impl ClusterRuntime {
                 continue;
             };
             let cmd_clone = remote_cmd.clone();
+            let sec_c = self.security();
             remote_tasks.push((
                 dn_id,
                 cmd_clone.clone(),
                 tokio::spawn(async move {
-                    DataNodeInternalRpcClient::send_endpoint(&ep, &cmd_clone).await
+                    DataNodeInternalRpcClient::send_endpoint_with_security(&ep, &cmd_clone, &sec_c)
+                        .await
                 }),
             ));
         }
@@ -3743,7 +4107,9 @@ impl ClusterRuntime {
             }
         }
 
-        let required = if region.data_node_ids.len() >= 3 {
+        let required = if self.write_consistency() == WriteConsistency::Quorum
+            || region.data_node_ids.len() >= 3
+        {
             region.data_node_ids.len() / 2 + 1
         } else {
             1
@@ -3815,10 +4181,7 @@ impl ClusterRuntime {
                 continue;
             }
             let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
-            if DataNodeInternalRpcClient::send_endpoint(&ep, &cmd)
-                .await
-                .is_err()
-            {
+            if self.send_internal_ep(&ep, &cmd).await.is_err() {
                 self.queue_hint(dn.location.node_id, cmd.clone());
             }
         }
@@ -3862,37 +4225,109 @@ impl ClusterRuntime {
                 .execute_cluster_ops_command(srv_arc, username, ops_cmd)
                 .await;
         }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("LOAD ")
+            && !upper.starts_with("LOAD CONFIGURATION")
+            && !upper.starts_with("LOAD MODEL ")
+        {
+            return self
+                .execute_tree_load_clustered(server, username, trimmed)
+                .await;
+        }
         let stmt = parse_tree_sql(trimmed)?;
         match stmt {
             TreeStatement::Insert {
-                device_path, rows, ..
+                device_path,
+                is_aligned,
+                columns,
+                rows,
             } => {
                 let db = Self::extract_db_from_device(&device_path);
-                let ts0 = rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(|lit| match lit {
-                        TreeLiteral::Int(v) => Some(*v),
-                        _ => None,
+                let time_idx = columns
+                    .iter()
+                    .position(|c| {
+                        c.eq_ignore_ascii_case("time") || c.eq_ignore_ascii_case("timestamp")
                     })
                     .unwrap_or(0);
-                let region = self.resolve_data_partition(&db, &device_path, ts0).await?;
-                self.replicate_write_to_region(
-                    &region,
-                    || {
-                        execute_tree_ddl_or_insert_sql(
-                            sql,
-                            &server.tree_schema,
-                            &server.storage,
-                            &server.tree_write_config,
+                // Group rows by target DataRegion across all time partitions so multi-partition
+                // INSERT batches never route all rows to only the first timestamp's region!
+                let mut by_region: BTreeMap<i32, (RegionReplicaSet, Vec<usize>)> = BTreeMap::new();
+                for (row_idx, row) in rows.iter().enumerate() {
+                    let ts = row
+                        .get(time_idx)
+                        .and_then(|lit| match lit {
+                            TreeLiteral::Int(v) => Some(*v),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let region = self.resolve_data_partition(&db, &device_path, ts).await?;
+                    by_region
+                        .entry(region.region_id.id)
+                        .or_insert_with(|| (region, Vec::new()))
+                        .1
+                        .push(row_idx);
+                }
+                if by_region.len() <= 1 {
+                    let region = match by_region.into_values().next() {
+                        Some((r, _)) => r,
+                        None => self.resolve_data_partition(&db, &device_path, 0).await?,
+                    };
+                    self.replicate_write_to_region(
+                        &region,
+                        || {
+                            execute_tree_ddl_or_insert_sql(
+                                sql,
+                                &server.tree_schema,
+                                &server.storage,
+                                &server.tree_write_config,
+                            )
+                        },
+                        InternalRpcCommand::ForwardSqlWrite {
+                            database: db,
+                            sql: sql.to_string(),
+                        },
+                    )
+                    .await
+                } else {
+                    let aligned_kw = if is_aligned { "ALIGNED " } else { "" };
+                    let cols_joined = columns.join(", ");
+                    for (_, (region, row_idxs)) in by_region {
+                        let vals_sql: Vec<String> = row_idxs
+                            .iter()
+                            .map(|&ri| {
+                                let cells: Vec<String> =
+                                    rows[ri].iter().map(format_tree_literal_sql).collect();
+                                format!("({})", cells.join(", "))
+                            })
+                            .collect();
+                        let sub_sql = format!(
+                            "INSERT INTO {device_path}({cols_joined}) {aligned_kw}VALUES {}",
+                            vals_sql.join(", ")
+                        );
+                        let sub_sql_local = sub_sql.clone();
+                        self.replicate_write_to_region(
+                            &region,
+                            || {
+                                execute_tree_ddl_or_insert_sql(
+                                    &sub_sql_local,
+                                    &server.tree_schema,
+                                    &server.storage,
+                                    &server.tree_write_config,
+                                )
+                            },
+                            InternalRpcCommand::ForwardSqlWrite {
+                                database: db.clone(),
+                                sql: sub_sql,
+                            },
                         )
-                    },
-                    InternalRpcCommand::ForwardSqlWrite {
-                        database: db,
-                        sql: sql.to_string(),
-                    },
-                )
-                .await
+                        .await?;
+                    }
+                    Ok(())
+                }
+            }
+            TreeStatement::DeleteData { paths, .. } => {
+                self.execute_tree_delete_sql_clustered(server, &paths, sql)
+                    .await
             }
             TreeStatement::CreateDatabase { path, .. } => {
                 let db = Self::extract_db_from_device(&path);
@@ -3929,11 +4364,27 @@ impl ClusterRuntime {
                 let db = Self::extract_db_from_device(&device_path);
                 self.broadcast_ddl(server, &db, sql).await
             }
+            TreeStatement::AdminCommand { .. } => {
+                let resp = self.broadcast_tree_admin_sql(server, sql, username).await;
+                if resp.status.code == TSStatusCode::SuccessStatus.code() {
+                    Ok(())
+                } else {
+                    Err(IoTDBError::status(
+                        TSStatusCode::from_code(resp.status.code)
+                            .unwrap_or(TSStatusCode::ExecuteStatementError),
+                        resp.status
+                            .message
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "admin command failed".to_string()),
+                    ))
+                }
+            }
             _ => self.broadcast_ddl(server, "root", sql).await,
         }
     }
 
-    /// Routes and replicates an `insertTablet` payload across the target `DataRegion`'s replicas.
+    /// Routes and replicates an `insertTablet` payload across target `DataRegion`s, splitting
+    /// rows by time partition whenever timestamps span multiple `DataRegion`s.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_insert_tablet(
         &self,
@@ -3946,34 +4397,460 @@ impl ClusterRuntime {
         is_aligned: bool,
     ) -> Result<()> {
         let db = Self::extract_db_from_device(&device);
-        let ts0 = timestamps.first().copied().unwrap_or(0);
-        let region = self.resolve_data_partition(&db, &device, ts0).await?;
-        let remote_cmd = InternalRpcCommand::ForwardInsertTablet {
-            device: device.clone(),
-            timestamps: timestamps.clone(),
-            measurements: measurements.clone(),
-            data_types: data_types.clone(),
-            values_json: values_json.clone(),
-            is_aligned,
-        };
-        self.replicate_write_to_region(
-            &region,
-            || {
-                execute_tree_insert_tablet_local(
-                    &device,
-                    &timestamps,
-                    &measurements,
-                    &data_types,
-                    &values_json,
-                    is_aligned,
-                    &server.tree_schema,
-                    &server.storage,
-                    &server.tree_write_config,
+        if timestamps.is_empty() {
+            return Ok(());
+        }
+        let mut by_region: BTreeMap<i32, (RegionReplicaSet, Vec<usize>)> = BTreeMap::new();
+        for (row_idx, &ts) in timestamps.iter().enumerate() {
+            let region = self.resolve_data_partition(&db, &device, ts).await?;
+            by_region
+                .entry(region.region_id.id)
+                .or_insert_with(|| (region, Vec::new()))
+                .1
+                .push(row_idx);
+        }
+        if by_region.len() <= 1 {
+            let (region, _) = by_region.into_values().next().unwrap();
+            let remote_cmd = InternalRpcCommand::ForwardInsertTablet {
+                device: device.clone(),
+                timestamps: timestamps.clone(),
+                measurements: measurements.clone(),
+                data_types: data_types.clone(),
+                values_json: values_json.clone(),
+                is_aligned,
+            };
+            return self
+                .replicate_write_to_region(
+                    &region,
+                    || {
+                        execute_tree_insert_tablet_local(
+                            &device,
+                            &timestamps,
+                            &measurements,
+                            &data_types,
+                            &values_json,
+                            is_aligned,
+                            &server.tree_schema,
+                            &server.storage,
+                            &server.tree_write_config,
+                        )
+                    },
+                    remote_cmd,
                 )
-            },
-            remote_cmd,
+                .await;
+        }
+        for (_, (region, idxs)) in by_region {
+            let sub_ts: Vec<i64> = idxs.iter().map(|&i| timestamps[i]).collect();
+            let sub_vals: Vec<Vec<Value>> = values_json
+                .iter()
+                .map(|col| {
+                    idxs.iter()
+                        .map(|&i| col.get(i).cloned().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect();
+            let remote_cmd = InternalRpcCommand::ForwardInsertTablet {
+                device: device.clone(),
+                timestamps: sub_ts.clone(),
+                measurements: measurements.clone(),
+                data_types: data_types.clone(),
+                values_json: sub_vals.clone(),
+                is_aligned,
+            };
+            self.replicate_write_to_region(
+                &region,
+                || {
+                    execute_tree_insert_tablet_local(
+                        &device,
+                        &sub_ts,
+                        &measurements,
+                        &data_types,
+                        &sub_vals,
+                        is_aligned,
+                        &server.tree_schema,
+                        &server.storage,
+                        &server.tree_write_config,
+                    )
+                },
+                remote_cmd,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Routes an MQTT published message through the cluster partition router and replica writer.
+    pub async fn execute_mqtt_write(
+        &self,
+        server: &ClientRpcServer,
+        msg: &MqttMessage,
+    ) -> Result<()> {
+        let data_types: Vec<String> = msg
+            .types
+            .iter()
+            .zip(msg.values.iter())
+            .map(|(dt_opt, v_opt)| {
+                dt_opt
+                    .or_else(|| v_opt.as_ref().map(ts_value_data_type))
+                    .unwrap_or(TSDataType::Text)
+                    .as_java_name()
+                    .to_string()
+            })
+            .collect();
+        let values_json: Vec<Vec<Value>> = msg
+            .values
+            .iter()
+            .map(|v_opt| vec![ts_value_opt_to_json(v_opt.as_ref())])
+            .collect();
+        self.execute_insert_tablet(
+            server,
+            msg.device.clone(),
+            vec![msg.timestamp],
+            msg.measurements.clone(),
+            data_types,
+            values_json,
+            false,
         )
         .await
+    }
+
+    /// Broadcasts a native Thrift DDL / schema template RPC across all DataNodes in the cluster.
+    pub async fn broadcast_thrift_ddl(
+        &self,
+        server: &ClientRpcServer,
+        method: &str,
+        username: &str,
+        thrift_bytes: Vec<u8>,
+    ) -> Result<()> {
+        let cmd = InternalRpcCommand::ForwardThriftWrite {
+            method: method.to_string(),
+            is_table: false,
+            database: None,
+            username: username.to_string(),
+            thrift_bytes,
+        };
+        if let Some(cm) = self.consensus_manager() {
+            let ov = self.refresh_overview().await;
+            let all_peers: BTreeSet<i32> = ov
+                .as_ref()
+                .map(|o| {
+                    cm.sync_from_overview(o);
+                    o.data_nodes.iter().map(|d| d.location.node_id).collect()
+                })
+                .unwrap_or_default();
+            let resp =
+                tokio::task::spawn_blocking(move || cm.commit_schema_ddl_sync(&all_peers, cmd))
+                    .await
+                    .map_err(|e| {
+                        IoTDBError::status(
+                            TSStatusCode::InternalServerError,
+                            format!("IoTConsensus Thrift DDL task join error: {e}"),
+                        )
+                    })??;
+            if resp.code == TSStatusCode::SuccessStatus.code() {
+                return Ok(());
+            }
+            return Err(IoTDBError::status(
+                TSStatusCode::from_code(resp.code).unwrap_or(TSStatusCode::ExecuteStatementError),
+                resp.message,
+            ));
+        }
+
+        let local_resp = execute_local_internal_command(server, &self.partition_cache, cmd.clone());
+        if local_resp.code != TSStatusCode::SuccessStatus.code() {
+            return Err(IoTDBError::status(
+                TSStatusCode::from_code(local_resp.code)
+                    .unwrap_or(TSStatusCode::ExecuteStatementError),
+                local_resp.message,
+            ));
+        }
+        let Some(ov) = self.refresh_overview().await else {
+            return Ok(());
+        };
+        let self_id = self.node_id();
+        for dn in &ov.data_nodes {
+            if dn.location.node_id == self_id {
+                continue;
+            }
+            let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
+            if self.send_internal_ep(&ep, &cmd).await.is_err() {
+                self.queue_hint(dn.location.node_id, cmd.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Replicates a native Thrift `deleteData` RPC across all owning DataRegions for `req.paths`.
+    pub async fn execute_thrift_delete_data(
+        &self,
+        server: &ClientRpcServer,
+        req: &TsDeleteDataReq,
+        username: &str,
+    ) -> Result<()> {
+        let paths: Vec<String> = req.paths.iter().map(|s| s.to_string()).collect();
+        for p in &paths {
+            let prefix = p.trim_end_matches(".*").trim_end_matches(".**");
+            server.tree_last_cache.invalidate_prefix(prefix);
+        }
+        let thrift_bytes = encode_thrift_msg(req)?;
+        let remote_cmd = InternalRpcCommand::ForwardThriftWrite {
+            method: "deleteData".to_string(),
+            is_table: false,
+            database: None,
+            username: username.to_string(),
+            thrift_bytes,
+        };
+        let regions = self.collect_regions_for_tree_paths(&paths).await;
+        if regions.is_empty() {
+            return execute_tree_delete_data(
+                &paths,
+                req.start_time,
+                req.end_time,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_last_cache,
+            );
+        }
+        for region in regions {
+            self.replicate_write_to_region(
+                &region,
+                || {
+                    execute_tree_delete_data(
+                        &paths,
+                        req.start_time,
+                        req.end_time,
+                        &server.tree_schema,
+                        &server.storage,
+                        &server.tree_last_cache,
+                    )
+                },
+                remote_cmd.clone(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_tree_delete_sql_clustered(
+        &self,
+        server: &ClientRpcServer,
+        paths: &[String],
+        sql: &str,
+    ) -> Result<()> {
+        for p in paths {
+            let prefix = p.trim_end_matches(".*").trim_end_matches(".**");
+            server.tree_last_cache.invalidate_prefix(prefix);
+        }
+        let regions = self.collect_regions_for_tree_paths(paths).await;
+        if regions.is_empty() {
+            return execute_tree_ddl_or_insert_sql(
+                sql,
+                &server.tree_schema,
+                &server.storage,
+                &server.tree_write_config,
+            );
+        }
+        for region in regions {
+            let db = region.database.clone();
+            self.replicate_write_to_region(
+                &region,
+                || {
+                    execute_tree_ddl_or_insert_sql(
+                        sql,
+                        &server.tree_schema,
+                        &server.storage,
+                        &server.tree_write_config,
+                    )
+                },
+                InternalRpcCommand::ForwardSqlWrite {
+                    database: db,
+                    sql: sql.to_string(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn collect_regions_for_tree_paths(&self, paths: &[String]) -> Vec<RegionReplicaSet> {
+        let Some(ov) = self.refresh_overview().await else {
+            return Vec::new();
+        };
+        let mut target_dbs = BTreeSet::new();
+        let mut wildcard_all = false;
+        for p in paths {
+            let mut segs = p.split('.');
+            match (segs.next(), segs.next()) {
+                (Some(p0), Some(p1)) if p0.eq_ignore_ascii_case("root") && !p1.contains('*') => {
+                    target_dbs.insert(format!("root.{p1}").to_ascii_lowercase());
+                }
+                _ => wildcard_all = true,
+            }
+        }
+        ov.regions
+            .into_iter()
+            .filter(|r| {
+                r.region_id.group_type == ConsensusGroupType::DataRegion
+                    && (wildcard_all || target_dbs.is_empty() || target_dbs.contains(&r.database))
+            })
+            .collect()
+    }
+
+    async fn broadcast_tree_admin_sql(
+        &self,
+        server: &ClientRpcServer,
+        sql: &str,
+        username: &str,
+    ) -> TsExecuteStatementResp {
+        let cmd = InternalRpcCommand::ForwardTreeAdminSql {
+            sql: sql.to_string(),
+            username: username.to_string(),
+        };
+        if let Some(cm) = self.consensus_manager() {
+            let ov = self.refresh_overview().await;
+            let all_peers: BTreeSet<i32> = ov
+                .as_ref()
+                .map(|o| {
+                    cm.sync_from_overview(o);
+                    o.data_nodes.iter().map(|d| d.location.node_id).collect()
+                })
+                .unwrap_or_default();
+            return match tokio::task::spawn_blocking(move || {
+                cm.commit_schema_ddl_sync(&all_peers, cmd)
+            })
+            .await
+            {
+                Ok(Ok(r)) => r.into_ts_execute_resp(),
+                Ok(Err(e)) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: e.status_code().code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Err(e) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::InternalServerError.code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            };
+        }
+        let local = execute_local_internal_command(server, &self.partition_cache, cmd.clone());
+        if local.code != TSStatusCode::SuccessStatus.code() {
+            return local.into_ts_execute_resp();
+        }
+        if let Some(ov) = self.refresh_overview().await {
+            let self_id = self.node_id();
+            for dn in &ov.data_nodes {
+                if dn.location.node_id == self_id {
+                    continue;
+                }
+                let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
+                if self.send_internal_ep(&ep, &cmd).await.is_err() {
+                    self.queue_hint(dn.location.node_id, cmd.clone());
+                }
+            }
+        }
+        local.into_ts_execute_resp()
+    }
+
+    async fn execute_tree_load_clustered(
+        &self,
+        server: &ClientRpcServer,
+        username: &str,
+        raw_sql: &str,
+    ) -> Result<()> {
+        if server
+            .auth
+            .check_system_privilege(username, SystemPrivilege::Maintain)
+            .is_err()
+            && server
+                .auth
+                .check_system_privilege(username, SystemPrivilege::System)
+                .is_err()
+        {
+            return Err(IoTDBError::status(
+                TSStatusCode::NoPermission,
+                format!("User '{username}' lacks MAINTAIN / SYSTEM privilege"),
+            ));
+        }
+        let (path_str, opts) = parse_load_tsfile_sql(raw_sql)?;
+        let src_path = PathBuf::from(&path_str);
+        let mut files = Vec::new();
+        if src_path.is_file() {
+            files.push(src_path.clone());
+        } else if src_path.is_dir() {
+            for entry in fs::read_dir(&src_path)? {
+                let p = entry?.path();
+                if p.extension().is_some_and(|e| e == "tsfile") {
+                    files.push(p);
+                }
+            }
+        } else {
+            return Err(IoTDBError::status(
+                TSStatusCode::LoadFileError,
+                format!("LOAD path does not exist: '{path_str}'"),
+            ));
+        }
+        for file_path in files {
+            let reader = tsfile::reader::TsFileSequenceReader::open(&file_path)?;
+            let devices = reader.all_devices_with_is_aligned()?;
+            for (dev_id, is_aligned) in devices {
+                let dev_str = dev_id.to_string();
+                let ts_metas = reader.read_device_timeseries_metadata(&dev_id, true)?;
+                let mut meas_names = Vec::new();
+                let mut data_types = Vec::new();
+                let mut by_time: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+                for meta in ts_metas {
+                    if meta.measurement_id.is_empty() {
+                        continue;
+                    }
+                    let col_idx = meas_names.len();
+                    meas_names.push(meta.measurement_id.clone());
+                    data_types.push(meta.data_type.as_java_name().to_string());
+                    let pts = reader.query_series(
+                        &dev_id,
+                        &meta.measurement_id,
+                        None,
+                        tsfile::reader::Pagination::default(),
+                    )?;
+                    for (t, v_opt) in pts.points {
+                        let row = by_time.entry(t).or_default();
+                        if row.len() <= col_idx {
+                            row.resize(col_idx + 1, Value::Null);
+                        }
+                        row[col_idx] = ts_value_opt_to_json(v_opt.as_ref());
+                    }
+                }
+                if meas_names.is_empty() || by_time.is_empty() {
+                    continue;
+                }
+                let ncols = meas_names.len();
+                let mut timestamps = Vec::with_capacity(by_time.len());
+                let mut cols_json: Vec<Vec<Value>> = (0..ncols)
+                    .map(|_| Vec::with_capacity(by_time.len()))
+                    .collect();
+                for (t, mut row) in by_time {
+                    row.resize(ncols, Value::Null);
+                    timestamps.push(t);
+                    for (c, v) in row.into_iter().enumerate() {
+                        cols_json[c].push(v);
+                    }
+                }
+                self.execute_insert_tablet(
+                    server, dev_str, timestamps, meas_names, data_types, cols_json, is_aligned,
+                )
+                .await?;
+            }
+            if opts.on_success_delete {
+                let _ = fs::remove_file(&file_path);
+            }
+        }
+        Ok(())
     }
 
     fn execute_local_tree_query(
@@ -4112,8 +4989,10 @@ impl ClusterRuntime {
         let self_id = self.node_id();
         // Single-region fast path: forward directly (with replica failover) so aggregations,
         // ORDER BY, and LIMIT execute intact on one authoritative healthy replica.
+        // Never silently fall back to empty local execution on a non-replica node if all replicas failed!
         if matching_regions.len() == 1 {
             let candidates = Self::pick_healthy_replicas_ordered(&ov, matching_regions[0]);
+            let mut last_err: Option<InternalRpcResponse> = None;
             for dn_id in candidates {
                 if dn_id == self_id {
                     return Self::execute_local_tree_query(server, sql, username);
@@ -4123,60 +5002,150 @@ impl ClusterRuntime {
                         sql: sql.to_string(),
                         username: username.to_string(),
                     };
-                    if let Ok(r) = DataNodeInternalRpcClient::send_endpoint(&ep, &cmd).await {
-                        if r.code == TSStatusCode::SuccessStatus.code() {
-                            return r;
+                    match self.send_internal_ep(&ep, &cmd).await {
+                        Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => return r,
+                        Ok(r) => last_err = Some(r),
+                        Err(e) => {
+                            last_err = Some(InternalRpcResponse::err(
+                                e.status_code().code(),
+                                e.to_string(),
+                            ));
                         }
                     }
                 }
             }
-            return Self::execute_local_tree_query(server, sql, username);
+            return last_err.unwrap_or_else(|| {
+                InternalRpcResponse::err(
+                    TSStatusCode::InternalRequestTimeOut.code(),
+                    format!(
+                        "all replicas unavailable for region {}",
+                        matching_regions[0].region_id
+                    ),
+                )
+            });
         }
 
-        // Multi-region fan-out: query 1 healthy replica per distinct DataRegion, automatically
-        // pushing down two-phase partial aggregations when the SQL is a pure global aggregate.
+        // Multi-region fan-out: query 1 healthy replica per distinct DataRegion (failing over
+        // across all replicas of each region). If ANY shard fails across all of its replicas,
+        // return an explicit error instead of silently returning partial data with 200 OK!
         let two_phase = plan_two_phase_tree_aggregation(trimmed);
         let shard_sql = two_phase
             .as_ref()
             .map(|p| p.partial_sql.as_str())
             .unwrap_or(sql);
 
-        let mut shard_ids = Vec::new();
+        // Deduplicate regions sharing the exact same replica set (e.g. multiple time partitions
+        // colocated on the same DataNodes) so we never execute or double-count the same node twice.
+        let mut seen_replica_sets: BTreeSet<BTreeSet<i32>> = BTreeSet::new();
+        let mut unique_regions = Vec::with_capacity(matching_regions.len());
         for reg in matching_regions {
-            if let Some(dn_id) = Self::pick_healthy_replicas_ordered(&ov, reg)
-                .into_iter()
-                .next()
-            {
-                if !shard_ids.contains(&dn_id) {
-                    shard_ids.push(dn_id);
-                }
+            let rset: BTreeSet<i32> = reg.data_node_ids.iter().copied().collect();
+            if seen_replica_sets.insert(rset) {
+                unique_regions.push(reg);
             }
         }
 
-        let mut responses = Vec::with_capacity(shard_ids.len());
-        let mut remote_endpoints = Vec::new();
-        for dn_id in shard_ids {
-            if dn_id == self_id {
-                responses.push(Self::execute_local_tree_query(server, shard_sql, username));
-            } else if let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) {
-                remote_endpoints.push(ep);
+        let mut region_tasks = Vec::with_capacity(unique_regions.len());
+        let mut queried_nodes: BTreeSet<i32> = BTreeSet::new();
+        let mut responses = Vec::with_capacity(unique_regions.len());
+        for reg in unique_regions {
+            let candidates = Self::pick_healthy_replicas_ordered(&ov, reg);
+            if candidates.is_empty() {
+                return InternalRpcResponse::err(
+                    TSStatusCode::InternalRequestTimeOut.code(),
+                    format!("no replicas available for region {}", reg.region_id),
+                );
             }
-        }
-        if !remote_endpoints.is_empty() {
+            if candidates[0] == self_id {
+                if queried_nodes.insert(self_id) {
+                    let r = Self::execute_local_tree_query(server, shard_sql, username);
+                    if r.code != TSStatusCode::SuccessStatus.code() {
+                        return r;
+                    }
+                    responses.push(r);
+                }
+                continue;
+            }
+            // Build ordered remote failover list (plus optional local fallback if `self_id` is a replica).
+            let mut endpoints = Vec::new();
+            let mut has_local_fallback = false;
+            for dn_id in candidates {
+                if dn_id == self_id {
+                    has_local_fallback = true;
+                } else if let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) {
+                    endpoints.push((dn_id, ep));
+                }
+            }
+            let rid = reg.region_id;
             let cmd = InternalRpcCommand::ExecuteQueryFragment {
                 sql: shard_sql.to_string(),
                 username: username.to_string(),
             };
-            let mut tasks = Vec::with_capacity(remote_endpoints.len());
-            for ep in remote_endpoints {
-                let c = cmd.clone();
-                tasks.push(tokio::spawn(async move {
-                    DataNodeInternalRpcClient::send_endpoint(&ep, &c).await
-                }));
-            }
-            for t in tasks {
-                if let Ok(Ok(r)) = t.await {
-                    responses.push(r);
+            let sec_c = self.security();
+            region_tasks.push((
+                rid,
+                has_local_fallback,
+                tokio::spawn(async move {
+                    let mut last_err: Option<InternalRpcResponse> = None;
+                    for (dn_id, ep) in endpoints {
+                        match DataNodeInternalRpcClient::send_endpoint_with_security(
+                            &ep, &cmd, &sec_c,
+                        )
+                        .await
+                        {
+                            Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => {
+                                return Ok((dn_id, r));
+                            }
+                            Ok(r) => last_err = Some(r),
+                            Err(e) => {
+                                last_err = Some(InternalRpcResponse::err(
+                                    e.status_code().code(),
+                                    e.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    Err(last_err.unwrap_or_else(|| {
+                        InternalRpcResponse::err(
+                            TSStatusCode::InternalRequestTimeOut.code(),
+                            format!("all remote replicas unreachable for region {rid}"),
+                        )
+                    }))
+                }),
+            ));
+        }
+
+        for (rid, has_local_fallback, task) in region_tasks {
+            match task.await {
+                Ok(Ok((dn_id, r))) => {
+                    if queried_nodes.insert(dn_id) {
+                        responses.push(r);
+                    }
+                }
+                Ok(Err(err_resp)) => {
+                    if has_local_fallback {
+                        if queried_nodes.insert(self_id) {
+                            let r = Self::execute_local_tree_query(server, shard_sql, username);
+                            if r.code != TSStatusCode::SuccessStatus.code() {
+                                return r;
+                            }
+                            responses.push(r);
+                        }
+                    } else {
+                        return InternalRpcResponse::err(
+                            err_resp.code,
+                            format!(
+                                "distributed query aborted: shard region {rid} failed: {}",
+                                err_resp.message
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    return InternalRpcResponse::err(
+                        TSStatusCode::InternalServerError.code(),
+                        format!("distributed shard task for region {rid} panicked: {e}"),
+                    );
                 }
             }
         }
@@ -4250,6 +5219,33 @@ impl ClusterRuntime {
             };
         }
 
+        if upper.starts_with("LOAD ")
+            && !upper.starts_with("LOAD CONFIGURATION")
+            && !upper.starts_with("LOAD MODEL ")
+        {
+            return match self
+                .execute_tree_load_clustered(server, &session.username, trimmed)
+                .await
+            {
+                Ok(()) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: TSStatusCode::SuccessStatus.code(),
+                        message: Some("EXECUTE_STATEMENT_SUCCESS".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Err(e) => TsExecuteStatementResp {
+                    status: TsStatus {
+                        code: e.status_code().code(),
+                        message: Some(e.to_string().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            };
+        }
+
         match parse_tree_sql(trimmed) {
             Ok(TreeStatement::Select(_)) => self
                 .execute_tree_query(server, sql, &session.username)
@@ -4257,12 +5253,15 @@ impl ClusterRuntime {
                 .into_ts_execute_resp(),
             Ok(
                 TreeStatement::Insert { .. }
+                | TreeStatement::DeleteData { .. }
                 | TreeStatement::CreateDatabase { .. }
                 | TreeStatement::DeleteDatabase { .. }
                 | TreeStatement::CreateTimeseries { .. }
                 | TreeStatement::CreateAlignedTimeseries { .. }
                 | TreeStatement::DeleteTimeseries { .. }
-                | TreeStatement::AlterTimeseries { .. },
+                | TreeStatement::AlterTimeseries { .. }
+                | TreeStatement::SetTtl { .. }
+                | TreeStatement::UnsetTtl { .. },
             ) => {
                 if let Err(e) = crate::tree_executor::check_tree_ddl_or_dml_rbac(
                     &server.auth,
@@ -4299,6 +5298,15 @@ impl ClusterRuntime {
                         ..Default::default()
                     },
                 }
+            }
+            Ok(TreeStatement::AdminCommand { ref verb, .. })
+                if matches!(
+                    verb.to_ascii_uppercase().as_str(),
+                    "CREATE" | "DROP" | "GRANT" | "REVOKE" | "ALTER"
+                ) =>
+            {
+                self.broadcast_tree_admin_sql(server, sql, &session.username)
+                    .await
             }
             _ => execute_tree_statement(
                 sql,
@@ -4446,11 +5454,13 @@ impl ClusterRuntime {
             let dn_id = dn.location.node_id;
             let ep = format_host_port(&dn.location.internal_ip, dn.location.internal_port);
             let cmd_clone = cmd.clone();
+            let sec_c = self.security();
             tasks.push((
                 dn_id,
                 cmd_clone.clone(),
                 tokio::spawn(async move {
-                    DataNodeInternalRpcClient::send_endpoint(&ep, &cmd_clone).await
+                    DataNodeInternalRpcClient::send_endpoint_with_security(&ep, &cmd_clone, &sec_c)
+                        .await
                 }),
             ));
         }
@@ -4534,7 +5544,7 @@ impl ClusterRuntime {
                 let Some(ep) = Self::dn_endpoint_from_overview(&ov, dn_id) else {
                     continue;
                 };
-                match DataNodeInternalRpcClient::send_endpoint(&ep, &wrapped).await {
+                match self.send_internal_ep(&ep, &wrapped).await {
                     Ok(r) if r.code == TSStatusCode::SuccessStatus.code() => {
                         return r.into_ts_execute_resp();
                     }
@@ -4605,11 +5615,13 @@ impl ClusterRuntime {
                 continue;
             };
             let cmd_clone = remote_cmd.clone();
+            let sec_c = self.security();
             remote_tasks.push((
                 dn_id,
                 cmd_clone.clone(),
                 tokio::spawn(async move {
-                    DataNodeInternalRpcClient::send_endpoint(&ep, &cmd_clone).await
+                    DataNodeInternalRpcClient::send_endpoint_with_security(&ep, &cmd_clone, &sec_c)
+                        .await
                 }),
             ));
         }
@@ -4650,7 +5662,9 @@ impl ClusterRuntime {
             }
         }
 
-        let required = if region.data_node_ids.len() >= 3 {
+        let required = if self.write_consistency() == WriteConsistency::Quorum
+            || region.data_node_ids.len() >= 3
+        {
             region.data_node_ids.len() / 2 + 1
         } else {
             1
@@ -5283,26 +6297,50 @@ impl ClusterRuntime {
         let thrift_bytes = encode_thrift_msg(req)?;
         if is_tree {
             let db = Self::extract_db_from_device(req.prefix_path.as_str());
-            let ts0 = first_be_i64(req.timestamps.as_ref()).unwrap_or(0);
-            self.execute_thrift_write(
-                "insertTablet",
-                false,
-                None,
-                &session.username,
-                &db,
-                req.prefix_path.as_str(),
-                ts0,
-                thrift_bytes,
-                || {
-                    execute_tree_insert_tablet(
-                        req,
-                        &server.tree_schema,
-                        &server.storage,
-                        &server.tree_write_config,
-                    )
-                },
-            )
-            .await
+            // Check all distinct time partitions present in `req.timestamps` so a multi-partition
+            // Thrift tablet routes to every spanned DataRegion (not only `timestamps[0]`).
+            let mut seen_slots = BTreeSet::new();
+            let mut target_regions: BTreeMap<i32, RegionReplicaSet> = BTreeMap::new();
+            for chunk in req.timestamps.as_ref().chunks_exact(8) {
+                let ts = i64::from_be_bytes(chunk.try_into().unwrap());
+                let slot = self.time_calc.time_partition_id(ts);
+                if seen_slots.insert(slot) {
+                    let region = self
+                        .resolve_data_partition(&db, req.prefix_path.as_str(), ts)
+                        .await?;
+                    target_regions.entry(region.region_id.id).or_insert(region);
+                }
+            }
+            if target_regions.is_empty() {
+                let ts0 = first_be_i64(req.timestamps.as_ref()).unwrap_or(0);
+                let region = self
+                    .resolve_data_partition(&db, req.prefix_path.as_str(), ts0)
+                    .await?;
+                target_regions.insert(region.region_id.id, region);
+            }
+            for (_, region) in target_regions {
+                let remote_cmd = InternalRpcCommand::ForwardThriftWrite {
+                    method: "insertTablet".to_string(),
+                    is_table: false,
+                    database: None,
+                    username: session.username.clone(),
+                    thrift_bytes: thrift_bytes.clone(),
+                };
+                self.replicate_write_to_region(
+                    &region,
+                    || {
+                        execute_tree_insert_tablet(
+                            req,
+                            &server.tree_schema,
+                            &server.storage,
+                            &server.tree_write_config,
+                        )
+                    },
+                    remote_cmd,
+                )
+                .await?;
+            }
+            Ok(())
         } else {
             let (db_name, tbl_name) =
                 split_qualified_name(req.prefix_path.as_str(), session.database.as_deref())
@@ -5767,6 +6805,62 @@ fn extract_tables_from_query(
         }
     }
     extract_tables_from_set_expr(&q.body, default_db, out);
+}
+
+fn format_tree_literal_sql(lit: &TreeLiteral) -> String {
+    match lit {
+        TreeLiteral::Null => "NULL".to_string(),
+        TreeLiteral::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        TreeLiteral::Int(i) => i.to_string(),
+        TreeLiteral::Float(f) => {
+            if f.is_nan() {
+                "NaN".to_string()
+            } else if f.is_infinite() {
+                if f.is_sign_positive() {
+                    "Infinity".to_string()
+                } else {
+                    "-Infinity".to_string()
+                }
+            } else {
+                f.to_string()
+            }
+        }
+        TreeLiteral::String(s) => format!("'{}'", s.replace('\'', "''")),
+        TreeLiteral::Raw(raw) => raw.clone(),
+    }
+}
+
+fn ts_value_data_type(v: &TsValue) -> TSDataType {
+    match v {
+        TsValue::Boolean(_) => TSDataType::Boolean,
+        TsValue::Int32(_) => TSDataType::Int32,
+        TsValue::Date(_) => TSDataType::Date,
+        TsValue::Int64(_) => TSDataType::Int64,
+        TsValue::Timestamp(_) => TSDataType::Timestamp,
+        TsValue::Float(_) => TSDataType::Float,
+        TsValue::Double(_) => TSDataType::Double,
+        TsValue::Text(_) => TSDataType::Text,
+        TsValue::String(_) => TSDataType::String,
+        TsValue::Blob(_) => TSDataType::Blob,
+    }
+}
+
+fn ts_value_opt_to_json(v: Option<&TsValue>) -> Value {
+    match v {
+        None => Value::Null,
+        Some(TsValue::Boolean(b)) => Value::Bool(*b),
+        Some(TsValue::Int32(i)) | Some(TsValue::Date(i)) => Value::from(*i),
+        Some(TsValue::Int64(i)) | Some(TsValue::Timestamp(i)) => Value::from(*i),
+        Some(TsValue::Float(f)) => serde_json::Number::from_f64(f64::from(*f))
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Some(TsValue::Double(d)) => serde_json::Number::from_f64(*d)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Some(TsValue::Text(b)) | Some(TsValue::String(b)) | Some(TsValue::Blob(b)) => {
+            Value::String(b.to_string_lossy().into_owned())
+        }
+    }
 }
 
 /// Spawns the background DataNode registration + ConfigNode heartbeat + durable `IoTConsensus`

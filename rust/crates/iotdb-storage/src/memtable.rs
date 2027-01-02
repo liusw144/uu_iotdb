@@ -8,7 +8,7 @@
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/memtable/ReadOnlyMemChunk.java#ReadOnlyMemChunk
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/storageengine/dataregion/memtable/AlignedReadOnlyMemChunk.java#AlignedReadOnlyMemChunk
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
 use iotdb_plan_serde::{
@@ -508,10 +508,17 @@ impl MemChunkGroup {
 #[derive(Debug, Clone)]
 pub struct PrimitiveMemTable {
     memtable_id: i64,
+    /// All WAL `memtable_id`s whose entries have been absorbed into this MemTable across
+    /// writes and crash-recovery restarts. Every id in this set must be retired in the WAL
+    /// checkpoint log once no active or immutable MemTable references it.
+    wal_memtable_ids: BTreeSet<i64>,
     database: String,
     data_region_id: String,
     version: i64,
     devices: BTreeMap<DeviceID, MemChunkGroup>,
+    /// v4 Table-model schemas observed during relational writes so flushed TsFiles include
+    /// `table_schema_map` (readable by `DeviceTableModelReader` & Java IoTDB Table `LOAD`).
+    table_schemas: BTreeMap<String, tsfile::metadata::TableSchema>,
     total_points: u64,
     min_time: i64,
     max_time: i64,
@@ -523,12 +530,16 @@ impl PrimitiveMemTable {
         database: impl Into<String>,
         data_region_id: impl Into<String>,
     ) -> Self {
+        let mut wal_memtable_ids = BTreeSet::new();
+        wal_memtable_ids.insert(memtable_id);
         Self {
             memtable_id,
+            wal_memtable_ids,
             database: database.into(),
             data_region_id: data_region_id.into(),
             version: 0,
             devices: BTreeMap::new(),
+            table_schemas: BTreeMap::new(),
             total_points: 0,
             min_time: i64::MAX,
             max_time: i64::MIN,
@@ -537,6 +548,14 @@ impl PrimitiveMemTable {
 
     pub fn memtable_id(&self) -> i64 {
         self.memtable_id
+    }
+
+    pub fn record_wal_memtable_id(&mut self, id: i64) {
+        self.wal_memtable_ids.insert(id);
+    }
+
+    pub fn wal_memtable_ids(&self) -> &BTreeSet<i64> {
+        &self.wal_memtable_ids
     }
 
     pub fn database(&self) -> &str {
@@ -557,6 +576,40 @@ impl PrimitiveMemTable {
 
     pub fn devices(&self) -> &BTreeMap<DeviceID, MemChunkGroup> {
         &self.devices
+    }
+
+    pub fn table_schemas(&self) -> &BTreeMap<String, tsfile::metadata::TableSchema> {
+        &self.table_schemas
+    }
+
+    fn record_table_schema(
+        &mut self,
+        table_name: &str,
+        schemas: &[MeasurementSchema],
+        categories: &[TsTableColumnCategory],
+    ) {
+        use tsfile::enums::ColumnCategory as TsColCat;
+        use tsfile::metadata::TableSchema;
+
+        let key = table_name.to_ascii_lowercase();
+        let entry = self.table_schemas.entry(key.clone()).or_insert_with(|| {
+            TableSchema::new(key, Vec::new(), Vec::new()).expect("valid empty table schema")
+        });
+        for (schema, &cat) in schemas.iter().zip(categories.iter()) {
+            let ts_cat = match cat {
+                TsTableColumnCategory::Tag => TsColCat::Tag,
+                TsTableColumnCategory::Field => TsColCat::Field,
+                TsTableColumnCategory::Attribute | TsTableColumnCategory::Time => continue,
+            };
+            let already = entry.column_schemas.iter().any(|c| {
+                c.measurement_name
+                    .eq_ignore_ascii_case(&schema.measurement_name)
+            });
+            if !already {
+                entry.column_schemas.push(schema.clone());
+                entry.column_categories.push(ts_cat);
+            }
+        }
     }
 
     pub fn device_count(&self) -> usize {
@@ -656,6 +709,7 @@ impl PrimitiveMemTable {
     /// and writes `FIELD` columns into an `AlignedWritableMemChunkGroup`.
     pub fn insert_relational_row(&mut self, node: &RelationalInsertRowNode) -> Result<()> {
         let table_name = node.inner.device_path.to_ascii_lowercase();
+        self.record_table_schema(&table_name, &node.inner.schemas, &node.column_categories);
         let mut segments: Vec<Option<String>> = vec![Some(table_name)];
         let mut field_schemas = Vec::new();
         let mut field_values = Vec::new();
@@ -685,6 +739,7 @@ impl PrimitiveMemTable {
     /// Inserts a table-model `RelationalInsertTabletNode` (may span multiple devices via TAG values).
     pub fn insert_relational_tablet(&mut self, node: &RelationalInsertTabletNode) -> Result<()> {
         let table_name = node.inner.device_path.to_ascii_lowercase();
+        self.record_table_schema(&table_name, &node.inner.schemas, &node.column_categories);
         let mut tag_indices = Vec::new();
         let mut field_indices = Vec::new();
         let mut field_schemas = Vec::new();

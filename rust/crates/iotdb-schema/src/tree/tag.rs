@@ -112,6 +112,12 @@ impl TagLogFile {
                 format!("write tlog: {e}"),
             )
         })?;
+        self.file.sync_data().map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("fsync tlog: {e}"),
+            )
+        })?;
         self.next_offset += self.record_size as i64;
         Ok(offset)
     }
@@ -139,6 +145,12 @@ impl TagLogFile {
             IoTDBError::status(
                 TSStatusCode::InternalServerError,
                 format!("write tlog: {e}"),
+            )
+        })?;
+        self.file.sync_data().map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::InternalServerError,
+                format!("fsync tlog: {e}"),
             )
         })?;
         let end = offset + self.record_size as i64;

@@ -5,8 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
@@ -26,6 +28,14 @@ const IOT_REMOTE_APPLIED_TABLE: TableDefinition<i32, u64> =
     TableDefinition::new("iot_remote_applied");
 
 const IOT_SYNC_BATCH_SIZE: usize = 256;
+/// Default bounded WAL retention window per consensus group before slow/offline peers fall back
+/// to chunked streaming snapshot catch-up (prevents unbounded disk/WAL accumulation).
+pub const DEFAULT_IOT_MAX_WAL_RETAINED: usize = 100_000;
+/// Chunk size for streaming large `IoTConsensus` snapshots (2 MiB).
+pub const IOT_SNAPSHOT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const IOT_INLINE_SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
+
+static IOT_SNAP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// One replicated WAL/write entry in `IoTConsensus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +55,16 @@ pub enum IoTRpcRequest {
         from_node: i32,
         snapshot_index: u64,
         files: BTreeMap<String, Vec<u8>>,
+    },
+    /// Chunked streaming snapshot transfer removing the 64 MiB single-frame JSON limit.
+    SendSnapshotChunk {
+        from_node: i32,
+        snapshot_id: u64,
+        snapshot_index: u64,
+        rel_path: String,
+        offset: u64,
+        data: Vec<u8>,
+        done: bool,
     },
 }
 
@@ -66,11 +86,13 @@ pub trait IoTTransport: Send + Sync {
     fn send(&self, from: i32, to: i32, req: IoTRpcRequest) -> Result<IoTRpcResponse>;
 }
 
+/// Disk-backed `IoTConsensus` WAL store. Keeps ONLY lightweight entry indices in RAM (zero
+/// full-payload heap mirror!) and reads replication batches on demand from `iot_wal.redb`.
 struct IoTLogStore {
     db: Database,
     next_search_index: u64,
     min_retained_index: u64,
-    entries: BTreeMap<u64, Vec<u8>>,
+    retained_indices: BTreeSet<u64>,
 }
 
 struct LoadedIoTState {
@@ -84,7 +106,10 @@ impl IoTLogStore {
         if let Some(p) = path.parent() {
             fs::create_dir_all(p)?;
         }
-        let db = Database::create(path).map_err(redb_err)?;
+        let db = Database::builder()
+            .set_cache_size(4 * 1024 * 1024)
+            .create(path)
+            .map_err(redb_err)?;
         {
             let txn = db.begin_write().map_err(redb_err)?;
             let _ = txn.open_table(IOT_META_TABLE).map_err(redb_err)?;
@@ -94,7 +119,7 @@ impl IoTLogStore {
             txn.commit().map_err(redb_err)?;
         }
 
-        let mut entries = BTreeMap::new();
+        let mut retained_indices = BTreeSet::new();
         let mut peer_sync_index = BTreeMap::new();
         let mut remote_applied_index = HashMap::new();
         let next_search_index;
@@ -114,8 +139,8 @@ impl IoTLogStore {
                 .unwrap_or(1);
             let lt = rtxn.open_table(IOT_LOG_TABLE).map_err(redb_err)?;
             for item in lt.iter().map_err(redb_err)? {
-                let (k, v) = item.map_err(redb_err)?;
-                entries.insert(k.value(), v.value().to_vec());
+                let (k, _v) = item.map_err(redb_err)?;
+                retained_indices.insert(k.value());
             }
             let pst = rtxn.open_table(IOT_PEER_SYNC_TABLE).map_err(redb_err)?;
             for item in pst.iter().map_err(redb_err)? {
@@ -136,27 +161,54 @@ impl IoTLogStore {
                 db,
                 next_search_index,
                 min_retained_index,
-                entries,
+                retained_indices,
             },
             peer_sync_index,
             remote_applied_index,
         })
     }
 
-    fn append(&mut self, payload: Vec<u8>) -> Result<u64> {
+    fn append(&mut self, payload: &[u8]) -> Result<u64> {
         let idx = self.next_search_index;
         self.next_search_index += 1;
         let txn = self.db.begin_write().map_err(redb_err)?;
         {
             let mut lt = txn.open_table(IOT_LOG_TABLE).map_err(redb_err)?;
-            lt.insert(idx, payload.as_slice()).map_err(redb_err)?;
+            lt.insert(idx, payload).map_err(redb_err)?;
             let mut mt = txn.open_table(IOT_META_TABLE).map_err(redb_err)?;
             mt.insert("next_search_index", self.next_search_index)
                 .map_err(redb_err)?;
         }
         txn.commit().map_err(redb_err)?;
-        self.entries.insert(idx, payload);
+        self.retained_indices.insert(idx);
         Ok(idx)
+    }
+
+    /// Removes a single uncommitted WAL entry (used if local state machine rejects a WAL-first write).
+    fn remove_entry(&mut self, idx: u64) -> Result<()> {
+        let txn = self.db.begin_write().map_err(redb_err)?;
+        {
+            let mut lt = txn.open_table(IOT_LOG_TABLE).map_err(redb_err)?;
+            let _ = lt.remove(idx).map_err(redb_err)?;
+        }
+        txn.commit().map_err(redb_err)?;
+        self.retained_indices.remove(&idx);
+        Ok(())
+    }
+
+    /// Reads up to `max_entries` WAL entries starting at `start_index` directly from `iot_wal.redb`.
+    fn read_batch(&self, start_index: u64, max_entries: usize) -> Result<Vec<IoTLogEntry>> {
+        let rtxn = self.db.begin_read().map_err(redb_err)?;
+        let lt = rtxn.open_table(IOT_LOG_TABLE).map_err(redb_err)?;
+        let mut out = Vec::new();
+        for item in lt.range(start_index..).map_err(redb_err)?.take(max_entries) {
+            let (k, v) = item.map_err(redb_err)?;
+            out.push(IoTLogEntry {
+                search_index: k.value(),
+                payload: v.value().to_vec(),
+            });
+        }
+        Ok(out)
     }
 
     fn save_peer_sync(&self, peer_id: i32, ack_index: u64) -> Result<()> {
@@ -205,11 +257,15 @@ impl IoTLogStore {
     }
 
     fn purge_through(&mut self, safe_index: u64) -> Result<usize> {
-        let keys: Vec<u64> = self.entries.range(..=safe_index).map(|(&k, _)| k).collect();
+        let keys: Vec<u64> = self
+            .retained_indices
+            .range(..=safe_index)
+            .copied()
+            .collect();
         if keys.is_empty() {
             return Ok(0);
         }
-        let new_min = safe_index + 1;
+        let new_min = self.min_retained_index.max(safe_index + 1);
         let txn = self.db.begin_write().map_err(redb_err)?;
         {
             let mut lt = txn.open_table(IOT_LOG_TABLE).map_err(redb_err)?;
@@ -221,7 +277,7 @@ impl IoTLogStore {
         }
         txn.commit().map_err(redb_err)?;
         for k in &keys {
-            self.entries.remove(k);
+            self.retained_indices.remove(k);
         }
         self.min_retained_index = new_min;
         Ok(keys.len())
@@ -243,6 +299,7 @@ pub struct IoTConsensusNode {
     storage_dir: PathBuf,
     state_machine: Arc<dyn StateMachine>,
     transport: Arc<dyn IoTTransport>,
+    max_wal_retained_entries: AtomicUsize,
     inner: Mutex<IoTInner>,
 }
 
@@ -281,12 +338,20 @@ impl IoTConsensusNode {
             storage_dir: dir,
             state_machine,
             transport,
+            max_wal_retained_entries: AtomicUsize::new(DEFAULT_IOT_MAX_WAL_RETAINED),
             inner: Mutex::new(IoTInner {
                 log,
                 peer_sync_index,
                 remote_applied_index,
             }),
         })
+    }
+
+    /// Configures the maximum retained WAL entries before evicting old entries and switching
+    /// severely lagging peers to chunked snapshot catch-up.
+    pub fn set_max_wal_retained_entries(&self, max_entries: usize) {
+        self.max_wal_retained_entries
+            .store(max_entries.max(1), Ordering::Relaxed);
     }
 
     /// Registers any newly discovered remote peers without resetting existing peer watermarks.
@@ -305,18 +370,79 @@ impl IoTConsensusNode {
         Ok(())
     }
 
-    /// Applies `req` locally and durably appends it to `iot_wal.redb` without blocking on
-    /// unreachable remote peers. Background replication (or [`Self::sync_all_peers`]) delivers
-    /// the entry to peers and catches up recovering nodes from their persisted `search_index`.
+    /// WAL-first durable local write: persists `req` into `iot_wal.redb` BEFORE applying to
+    /// `state_machine` so a crash mid-write can never commit local state without a WAL record.
+    /// If `state_machine.write` deterministically rejects `req`, rolls back the WAL entry.
     pub fn write_local_only(&self, req: ConsensusRequest) -> Result<(u64, ConsensusResponse)> {
         let mut st = self.inner.lock();
-        let resp = self.state_machine.write(&req)?;
-        let idx = st.log.append(req.0)?;
-        Ok((idx, resp))
+        let idx = st.log.append(&req.0)?;
+        match self.state_machine.write(&req) {
+            Ok(resp) => {
+                let cap = self.max_wal_retained_entries.load(Ordering::Relaxed);
+                if st.log.retained_indices.len() > cap {
+                    let cutoff = st
+                        .log
+                        .next_search_index
+                        .saturating_sub(1)
+                        .saturating_sub(cap as u64);
+                    if cutoff > 0 {
+                        let _ = st.log.purge_through(cutoff);
+                    }
+                }
+                Ok((idx, resp))
+            }
+            Err(e) => {
+                let _ = st.log.remove_entry(idx);
+                Err(e)
+            }
+        }
     }
 
-    /// Write locally (applying to local `StateMachine`, assigning monotonic `search_index`,
-    /// persisting to `iot_wal.redb`), then trigger best-effort replication to remote peers.
+    /// Write locally (WAL-first + `StateMachine`), then synchronously replicate and wait for a
+    /// majority quorum (`1 + acked_peers >= total_replicas / 2 + 1`) to achieve RPO=0 durability.
+    pub fn write_quorum(&self, req: ConsensusRequest) -> Result<ConsensusResponse> {
+        let (idx, resp) = self.write_local_only(req)?;
+        let peers: Vec<i32> = self.inner.lock().peer_sync_index.keys().copied().collect();
+        let total = 1 + peers.len();
+        let quorum = total / 2 + 1;
+        if quorum <= 1 {
+            return Ok(resp);
+        }
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = peers
+                .iter()
+                .map(|&p| scope.spawn(move || self.sync_peer(p)))
+                .collect();
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let acked_peers = {
+            let st = self.inner.lock();
+            peers
+                .iter()
+                .filter(|p| st.peer_sync_index.get(p).copied().unwrap_or(0) >= idx)
+                .count()
+        };
+        if 1 + acked_peers >= quorum {
+            Ok(resp)
+        } else {
+            Err(IoTDBError::status(
+                TSStatusCode::WriteProcessError,
+                format!(
+                    "IoTConsensus quorum write failed for group {}: achieved {}/{} acks (need {quorum}) at search_index {idx}",
+                    self.group_id,
+                    1 + acked_peers,
+                    total
+                ),
+            ))
+        }
+    }
+
+    /// Write locally (WAL-first + local `StateMachine`), then trigger best-effort async-style
+    /// replication to remote peers.
     pub fn write(&self, req: ConsensusRequest) -> Result<ConsensusResponse> {
         let (_, resp) = self.write_local_only(req)?;
         let _ = self.sync_all_peers();
@@ -357,7 +483,7 @@ impl IoTConsensusNode {
 
     /// Number of log entries currently retained in `iot_wal.redb`.
     pub fn retained_log_count(&self) -> usize {
-        self.inner.lock().log.entries.len()
+        self.inner.lock().log.retained_indices.len()
     }
 
     /// Add a new remote peer and transfer a full snapshot + trailing log entries so it catches up.
@@ -420,16 +546,7 @@ impl IoTConsensusNode {
                 if start < st.log.min_retained_index && st.log.next_search_index > 1 {
                     (true, Vec::new(), last_synced)
                 } else {
-                    let batch: Vec<IoTLogEntry> = st
-                        .log
-                        .entries
-                        .range(start..)
-                        .take(IOT_SYNC_BATCH_SIZE)
-                        .map(|(&idx, data)| IoTLogEntry {
-                            search_index: idx,
-                            payload: data.clone(),
-                        })
-                        .collect();
+                    let batch = st.log.read_batch(start, IOT_SYNC_BATCH_SIZE)?;
                     (false, batch, last_synced)
                 }
             };
@@ -487,26 +604,104 @@ impl IoTConsensusNode {
             (st.log.next_search_index.saturating_sub(1), files)
         };
 
-        let resp = self.transport.send(
-            self.node_id,
-            peer_id,
-            IoTRpcRequest::SendSnapshot {
-                from_node: self.node_id,
-                snapshot_index: snap_index,
-                files,
-            },
-        )?;
-        if resp.ok {
-            let mut st = self.inner.lock();
-            let next = st
-                .peer_sync_index
-                .get(&peer_id)
-                .copied()
-                .unwrap_or(0)
-                .max(resp.ack_index);
-            st.peer_sync_index.insert(peer_id, next);
-            st.log.save_peer_sync(peer_id, next)?;
-        }
+        let total_bytes: usize = files.values().map(Vec::len).sum();
+        let final_ack = if total_bytes <= IOT_INLINE_SNAPSHOT_LIMIT {
+            let resp = self.transport.send(
+                self.node_id,
+                peer_id,
+                IoTRpcRequest::SendSnapshot {
+                    from_node: self.node_id,
+                    snapshot_index: snap_index,
+                    files,
+                },
+            )?;
+            if !resp.ok {
+                return Ok(());
+            }
+            resp.ack_index
+        } else {
+            let snapshot_id = IOT_SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let file_vec: Vec<(String, Vec<u8>)> = files.into_iter().collect();
+            let mut last_ack = snap_index;
+            if file_vec.is_empty() {
+                let resp = self.transport.send(
+                    self.node_id,
+                    peer_id,
+                    IoTRpcRequest::SendSnapshotChunk {
+                        from_node: self.node_id,
+                        snapshot_id,
+                        snapshot_index: snap_index,
+                        rel_path: String::new(),
+                        offset: 0,
+                        data: Vec::new(),
+                        done: true,
+                    },
+                )?;
+                if !resp.ok {
+                    return Ok(());
+                }
+                last_ack = resp.ack_index;
+            } else {
+                let nfiles = file_vec.len();
+                for (fi, (rel_path, bytes)) in file_vec.into_iter().enumerate() {
+                    let is_last_file = fi + 1 == nfiles;
+                    if bytes.is_empty() {
+                        let resp = self.transport.send(
+                            self.node_id,
+                            peer_id,
+                            IoTRpcRequest::SendSnapshotChunk {
+                                from_node: self.node_id,
+                                snapshot_id,
+                                snapshot_index: snap_index,
+                                rel_path,
+                                offset: 0,
+                                data: Vec::new(),
+                                done: is_last_file,
+                            },
+                        )?;
+                        if !resp.ok {
+                            return Ok(());
+                        }
+                        last_ack = resp.ack_index;
+                        continue;
+                    }
+                    let mut off = 0usize;
+                    while off < bytes.len() {
+                        let end = (off + IOT_SNAPSHOT_CHUNK_BYTES).min(bytes.len());
+                        let is_final = is_last_file && end == bytes.len();
+                        let resp = self.transport.send(
+                            self.node_id,
+                            peer_id,
+                            IoTRpcRequest::SendSnapshotChunk {
+                                from_node: self.node_id,
+                                snapshot_id,
+                                snapshot_index: snap_index,
+                                rel_path: rel_path.clone(),
+                                offset: off as u64,
+                                data: bytes[off..end].to_vec(),
+                                done: is_final,
+                            },
+                        )?;
+                        if !resp.ok {
+                            return Ok(());
+                        }
+                        last_ack = resp.ack_index;
+                        off = end;
+                    }
+                }
+            }
+            last_ack
+        };
+
+        let mut st = self.inner.lock();
+        let next = st
+            .peer_sync_index
+            .get(&peer_id)
+            .copied()
+            .unwrap_or(0)
+            .max(final_ack);
+        st.peer_sync_index.insert(peer_id, next);
+        st.log.save_peer_sync(peer_id, next)?;
         Ok(())
     }
 
@@ -544,28 +739,114 @@ impl IoTConsensusNode {
                 snapshot_index,
                 files,
             } => {
-                let snap_dir = self.storage_dir.join("iot_recv_snapshot");
-                if snap_dir.exists() {
-                    let _ = fs::remove_dir_all(&snap_dir);
+                let staging_dir = self
+                    .storage_dir
+                    .join(format!("iot_recv_snapshot.staging.{}", std::process::id()));
+                if staging_dir.exists() {
+                    let _ = fs::remove_dir_all(&staging_dir);
                 }
-                fs::create_dir_all(&snap_dir)?;
+                fs::create_dir_all(&staging_dir)?;
                 for (rel_name, data) in files {
                     let safe_rel = sanitize_relative_path(&rel_name)?;
-                    let dst = snap_dir.join(safe_rel);
+                    let dst = staging_dir.join(safe_rel);
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent)?;
                     }
                     fs::write(dst, data)?;
                 }
-                self.state_machine.load_snapshot(&snap_dir)?;
-                st.remote_applied_index.insert(from_node, snapshot_index);
-                st.log.save_remote_applied(from_node, snapshot_index)?;
+                self.install_staged_iot_snapshot_locked(
+                    &mut st,
+                    &staging_dir,
+                    from_node,
+                    snapshot_index,
+                )?;
+                Ok(IoTRpcResponse {
+                    ok: true,
+                    ack_index: snapshot_index,
+                })
+            }
+            IoTRpcRequest::SendSnapshotChunk {
+                from_node,
+                snapshot_id,
+                snapshot_index,
+                rel_path,
+                offset,
+                data,
+                done,
+            } => {
+                let staging_dir = self
+                    .storage_dir
+                    .join(format!("iot_recv_snapshot.chunk.{snapshot_id}"));
+                fs::create_dir_all(&staging_dir)?;
+                if !rel_path.is_empty() {
+                    let safe_rel = sanitize_relative_path(&rel_path)?;
+                    let dst = staging_dir.join(safe_rel);
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let mut f = if offset == 0 {
+                        fs::File::create(&dst)?
+                    } else {
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&dst)?
+                    };
+                    f.write_all(&data)?;
+                    f.sync_data()?;
+                }
+                if done {
+                    self.install_staged_iot_snapshot_locked(
+                        &mut st,
+                        &staging_dir,
+                        from_node,
+                        snapshot_index,
+                    )?;
+                }
                 Ok(IoTRpcResponse {
                     ok: true,
                     ack_index: snapshot_index,
                 })
             }
         }
+    }
+
+    fn install_staged_iot_snapshot_locked(
+        &self,
+        st: &mut IoTInner,
+        staging_dir: &Path,
+        from_node: i32,
+        snapshot_index: u64,
+    ) -> Result<()> {
+        let snap_dir = self.storage_dir.join("iot_recv_snapshot");
+        let backup_dir = self
+            .storage_dir
+            .join(format!("iot_recv_snapshot.old.{}", std::process::id()));
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        if snap_dir.exists() {
+            fs::rename(&snap_dir, &backup_dir)?;
+        }
+        if let Err(e) = fs::rename(staging_dir, &snap_dir) {
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &snap_dir);
+            }
+            return Err(e.into());
+        }
+        if let Err(e) = self.state_machine.load_snapshot(&snap_dir) {
+            let _ = fs::remove_dir_all(&snap_dir);
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &snap_dir);
+            }
+            return Err(e);
+        }
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        st.remote_applied_index.insert(from_node, snapshot_index);
+        st.log.save_remote_applied(from_node, snapshot_index)?;
+        Ok(())
     }
 }
 
@@ -786,8 +1067,33 @@ impl MultiGroupTcpIoTServer {
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.serve_with_security(
+            listener,
+            Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            ),
+            shutdown,
+        )
+        .await
+    }
+
+    /// Serves multi-group IoTConsensus RPCs over TCP or TLS/mTLS with optional shared cluster token
+    /// and bounded concurrent connections.
+    pub async fn serve_with_security(
+        self: Arc<Self>,
+        listener: TcpListener,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
+        use iotdb_common::security::cluster_transport::{
+            accept_cluster_stream, read_authed_frame_len_async,
+        };
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(
+            security.effective_max_connections(),
+        ));
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -796,20 +1102,35 @@ impl MultiGroupTcpIoTServer {
                     }
                 }
                 res = listener.accept() => {
-                    let (mut stream, _) = res?;
-                    let _ = stream.set_nodelay(true);
+                    let (raw_stream, _) = res?;
+                    let _ = raw_stream.set_nodelay(true);
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(raw_stream);
+                        continue;
+                    };
                     let this = Arc::clone(&self);
+                    let sec = Arc::clone(&security);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let io_timeout = std::time::Duration::from_secs(15);
-                        let mut len_buf = [0u8; 4];
-                        if tokio::time::timeout(io_timeout, stream.read_exact(&mut len_buf))
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .is_none()
+                        let mut stream = match tokio::time::timeout(
+                            io_timeout,
+                            accept_cluster_stream(raw_stream, &sec),
+                        )
+                        .await
                         {
-                            return;
-                        }
+                            Ok(Ok(s)) => s,
+                            _ => return,
+                        };
+                        let len_buf = match tokio::time::timeout(
+                            io_timeout,
+                            read_authed_frame_len_async(&mut stream, &sec),
+                        )
+                        .await
+                        {
+                            Ok(Ok(b)) => b,
+                            _ => return,
+                        };
                         let len = u32::from_be_bytes(len_buf) as usize;
                         if len == 0 || len > MAX_IOT_FRAME_BYTES {
                             return;
@@ -853,6 +1174,7 @@ pub struct TcpIoTTransport {
     peers: RwLock<HashMap<i32, SocketAddr>>,
     endpoints: RwLock<HashMap<i32, String>>,
     timeout: std::time::Duration,
+    security: RwLock<Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>>,
 }
 
 impl Default for TcpIoTTransport {
@@ -867,7 +1189,26 @@ impl TcpIoTTransport {
             peers: RwLock::new(HashMap::new()),
             endpoints: RwLock::new(HashMap::new()),
             timeout,
+            security: RwLock::new(Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            )),
         }
+    }
+
+    pub fn with_security(
+        self,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) -> Self {
+        *self.security.write() = security;
+        self
+    }
+
+    pub fn set_security(
+        &self,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) {
+        *self.security.write() = security;
     }
 
     pub fn register_peer(&self, node_id: i32, addr: SocketAddr) {
@@ -922,12 +1263,22 @@ impl TcpIoTTransport {
     }
 
     fn send_encoded_frame(&self, to: i32, payload: &[u8]) -> Result<IoTRpcResponse> {
+        use iotdb_common::security::cluster_transport::wrap_sync_cluster_client;
         use std::io::{Read, Write};
 
-        let mut stream = self.connect_peer(to)?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        let raw_stream = self.connect_peer(to)?;
+        let _ = raw_stream.set_nodelay(true);
+        let _ = raw_stream.set_read_timeout(Some(self.timeout));
+        let _ = raw_stream.set_write_timeout(Some(self.timeout));
+        let ep_label = self
+            .endpoints
+            .read()
+            .get(&to)
+            .cloned()
+            .or_else(|| raw_stream.peer_addr().ok().map(|a| a.to_string()))
+            .unwrap_or_else(|| "localhost".to_string());
+        let sec = self.security.read().clone();
+        let mut stream = wrap_sync_cluster_client(raw_stream, &ep_label, &sec)?;
 
         stream
             .write_all(&(payload.len() as u32).to_be_bytes())

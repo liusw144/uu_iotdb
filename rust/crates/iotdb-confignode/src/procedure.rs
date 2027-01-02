@@ -133,7 +133,10 @@ impl ProcedureExecutor {
         if let Some(p) = path.parent() {
             fs::create_dir_all(p)?;
         }
-        let db = Database::create(path).map_err(redb_err)?;
+        let db = Database::builder()
+            .set_cache_size(4 * 1024 * 1024)
+            .create(path)
+            .map_err(redb_err)?;
         {
             let txn = db.begin_write().map_err(redb_err)?;
             let _ = txn.open_table(PROC_TABLE).map_err(redb_err)?;

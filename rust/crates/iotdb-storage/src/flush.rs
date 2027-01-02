@@ -202,6 +202,10 @@ impl MemTableFlushTask {
             chunks_flushed: 0,
         };
 
+        for schema in memtable.table_schemas().values() {
+            writer.add_table_schema(schema.clone());
+        }
+
         for (device_id, group) in memtable.devices() {
             match group {
                 MemChunkGroup::NonAligned(g) => {
@@ -360,16 +364,12 @@ impl TsFileProcessor {
     pub fn close(mut self, compression_ratio: Option<&CompressionRatio>) -> Result<TsFileResource> {
         if !self.closed {
             let _ = self.flush_active_memtable()?;
-            let tsfile_bytes = self.writer.end_file()?;
+            let tsfile_size = self.writer.end_file_to_disk()?;
             self.resource.status = TsFileResourceStatus::Normal;
             self.resource.serialize_to_file()?;
 
             if let Some(cr) = compression_ratio {
-                cr.update_ratio(
-                    self.flushed_mem_size,
-                    tsfile_bytes.len() as u64,
-                    &self.data_region_id,
-                )?;
+                cr.update_ratio(self.flushed_mem_size, tsfile_size, &self.data_region_id)?;
             }
             self.closed = true;
         }

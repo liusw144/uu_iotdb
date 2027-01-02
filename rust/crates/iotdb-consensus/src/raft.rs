@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,13 @@ use crate::types::{ConsensusGroupId, ConsensusRequest, ConsensusResponse};
 
 const RAFT_META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("raft_meta");
 const RAFT_LOG_TABLE: TableDefinition<u64, &str> = TableDefinition::new("raft_log");
+
+/// Chunk size for streaming large Raft snapshots (avoids 64 MiB single-frame JSON cap).
+pub const RAFT_SNAPSHOT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Snapshots exceeding this threshold automatically switch to chunked streaming transfer.
+const RAFT_INLINE_SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
+
+static RAFT_SNAP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Raft node role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +75,12 @@ pub enum RaftRpcRequest {
         candidate_id: i32,
         last_log_index: u64,
         last_log_term: u64,
+        /// When `true`, performs Raft Pre-Vote without advancing `current_term` or mutating `voted_for`.
+        #[serde(default)]
+        pre_vote: bool,
+        /// Optional minimum leader-contact silence (ms) required before granting a Pre-Vote.
+        #[serde(default)]
+        leader_lease_ms: u64,
     },
     AppendEntries {
         term: u64,
@@ -84,6 +99,19 @@ pub enum RaftRpcRequest {
         /// Relative filename -> bytes inside snapshot directory.
         files: BTreeMap<String, Vec<u8>>,
     },
+    /// Chunked streaming snapshot RPC removing the 64 MiB single-JSON-frame ceiling.
+    InstallSnapshotChunk {
+        term: u64,
+        leader_id: i32,
+        snapshot_id: u64,
+        last_included_index: u64,
+        last_included_term: u64,
+        members: BTreeSet<i32>,
+        rel_path: String,
+        offset: u64,
+        data: Vec<u8>,
+        done: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +124,12 @@ pub enum RaftRpcResponse {
         term: u64,
         success: bool,
         match_index: u64,
+        /// Fast-backtracking hint: conflicting entry term at `prev_log_index` (if present).
+        #[serde(default)]
+        conflict_term: Option<u64>,
+        /// Fast-backtracking hint: first index of `conflict_term` (or `last_log_index + 1`).
+        #[serde(default)]
+        conflict_index: Option<u64>,
     },
     SnapshotReply {
         term: u64,
@@ -120,7 +154,10 @@ impl RaftLogStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let db = Database::create(path).map_err(redb_err)?;
+        let db = Database::builder()
+            .set_cache_size(8 * 1024 * 1024)
+            .create(path)
+            .map_err(redb_err)?;
         {
             let txn = db.begin_write().map_err(redb_err)?;
             let _ = txn.open_table(RAFT_META_TABLE).map_err(redb_err)?;
@@ -355,8 +392,215 @@ impl RaftNode {
         self.inner.lock().last_applied
     }
 
+    /// Number of uncompacted log entries currently stored in `raft.redb`.
+    pub fn log_len(&self) -> usize {
+        self.inner.lock().store.entries.len()
+    }
+
     pub fn members(&self) -> BTreeSet<i32> {
         self.inner.lock().store.meta.members.clone()
+    }
+
+    /// Executes a linearizable ReadIndex quorum confirmation round on the Leader.
+    ///
+    /// Sends a lightweight heartbeat `AppendEntries` to all peers in parallel and returns
+    /// `Ok(commit_index)` as soon as a majority of members confirm the current term (preventing
+    /// stale reads from a network-partitioned Leader without blocking on minority dead peers).
+    pub fn confirm_leadership(&self) -> Result<u64> {
+        let (is_leader, term, commit_idx, peer_reqs, quorum) = {
+            let st = self.inner.lock();
+            if st.role != RaftRole::Leader {
+                return Err(IoTDBError::status(
+                    TSStatusCode::RedirectionRecommend,
+                    format!("node {} is not Raft leader", self.node_id),
+                ));
+            }
+            let member_count = st.store.meta.members.len();
+            if member_count <= 1 {
+                return Ok(st.commit_index);
+            }
+            let term = st.store.meta.current_term;
+            let commit_idx = st.commit_index;
+            let quorum = member_count / 2 + 1;
+            let mut peer_reqs = Vec::new();
+            for &peer in &st.store.meta.members {
+                if peer == self.node_id {
+                    continue;
+                }
+                let next_idx = st
+                    .next_index
+                    .get(&peer)
+                    .copied()
+                    .unwrap_or_else(|| st.store.last_log_index() + 1);
+                let prev_log_index = next_idx.saturating_sub(1);
+                let prev_log_term = if prev_log_index == 0 {
+                    0
+                } else {
+                    st.store.term_at(prev_log_index).unwrap_or(0)
+                };
+                peer_reqs.push((
+                    peer,
+                    RaftRpcRequest::AppendEntries {
+                        term,
+                        leader_id: self.node_id,
+                        prev_log_index,
+                        prev_log_term,
+                        entries: Vec::new(),
+                        leader_commit: commit_idx,
+                    },
+                ));
+            }
+            (true, term, commit_idx, peer_reqs, quorum)
+        };
+        if !is_leader {
+            return Err(IoTDBError::status(
+                TSStatusCode::RedirectionRecommend,
+                format!("node {} is not Raft leader", self.node_id),
+            ));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let total_peers = peer_reqs.len();
+        for (peer, req) in peer_reqs {
+            let transport = Arc::clone(&self.transport);
+            let from = self.node_id;
+            let tx = tx.clone();
+            let _ = std::thread::spawn(move || {
+                let res = transport.send(from, peer, req);
+                let _ = tx.send(res);
+            });
+        }
+        drop(tx);
+
+        let mut acks = 1usize; // self
+        for _ in 0..total_peers {
+            let Ok(res) = rx.recv() else {
+                break;
+            };
+            if let Ok(RaftRpcResponse::AppendReply {
+                term: reply_term, ..
+            }) = res
+            {
+                if reply_term > term {
+                    let mut st = self.inner.lock();
+                    if reply_term > st.store.meta.current_term {
+                        st.store.meta.current_term = reply_term;
+                        st.store.meta.voted_for = None;
+                        st.role = RaftRole::Follower;
+                        st.leader_id = None;
+                        let _ = st.store.save_meta();
+                    }
+                    return Err(IoTDBError::status(
+                        TSStatusCode::RedirectionRecommend,
+                        format!(
+                            "node {} stepped down to higher term {reply_term}",
+                            self.node_id
+                        ),
+                    ));
+                }
+                if reply_term == term {
+                    acks += 1;
+                    if acks >= quorum {
+                        let mut st = self.inner.lock();
+                        if st.role == RaftRole::Leader && st.store.meta.current_term == term {
+                            st.last_quorum_ack = Instant::now();
+                            return Ok(st.commit_index.max(commit_idx));
+                        }
+                        return Err(IoTDBError::status(
+                            TSStatusCode::RedirectionRecommend,
+                            format!("node {} is no longer Raft leader", self.node_id),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(IoTDBError::status(
+            TSStatusCode::RedirectionRecommend,
+            format!(
+                "node {} could not confirm Raft leader quorum for linearizable read ({acks}/{quorum})",
+                self.node_id
+            ),
+        ))
+    }
+
+    /// Runs a Raft Pre-Vote probe without incrementing local `current_term` or mutating `voted_for`.
+    /// Prevents a partitioned node from disrupting a healthy cluster by inflating term numbers.
+    pub fn pre_vote(&self, leader_lease: Duration) -> Result<bool> {
+        let (next_term, last_idx, last_term, peers, quorum) = {
+            let st = self.inner.lock();
+            if !st.store.meta.members.contains(&self.node_id) {
+                return Ok(false);
+            }
+            let next_term = st.store.meta.current_term + 1;
+            let last_idx = st.store.last_log_index();
+            let last_term = st.store.last_log_term();
+            let peers: Vec<i32> = st
+                .store
+                .meta
+                .members
+                .iter()
+                .copied()
+                .filter(|&p| p != self.node_id)
+                .collect();
+            let quorum = st.store.meta.members.len() / 2 + 1;
+            (next_term, last_idx, last_term, peers, quorum)
+        };
+        if quorum <= 1 {
+            return Ok(true);
+        }
+        let lease_ms = leader_lease.as_millis() as u64;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let total_peers = peers.len();
+        for peer in peers {
+            let transport = Arc::clone(&self.transport);
+            let from = self.node_id;
+            let tx = tx.clone();
+            let req = RaftRpcRequest::RequestVote {
+                term: next_term,
+                candidate_id: from,
+                last_log_index: last_idx,
+                last_log_term: last_term,
+                pre_vote: true,
+                leader_lease_ms: lease_ms,
+            };
+            let _ = std::thread::spawn(move || {
+                let res = transport.send(from, peer, req);
+                let _ = tx.send(res);
+            });
+        }
+        drop(tx);
+
+        let mut votes = 1usize;
+        for _ in 0..total_peers {
+            let Ok(res) = rx.recv() else {
+                break;
+            };
+            if let Ok(RaftRpcResponse::VoteReply {
+                term: reply_term,
+                vote_granted,
+            }) = res
+            {
+                if reply_term > next_term {
+                    return Ok(false);
+                }
+                if vote_granted {
+                    votes += 1;
+                    if votes >= quorum {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(votes >= quorum)
+    }
+
+    /// Runs Pre-Vote first and only increments `current_term` / starts a real election if a
+    /// majority of peers would grant their vote.
+    pub fn campaign_with_pre_vote(&self, leader_lease: Duration) -> Result<bool> {
+        if !self.pre_vote(leader_lease)? {
+            return Ok(false);
+        }
+        self.campaign()
     }
 
     /// Initiate a Raft election from this node. Returns `true` if elected Leader.
@@ -388,30 +632,53 @@ impl RaftNode {
         };
 
         let mut votes = 1usize; // self-vote
-        for peer in peers {
-            let req = RaftRpcRequest::RequestVote {
-                term,
-                candidate_id: self.node_id,
-                last_log_index: last_idx,
-                last_log_term: last_term,
-            };
-            if let Ok(RaftRpcResponse::VoteReply {
-                term: reply_term,
-                vote_granted,
-            }) = self.transport.send(self.node_id, peer, req)
-            {
-                if reply_term > term {
-                    let mut st = self.inner.lock();
-                    if reply_term > st.store.meta.current_term {
-                        st.store.meta.current_term = reply_term;
-                        st.store.meta.voted_for = None;
-                        let _ = st.store.save_meta();
-                        st.role = RaftRole::Follower;
+        if votes < quorum {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let total_peers = peers.len();
+            for peer in peers {
+                let transport = Arc::clone(&self.transport);
+                let from = self.node_id;
+                let tx = tx.clone();
+                let req = RaftRpcRequest::RequestVote {
+                    term,
+                    candidate_id: from,
+                    last_log_index: last_idx,
+                    last_log_term: last_term,
+                    pre_vote: false,
+                    leader_lease_ms: 0,
+                };
+                let _ = std::thread::spawn(move || {
+                    let res = transport.send(from, peer, req);
+                    let _ = tx.send(res);
+                });
+            }
+            drop(tx);
+
+            for _ in 0..total_peers {
+                let Ok(res) = rx.recv() else {
+                    break;
+                };
+                if let Ok(RaftRpcResponse::VoteReply {
+                    term: reply_term,
+                    vote_granted,
+                }) = res
+                {
+                    if reply_term > term {
+                        let mut st = self.inner.lock();
+                        if reply_term > st.store.meta.current_term {
+                            st.store.meta.current_term = reply_term;
+                            st.store.meta.voted_for = None;
+                            let _ = st.store.save_meta();
+                            st.role = RaftRole::Follower;
+                        }
+                        return Ok(false);
                     }
-                    return Ok(false);
-                }
-                if vote_granted {
-                    votes += 1;
+                    if vote_granted {
+                        votes += 1;
+                        if votes >= quorum {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -561,7 +828,8 @@ impl RaftNode {
         self.state_machine.read(req)
     }
 
-    /// Handle an incoming Raft RPC (`RequestVote`, `AppendEntries`, or `InstallSnapshot`).
+    /// Handle an incoming Raft RPC (`RequestVote`, `AppendEntries`, `InstallSnapshot`,
+    /// or chunked `InstallSnapshotChunk`).
     pub fn handle_rpc(&self, req: RaftRpcRequest) -> Result<RaftRpcResponse> {
         let mut st = self.inner.lock();
         match req {
@@ -570,7 +838,36 @@ impl RaftNode {
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                pre_vote,
+                leader_lease_ms,
             } => {
+                if pre_vote {
+                    // Pre-Vote MUST NOT mutate `current_term`, `voted_for`, or `role`.
+                    if term < st.store.meta.current_term {
+                        return Ok(RaftRpcResponse::VoteReply {
+                            term: st.store.meta.current_term,
+                            vote_granted: false,
+                        });
+                    }
+                    if leader_lease_ms > 0
+                        && (st.role == RaftRole::Leader || st.leader_id.is_some())
+                        && (st.last_leader_contact.elapsed().as_millis() as u64) < leader_lease_ms
+                    {
+                        return Ok(RaftRpcResponse::VoteReply {
+                            term: st.store.meta.current_term,
+                            vote_granted: false,
+                        });
+                    }
+                    let my_last_term = st.store.last_log_term();
+                    let my_last_idx = st.store.last_log_index();
+                    let up_to_date = last_log_term > my_last_term
+                        || (last_log_term == my_last_term && last_log_index >= my_last_idx);
+                    return Ok(RaftRpcResponse::VoteReply {
+                        term: st.store.meta.current_term,
+                        vote_granted: up_to_date,
+                    });
+                }
+
                 if term < st.store.meta.current_term {
                     return Ok(RaftRpcResponse::VoteReply {
                         term: st.store.meta.current_term,
@@ -613,58 +910,100 @@ impl RaftNode {
                         term: st.store.meta.current_term,
                         success: false,
                         match_index: 0,
+                        conflict_term: None,
+                        conflict_index: None,
                     });
                 }
-                if term > st.store.meta.current_term || st.role != RaftRole::Follower {
+                // Raft Election Safety invariant: ONLY clear `voted_for` when advancing to a
+                // strictly higher term (`term > current_term`); NEVER clear `voted_for` on a
+                // same-term AppendEntries, otherwise this node could vote twice in the same term!
+                if term > st.store.meta.current_term {
                     st.store.meta.current_term = term;
                     st.store.meta.voted_for = None;
                     st.role = RaftRole::Follower;
                     st.store.save_meta()?;
+                } else if st.role != RaftRole::Follower {
+                    st.role = RaftRole::Follower;
                 }
                 st.leader_id = Some(leader_id);
                 st.last_leader_contact = Instant::now();
 
-                // Check prev_log consistency.
-                if prev_log_index > 0 {
-                    if prev_log_index < st.store.meta.snapshot_index {
-                        return Ok(RaftRpcResponse::AppendReply {
-                            term: st.store.meta.current_term,
-                            success: true,
-                            match_index: st.store.last_log_index(),
-                        });
-                    }
+                let last_new_index = prev_log_index.saturating_add(entries.len() as u64);
+
+                // Check prev_log consistency (properly handling compacted snapshot prefixes).
+                if prev_log_index > 0 && prev_log_index >= st.store.meta.snapshot_index {
                     if st.store.term_at(prev_log_index) != Some(prev_log_term) {
+                        let last_idx = st.store.last_log_index();
+                        let (conflict_term, conflict_index) = if prev_log_index > last_idx {
+                            (None, Some(last_idx + 1))
+                        } else if let Some(ct) = st.store.term_at(prev_log_index) {
+                            let mut first_idx = prev_log_index;
+                            while first_idx > st.store.meta.snapshot_index + 1
+                                && st.store.term_at(first_idx - 1) == Some(ct)
+                            {
+                                first_idx -= 1;
+                            }
+                            (Some(ct), Some(first_idx))
+                        } else {
+                            (None, Some(st.store.meta.snapshot_index + 1))
+                        };
                         return Ok(RaftRpcResponse::AppendReply {
                             term: st.store.meta.current_term,
                             success: false,
                             match_index: st.store.meta.snapshot_index,
+                            conflict_term,
+                            conflict_index,
                         });
+                    }
+                } else if prev_log_index < st.store.meta.snapshot_index {
+                    // Skip prefix already covered by our snapshot; validate boundary entry if present.
+                    if let Some(boundary) = entries
+                        .iter()
+                        .find(|e| e.index == st.store.meta.snapshot_index)
+                    {
+                        if boundary.term != st.store.meta.snapshot_term {
+                            return Ok(RaftRpcResponse::AppendReply {
+                                term: st.store.meta.current_term,
+                                success: false,
+                                match_index: st.store.meta.snapshot_index,
+                                conflict_term: None,
+                                conflict_index: Some(st.store.meta.snapshot_index + 1),
+                            });
+                        }
                     }
                 }
 
-                // Append / overwrite conflicting entries.
+                // Append / overwrite conflicting entries strictly past `snapshot_index`.
                 let mut to_append = Vec::new();
                 for entry in entries {
+                    if entry.index <= st.store.meta.snapshot_index {
+                        continue;
+                    }
                     if let Some(existing_term) = st.store.term_at(entry.index) {
                         if existing_term != entry.term {
                             st.store.truncate_from(entry.index)?;
                             to_append.push(entry);
                         }
-                    } else if entry.index > st.store.meta.snapshot_index {
+                    } else {
                         to_append.push(entry);
                     }
                 }
                 st.store.append_entries(&to_append)?;
 
-                let last_idx = st.store.last_log_index();
+                // Raft §5.3 Rule 5: commit_index = min(leader_commit, index of last new entry).
+                // Never use `last_log_index()` blindly because unverified trailing entries from
+                // prior terms might exist past `last_new_index`.
+                let verified_match = last_new_index.max(st.store.meta.snapshot_index);
                 if leader_commit > st.commit_index {
-                    st.commit_index = leader_commit.min(last_idx);
+                    st.commit_index = leader_commit.min(verified_match);
                     self.apply_committed_locked(&mut st)?;
                 }
                 Ok(RaftRpcResponse::AppendReply {
                     term: st.store.meta.current_term,
                     success: true,
-                    match_index: last_idx,
+                    match_index: verified_match,
+                    conflict_term: None,
+                    conflict_index: None,
                 })
             }
             RaftRpcRequest::InstallSnapshot {
@@ -675,46 +1014,189 @@ impl RaftNode {
                 members,
                 files,
             } => {
+                // Validate every snapshot path BEFORE mutating term/role so malformed/malicious
+                // RPCs cannot bump local term or disrupt leadership.
+                let mut validated_files = Vec::with_capacity(files.len());
+                for (rel, data) in files {
+                    let safe_rel = sanitize_snapshot_rel_path(&rel)?;
+                    validated_files.push((safe_rel, data));
+                }
                 if term < st.store.meta.current_term {
                     return Ok(RaftRpcResponse::SnapshotReply {
                         term: st.store.meta.current_term,
                         success: false,
                     });
                 }
-                if term > st.store.meta.current_term {
+                let term_advanced = term > st.store.meta.current_term;
+                if term_advanced {
                     st.store.meta.current_term = term;
                     st.store.meta.voted_for = None;
                 }
                 st.role = RaftRole::Follower;
                 st.leader_id = Some(leader_id);
                 st.last_leader_contact = Instant::now();
+                if term_advanced {
+                    st.store.save_meta()?;
+                }
 
                 if last_included_index > st.last_applied {
-                    let snap_dir = self.storage_dir.join("snapshot");
-                    if snap_dir.exists() {
-                        let _ = fs::remove_dir_all(&snap_dir);
+                    let staging_dir = self
+                        .storage_dir
+                        .join(format!("snapshot.staging.{}", std::process::id()));
+                    if staging_dir.exists() {
+                        let _ = fs::remove_dir_all(&staging_dir);
                     }
-                    fs::create_dir_all(&snap_dir)?;
-                    for (rel, data) in files {
-                        let target = snap_dir.join(rel);
+                    fs::create_dir_all(&staging_dir)?;
+                    for (safe_rel, data) in validated_files {
+                        let target = staging_dir.join(safe_rel);
                         if let Some(p) = target.parent() {
                             fs::create_dir_all(p)?;
                         }
-                        fs::write(target, data)?;
+                        fs::write(&target, data)?;
                     }
-                    self.state_machine.load_snapshot(&snap_dir)?;
-                    st.store.meta.members = members;
-                    st.store
-                        .compact_through(last_included_index, last_included_term)?;
-                    st.commit_index = st.commit_index.max(last_included_index);
-                    st.last_applied = last_included_index;
+                    self.commit_staged_snapshot_locked(
+                        &mut st,
+                        &staging_dir,
+                        last_included_index,
+                        last_included_term,
+                        members,
+                    )?;
                 }
                 Ok(RaftRpcResponse::SnapshotReply {
                     term: st.store.meta.current_term,
                     success: true,
                 })
             }
+            RaftRpcRequest::InstallSnapshotChunk {
+                term,
+                leader_id,
+                snapshot_id,
+                last_included_index,
+                last_included_term,
+                members,
+                rel_path,
+                offset,
+                data,
+                done,
+            } => {
+                let safe_rel_opt = if rel_path.is_empty() {
+                    None
+                } else {
+                    Some(sanitize_snapshot_rel_path(&rel_path)?)
+                };
+                if term < st.store.meta.current_term {
+                    return Ok(RaftRpcResponse::SnapshotReply {
+                        term: st.store.meta.current_term,
+                        success: false,
+                    });
+                }
+                let term_advanced = term > st.store.meta.current_term;
+                if term_advanced {
+                    st.store.meta.current_term = term;
+                    st.store.meta.voted_for = None;
+                }
+                st.role = RaftRole::Follower;
+                st.leader_id = Some(leader_id);
+                st.last_leader_contact = Instant::now();
+                if term_advanced {
+                    st.store.save_meta()?;
+                }
+
+                if last_included_index <= st.last_applied {
+                    return Ok(RaftRpcResponse::SnapshotReply {
+                        term: st.store.meta.current_term,
+                        success: true,
+                    });
+                }
+
+                let staging_dir = self
+                    .storage_dir
+                    .join(format!("snapshot.chunk.{snapshot_id}"));
+                fs::create_dir_all(&staging_dir)?;
+                if let Some(safe_rel) = safe_rel_opt {
+                    let target = staging_dir.join(safe_rel);
+                    if let Some(p) = target.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    let mut f = if offset == 0 {
+                        fs::File::create(&target)?
+                    } else {
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&target)?
+                    };
+                    f.write_all(&data)?;
+                    f.sync_data()?;
+                }
+
+                if done {
+                    self.commit_staged_snapshot_locked(
+                        &mut st,
+                        &staging_dir,
+                        last_included_index,
+                        last_included_term,
+                        members,
+                    )?;
+                }
+
+                Ok(RaftRpcResponse::SnapshotReply {
+                    term: st.store.meta.current_term,
+                    success: true,
+                })
+            }
         }
+    }
+
+    fn commit_staged_snapshot_locked(
+        &self,
+        st: &mut RaftInner,
+        staging_dir: &Path,
+        last_included_index: u64,
+        last_included_term: u64,
+        members: BTreeSet<i32>,
+    ) -> Result<()> {
+        let snap_dir = self.storage_dir.join("snapshot");
+        let backup_dir = self
+            .storage_dir
+            .join(format!("snapshot.old.{}", std::process::id()));
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        if snap_dir.exists() {
+            fs::rename(&snap_dir, &backup_dir)?;
+        }
+        if let Err(e) = fs::rename(staging_dir, &snap_dir) {
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &snap_dir);
+            }
+            return Err(e.into());
+        }
+        if let Err(e) = self.state_machine.load_snapshot(&snap_dir) {
+            let _ = fs::remove_dir_all(&snap_dir);
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &snap_dir);
+            }
+            return Err(e);
+        }
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+
+        // Raft §7 Rule 6: if existing log entry at `last_included_index` does NOT have matching
+        // `last_included_term`, discard the entire conflicting suffix past `last_included_index`!
+        let retains_suffix = st.store.term_at(last_included_index) == Some(last_included_term);
+        if !retains_suffix {
+            st.store.truncate_from(last_included_index + 1)?;
+        }
+        st.store.meta.members = members;
+        st.store
+            .compact_through(last_included_index, last_included_term)?;
+        st.commit_index = st.commit_index.max(last_included_index);
+        st.last_applied = last_included_index;
+        st.store.meta.commit_index = st.commit_index;
+        st.store.save_meta()?;
+        Ok(())
     }
 
     fn propose_payload(&self, payload: RaftLogPayload) -> Result<ConsensusResponse> {
@@ -755,22 +1237,31 @@ impl RaftNode {
     }
 
     fn replicate_to_peer(&self, peer: i32) -> Result<bool> {
-        for _ in 0..8 {
-            let rpc = {
+        for _ in 0..16 {
+            enum PeerStep {
+                Append(RaftRpcRequest),
+                Snapshot {
+                    term: u64,
+                    snap_idx: u64,
+                    snap_term: u64,
+                    members: BTreeSet<i32>,
+                    files: BTreeMap<String, Vec<u8>>,
+                },
+            }
+
+            let step = {
                 let st = self.inner.lock();
                 if st.role != RaftRole::Leader {
                     return Ok(false);
                 }
                 let next_idx = *st.next_index.get(&peer).unwrap_or(&1);
                 if next_idx <= st.store.meta.snapshot_index {
-                    // Follower is behind our compacted snapshot -> send InstallSnapshot
                     let snap_dir = self.storage_dir.join("snapshot");
                     let files = collect_dir_files(&snap_dir)?;
-                    RaftRpcRequest::InstallSnapshot {
+                    PeerStep::Snapshot {
                         term: st.store.meta.current_term,
-                        leader_id: self.node_id,
-                        last_included_index: st.store.meta.snapshot_index,
-                        last_included_term: st.store.meta.snapshot_term,
+                        snap_idx: st.store.meta.snapshot_index,
+                        snap_term: st.store.meta.snapshot_term,
                         members: st.store.meta.members.clone(),
                         files,
                     }
@@ -783,67 +1274,230 @@ impl RaftNode {
                         .range(next_idx..)
                         .map(|(_, e)| e.clone())
                         .collect();
-                    RaftRpcRequest::AppendEntries {
+                    PeerStep::Append(RaftRpcRequest::AppendEntries {
                         term: st.store.meta.current_term,
                         leader_id: self.node_id,
                         prev_log_index: prev_idx,
                         prev_log_term: prev_term,
                         entries,
                         leader_commit: st.commit_index,
-                    }
+                    })
                 }
             };
 
-            let Ok(resp) = self.transport.send(self.node_id, peer, rpc) else {
-                return Ok(false);
-            };
-            let mut st = self.inner.lock();
-            match resp {
-                RaftRpcResponse::AppendReply {
+            match step {
+                PeerStep::Snapshot {
                     term,
-                    success,
-                    match_index,
+                    snap_idx,
+                    snap_term,
+                    members,
+                    files,
                 } => {
-                    if term > st.store.meta.current_term {
-                        st.store.meta.current_term = term;
-                        st.store.meta.voted_for = None;
-                        st.role = RaftRole::Follower;
-                        st.leader_id = None;
-                        st.store.save_meta()?;
+                    let total_bytes: usize = files.values().map(Vec::len).sum();
+                    if total_bytes <= RAFT_INLINE_SNAPSHOT_LIMIT {
+                        let Ok(resp) = self.transport.send(
+                            self.node_id,
+                            peer,
+                            RaftRpcRequest::InstallSnapshot {
+                                term,
+                                leader_id: self.node_id,
+                                last_included_index: snap_idx,
+                                last_included_term: snap_term,
+                                members,
+                                files,
+                            },
+                        ) else {
+                            return Ok(false);
+                        };
+                        let mut st = self.inner.lock();
+                        if let RaftRpcResponse::SnapshotReply {
+                            term: rterm,
+                            success,
+                        } = resp
+                        {
+                            if rterm > st.store.meta.current_term {
+                                st.store.meta.current_term = rterm;
+                                st.store.meta.voted_for = None;
+                                st.role = RaftRole::Follower;
+                                st.leader_id = None;
+                                st.store.save_meta()?;
+                                return Ok(false);
+                            }
+                            if success {
+                                st.match_index.insert(peer, snap_idx);
+                                st.next_index.insert(peer, snap_idx + 1);
+                                return Ok(true);
+                            }
+                        }
+                        return Ok(false);
+                    } else {
+                        // Chunked streaming snapshot transfer (no 64 MiB single-frame limit).
+                        let snapshot_id = RAFT_SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let file_vec: Vec<(String, Vec<u8>)> = files.into_iter().collect();
+                        if file_vec.is_empty() {
+                            let Ok(resp) = self.transport.send(
+                                self.node_id,
+                                peer,
+                                RaftRpcRequest::InstallSnapshotChunk {
+                                    term,
+                                    leader_id: self.node_id,
+                                    snapshot_id,
+                                    last_included_index: snap_idx,
+                                    last_included_term: snap_term,
+                                    members,
+                                    rel_path: String::new(),
+                                    offset: 0,
+                                    data: Vec::new(),
+                                    done: true,
+                                },
+                            ) else {
+                                return Ok(false);
+                            };
+                            if !matches!(resp, RaftRpcResponse::SnapshotReply { success: true, .. })
+                            {
+                                return Ok(false);
+                            }
+                        } else {
+                            let file_count = file_vec.len();
+                            for (fi, (rel_path, bytes)) in file_vec.into_iter().enumerate() {
+                                let is_last_file = fi + 1 == file_count;
+                                if bytes.is_empty() {
+                                    let Ok(resp) = self.transport.send(
+                                        self.node_id,
+                                        peer,
+                                        RaftRpcRequest::InstallSnapshotChunk {
+                                            term,
+                                            leader_id: self.node_id,
+                                            snapshot_id,
+                                            last_included_index: snap_idx,
+                                            last_included_term: snap_term,
+                                            members: members.clone(),
+                                            rel_path,
+                                            offset: 0,
+                                            data: Vec::new(),
+                                            done: is_last_file,
+                                        },
+                                    ) else {
+                                        return Ok(false);
+                                    };
+                                    if !self.handle_snapshot_chunk_reply(resp)? {
+                                        return Ok(false);
+                                    }
+                                    continue;
+                                }
+                                let mut off = 0usize;
+                                while off < bytes.len() {
+                                    let end = (off + RAFT_SNAPSHOT_CHUNK_BYTES).min(bytes.len());
+                                    let is_final = is_last_file && end == bytes.len();
+                                    let Ok(resp) = self.transport.send(
+                                        self.node_id,
+                                        peer,
+                                        RaftRpcRequest::InstallSnapshotChunk {
+                                            term,
+                                            leader_id: self.node_id,
+                                            snapshot_id,
+                                            last_included_index: snap_idx,
+                                            last_included_term: snap_term,
+                                            members: if is_final {
+                                                members.clone()
+                                            } else {
+                                                BTreeSet::new()
+                                            },
+                                            rel_path: rel_path.clone(),
+                                            offset: off as u64,
+                                            data: bytes[off..end].to_vec(),
+                                            done: is_final,
+                                        },
+                                    ) else {
+                                        return Ok(false);
+                                    };
+                                    if !self.handle_snapshot_chunk_reply(resp)? {
+                                        return Ok(false);
+                                    }
+                                    off = end;
+                                }
+                            }
+                        }
+                        let mut st = self.inner.lock();
+                        if st.role == RaftRole::Leader {
+                            st.match_index.insert(peer, snap_idx);
+                            st.next_index.insert(peer, snap_idx + 1);
+                            return Ok(true);
+                        }
                         return Ok(false);
                     }
-                    if success {
-                        st.match_index.insert(peer, match_index);
-                        st.next_index.insert(peer, match_index + 1);
-                        return Ok(true);
-                    } else {
-                        let cur = *st.next_index.get(&peer).unwrap_or(&1);
-                        let new_next = cur.saturating_sub(1).max(match_index);
-                        st.next_index.insert(peer, new_next);
-                    }
                 }
-                RaftRpcResponse::SnapshotReply { term, success } => {
-                    if term > st.store.meta.current_term {
-                        st.store.meta.current_term = term;
-                        st.store.meta.voted_for = None;
-                        st.role = RaftRole::Follower;
-                        st.leader_id = None;
-                        st.store.save_meta()?;
+                PeerStep::Append(rpc) => {
+                    let Ok(resp) = self.transport.send(self.node_id, peer, rpc) else {
                         return Ok(false);
-                    }
-                    if success {
-                        let snap_idx = st.store.meta.snapshot_index;
-                        st.match_index.insert(peer, snap_idx);
-                        st.next_index.insert(peer, snap_idx + 1);
-                        return Ok(true);
-                    } else {
-                        return Ok(true);
+                    };
+                    let mut st = self.inner.lock();
+                    match resp {
+                        RaftRpcResponse::AppendReply {
+                            term,
+                            success,
+                            match_index,
+                            conflict_term,
+                            conflict_index,
+                        } => {
+                            if term > st.store.meta.current_term {
+                                st.store.meta.current_term = term;
+                                st.store.meta.voted_for = None;
+                                st.role = RaftRole::Follower;
+                                st.leader_id = None;
+                                st.store.save_meta()?;
+                                return Ok(false);
+                            }
+                            if success {
+                                let prev_m = *st.match_index.get(&peer).unwrap_or(&0);
+                                let new_m = prev_m.max(match_index);
+                                st.match_index.insert(peer, new_m);
+                                st.next_index.insert(peer, new_m + 1);
+                                return Ok(true);
+                            } else {
+                                // Fast backtracking using (conflict_term, conflict_index).
+                                let cur = *st.next_index.get(&peer).unwrap_or(&1);
+                                let new_next = if let Some(ct) = conflict_term {
+                                    if let Some((&last_with_ct, _)) =
+                                        st.store.entries.iter().rev().find(|(_, e)| e.term == ct)
+                                    {
+                                        last_with_ct + 1
+                                    } else {
+                                        conflict_index.unwrap_or_else(|| cur.saturating_sub(1))
+                                    }
+                                } else if let Some(ci) = conflict_index {
+                                    ci
+                                } else {
+                                    cur.saturating_sub(1).max(match_index)
+                                };
+                                let bounded = new_next.min(cur.saturating_sub(1));
+                                st.next_index.insert(peer, bounded);
+                            }
+                        }
+                        RaftRpcResponse::SnapshotReply { .. }
+                        | RaftRpcResponse::VoteReply { .. } => return Ok(false),
                     }
                 }
-                RaftRpcResponse::VoteReply { .. } => return Ok(false),
             }
         }
-        Ok(true)
+        // Retry budget exhausted without follower confirmation -> MUST return Ok(false)!
+        Ok(false)
+    }
+
+    fn handle_snapshot_chunk_reply(&self, resp: RaftRpcResponse) -> Result<bool> {
+        let mut st = self.inner.lock();
+        if let RaftRpcResponse::SnapshotReply { term, success } = resp {
+            if term > st.store.meta.current_term {
+                st.store.meta.current_term = term;
+                st.store.meta.voted_for = None;
+                st.role = RaftRole::Follower;
+                st.leader_id = None;
+                st.store.save_meta()?;
+                return Ok(false);
+            }
+            return Ok(success);
+        }
+        Ok(false)
     }
 
     fn apply_committed_locked(&self, st: &mut RaftInner) -> Result<()> {
@@ -934,8 +1588,33 @@ impl TcpRaftServer {
     pub async fn serve(
         listener: TcpListener,
         node: Arc<RaftNode>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        Self::serve_with_security(
+            listener,
+            node,
+            Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            ),
+            shutdown,
+        )
+        .await
+    }
+
+    /// Serves Raft RPCs over TCP or TLS/mTLS with optional shared cluster token and connection limit.
+    pub async fn serve_with_security(
+        listener: TcpListener,
+        node: Arc<RaftNode>,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
+        use iotdb_common::security::cluster_transport::{
+            accept_cluster_stream, read_authed_frame_len_async,
+        };
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(
+            security.effective_max_connections(),
+        ));
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -944,20 +1623,35 @@ impl TcpRaftServer {
                     }
                 }
                 res = listener.accept() => {
-                    let (mut stream, _) = res?;
-                    let _ = stream.set_nodelay(true);
+                    let (raw_stream, _) = res?;
+                    let _ = raw_stream.set_nodelay(true);
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(raw_stream);
+                        continue;
+                    };
                     let n = Arc::clone(&node);
+                    let sec = Arc::clone(&security);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let io_timeout = std::time::Duration::from_secs(10);
-                        let mut len_buf = [0u8; 4];
-                        if tokio::time::timeout(io_timeout, stream.read_exact(&mut len_buf))
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .is_none()
+                        let mut stream = match tokio::time::timeout(
+                            io_timeout,
+                            accept_cluster_stream(raw_stream, &sec),
+                        )
+                        .await
                         {
-                            return;
-                        }
+                            Ok(Ok(s)) => s,
+                            _ => return,
+                        };
+                        let len_buf = match tokio::time::timeout(
+                            io_timeout,
+                            read_authed_frame_len_async(&mut stream, &sec),
+                        )
+                        .await
+                        {
+                            Ok(Ok(b)) => b,
+                            _ => return,
+                        };
                         let len = u32::from_be_bytes(len_buf) as usize;
                         if len == 0 || len > MAX_RAFT_FRAME_BYTES {
                             return;
@@ -972,7 +1666,8 @@ impl TcpRaftServer {
                             return;
                         }
                         if let Ok(req) = serde_json::from_slice::<RaftRpcRequest>(&buf) {
-                            if let Ok(resp) = n.handle_rpc(req) {
+                            let res = tokio::task::spawn_blocking(move || n.handle_rpc(req)).await;
+                            if let Ok(Ok(resp)) = res {
                                 if let Ok(out) = serde_json::to_vec(&resp) {
                                     let _ = stream.write_all(&(out.len() as u32).to_be_bytes()).await;
                                     let _ = stream.write_all(&out).await;
@@ -988,8 +1683,26 @@ impl TcpRaftServer {
     }
 
     pub async fn send_once(addr: &str, req: &RaftRpcRequest) -> Result<RaftRpcResponse> {
-        let mut stream = TcpStream::connect(addr).await?;
-        let _ = stream.set_nodelay(true);
+        Self::send_once_with_security(
+            addr,
+            req,
+            &iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(),
+        )
+        .await
+    }
+
+    pub async fn send_once_with_security(
+        addr: &str,
+        req: &RaftRpcRequest,
+        security: &iotdb_common::security::cluster_transport::ClusterSecurityConfig,
+    ) -> Result<RaftRpcResponse> {
+        use iotdb_common::security::cluster_transport::{
+            connect_cluster_stream, write_cluster_token_async,
+        };
+        let raw_stream = TcpStream::connect(addr).await?;
+        let _ = raw_stream.set_nodelay(true);
+        let mut stream = connect_cluster_stream(raw_stream, addr, security).await?;
+        write_cluster_token_async(&mut stream, security).await?;
         let payload = serde_json::to_vec(req).map_err(json_err)?;
         stream
             .write_all(&(payload.len() as u32).to_be_bytes())
@@ -1017,6 +1730,7 @@ pub struct TcpRaftTransport {
     peers: RwLock<HashMap<i32, SocketAddr>>,
     endpoints: RwLock<HashMap<i32, String>>,
     timeout: std::time::Duration,
+    security: RwLock<Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>>,
 }
 
 impl Default for TcpRaftTransport {
@@ -1031,7 +1745,26 @@ impl TcpRaftTransport {
             peers: RwLock::new(HashMap::new()),
             endpoints: RwLock::new(HashMap::new()),
             timeout,
+            security: RwLock::new(Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            )),
         }
+    }
+
+    pub fn with_security(
+        self,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) -> Self {
+        *self.security.write() = security;
+        self
+    }
+
+    pub fn set_security(
+        &self,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) {
+        *self.security.write() = security;
     }
 
     pub fn register_peer(&self, node_id: i32, addr: SocketAddr) {
@@ -1089,12 +1822,22 @@ impl TcpRaftTransport {
 
 impl RaftTransport for TcpRaftTransport {
     fn send(&self, _from: i32, to: i32, req: RaftRpcRequest) -> Result<RaftRpcResponse> {
+        use iotdb_common::security::cluster_transport::wrap_sync_cluster_client;
         use std::io::{Read, Write};
 
-        let mut stream = self.connect_peer(to)?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        let raw_stream = self.connect_peer(to)?;
+        let _ = raw_stream.set_nodelay(true);
+        let _ = raw_stream.set_read_timeout(Some(self.timeout));
+        let _ = raw_stream.set_write_timeout(Some(self.timeout));
+        let ep_label = self
+            .endpoints
+            .read()
+            .get(&to)
+            .cloned()
+            .or_else(|| raw_stream.peer_addr().ok().map(|a| a.to_string()))
+            .unwrap_or_else(|| "localhost".to_string());
+        let sec = self.security.read().clone();
+        let mut stream = wrap_sync_cluster_client(raw_stream, &ep_label, &sec)?;
 
         let payload = serde_json::to_vec(&req).map_err(json_err)?;
         stream
@@ -1145,18 +1888,61 @@ impl RaftTransport for TcpRaftTransport {
 
 fn collect_dir_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
-    if !root.exists() {
-        return Ok(out);
+    collect_dir_files_recursive(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn collect_dir_files_recursive(
+    root: &Path,
+    current: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    if !current.exists() {
+        return Ok(());
     }
-    for entry in fs::read_dir(root)? {
+    for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            out.insert(name, fs::read(&path)?);
+        if path.is_dir() {
+            collect_dir_files_recursive(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| {
+                    IoTDBError::status(
+                        TSStatusCode::InternalServerError,
+                        format!("raft snapshot relative path error: {e}"),
+                    )
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel, fs::read(&path)?);
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+fn sanitize_snapshot_rel_path(rel: &str) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            _ => {
+                return Err(IoTDBError::status(
+                    TSStatusCode::IllegalParameter,
+                    format!("unsafe Raft snapshot relative path '{rel}'"),
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(IoTDBError::status(
+            TSStatusCode::IllegalParameter,
+            "empty Raft snapshot file path",
+        ));
+    }
+    Ok(clean)
 }
 
 fn redb_err<E: std::fmt::Display>(e: E) -> IoTDBError {

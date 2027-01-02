@@ -112,6 +112,10 @@ struct PendingQueue {
     pending_bytes: usize,
     commit_seq: u64,
     synced_seq: u64,
+    /// Highest commit sequence whose group-commit batch failed with an I/O error; waiters with
+    /// `my_seq <= failed_upto` must observe the failure instead of a silent `Ok`.
+    failed_upto: u64,
+    failed_msg: String,
     flushing: bool,
     last_active_version: u64,
     closed: bool,
@@ -140,6 +144,8 @@ impl WALNode {
                 pending_bytes: 0,
                 commit_seq: 0,
                 synced_seq: 0,
+                failed_upto: 0,
+                failed_msg: String::new(),
                 flushing: false,
                 last_active_version: next_version_id,
                 closed: false,
@@ -239,6 +245,12 @@ impl WALNode {
             if q.synced_seq >= my_seq {
                 return Ok(q.last_active_version);
             }
+            if q.failed_upto >= my_seq {
+                return Err(IoTDBError::status(
+                    TSStatusCode::WalError,
+                    format!("WAL group commit failed for this write: {}", q.failed_msg),
+                ));
+            }
             if q.flushing {
                 q = self.commit_cv.wait(q).map_err(|_| {
                     IoTDBError::status(TSStatusCode::WalError, "WALNode condvar poisoned")
@@ -281,6 +293,8 @@ impl WALNode {
                     return Ok(ver);
                 }
                 Err(e) => {
+                    q2.failed_upto = q2.failed_upto.max(target_seq);
+                    q2.failed_msg = e.to_string();
                     self.commit_cv.notify_all();
                     return Err(e);
                 }
@@ -392,6 +406,42 @@ impl WALNode {
         &self.config.wal_dir
     }
 
+    /// Spawns a lightweight background flusher thread for `WALMode::Async` so buffered entries
+    /// are periodically written to disk instead of accumulating up to `wal_buffer_size_in_byte`.
+    /// Stops cleanly as soon as [`Self::close`] is called.
+    pub fn spawn_async_flusher(
+        self: &Arc<Self>,
+        interval: Duration,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        if self.config.wal_mode != WALMode::Async || interval.is_zero() {
+            return None;
+        }
+        let me = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("iotdb-wal-async-flush".to_string())
+            .spawn(move || loop {
+                let should_flush = {
+                    let Ok(q) = me.queue.lock() else {
+                        break;
+                    };
+                    if q.closed {
+                        break;
+                    }
+                    let Ok((q2, _)) = me.commit_cv.wait_timeout(q, interval) else {
+                        break;
+                    };
+                    if q2.closed {
+                        break;
+                    }
+                    !q2.pending.is_empty()
+                };
+                if should_flush {
+                    let _ = me.flush(false);
+                }
+            })
+            .ok()
+    }
+
     /// Gracefully flushes pending entries and seals the active `.wal` file.
     pub fn close(&self) -> Result<()> {
         let (pending, pending_bytes) = {
@@ -407,6 +457,7 @@ impl WALNode {
                 })?;
             }
             q.closed = true;
+            self.commit_cv.notify_all();
             let p = std::mem::take(&mut q.pending);
             let pb = q.pending_bytes;
             q.pending_bytes = 0;
@@ -509,6 +560,9 @@ fn open_new_wal_file(wal_dir: &Path, version_id: u64, search_index: i64) -> Resu
         .open(&path)?;
     let magic = WALFileVersion::V3.magic_bytes();
     file.write_all(magic)?;
+    file.sync_data()?;
+    // Persist the new directory entry so a crash right after creation cannot lose the file.
+    let _ = iotdb_common::sync_parent_dir(&path);
     Ok(ActiveWalFile {
         version_id,
         path,
@@ -592,6 +646,11 @@ fn extract_search_index(node: &WritePlanNode) -> i64 {
 pub struct WALRecoveryResult {
     /// Unflushed MemTables reconstructed from `.checkpoint` files (empty if no checkpoint existed).
     pub active_memtables: BTreeMap<i64, MemTableInfo>,
+    /// Highest MemTable id ever recorded in the checkpoint log (prevents id reuse after restart).
+    pub max_memtable_id: i64,
+    /// `true` when replay was filtered by the authoritative checkpoint log (new format); `false`
+    /// for legacy WAL directories without MemTable-create checkpoint records.
+    pub checkpoint_aware: bool,
     /// All replayed `(memtable_id, WritePlanNode)` entries in WAL file version order.
     /// If `active_memtables` is non-empty, only entries belonging to unflushed MemTables are included.
     pub entries: Vec<(i64, WritePlanNode)>,
@@ -604,12 +663,18 @@ pub fn recover_wal_dir(wal_dir: &Path) -> Result<WALRecoveryResult> {
     if !wal_dir.exists() {
         return Ok(WALRecoveryResult {
             active_memtables: BTreeMap::new(),
+            max_memtable_id: 0,
+            checkpoint_aware: false,
             entries: Vec::new(),
             wal_files_scanned: 0,
         });
     }
-    let (_max_cp_ver, _max_mid, active_memtables) = recover_checkpoints(wal_dir)?;
-    let filter_by_checkpoint = !active_memtables.is_empty();
+    let (max_cp_ver, max_cp_mid, active_memtables) = recover_checkpoints(wal_dir)?;
+    // Checkpoint-aware mode: once any MemTable-create checkpoint was ever recorded (`max_cp_mid > 0`),
+    // the checkpoint log is authoritative, so entries of already-flushed MemTables are never replayed
+    // (idempotent restart). Legacy WAL directories with no create records replay everything.
+    let filter_by_checkpoint =
+        !active_memtables.is_empty() || (max_cp_ver.is_some() && max_cp_mid > 0);
     let min_ver = active_memtables
         .values()
         .map(|m| m.first_file_version_id)
@@ -655,6 +720,8 @@ pub fn recover_wal_dir(wal_dir: &Path) -> Result<WALRecoveryResult> {
 
     Ok(WALRecoveryResult {
         active_memtables,
+        max_memtable_id: max_cp_mid,
+        checkpoint_aware: filter_by_checkpoint,
         entries,
         wal_files_scanned: wal_files.len(),
     })

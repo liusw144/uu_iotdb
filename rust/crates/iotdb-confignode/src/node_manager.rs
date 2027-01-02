@@ -81,14 +81,31 @@ impl NodeManager {
         Ok(())
     }
 
+    /// Seeds a fresh heartbeat grace window for all currently `Running` DataNodes (invoked upon
+    /// ConfigNode Raft Leader promotion so healthy DataNodes never flap to `Unknown` on failover).
+    pub fn refresh_all_running_heartbeats(&self, now_ms: i64) {
+        let mut hb = self.heartbeats.write();
+        for dn in self.sm.list_data_nodes() {
+            if dn.status == NodeStatus::Running {
+                hb.insert(dn.location.node_id, now_ms);
+            }
+        }
+    }
+
     /// Scan heartbeats and transition any timed-out Running nodes to `NodeStatus::Unknown`.
+    /// Any `Running` DataNode without a recorded heartbeat yet (e.g. immediately after Leader
+    /// switchover) receives an initial grace window starting at `now_ms` rather than epoch 0.
     pub fn check_liveness(&self, now_ms: i64) -> Result<Vec<i32>> {
-        let hb_snap = self.heartbeats.read().clone();
         let mut newly_unknown = Vec::new();
         for dn in self.sm.list_data_nodes() {
             let id = dn.location.node_id;
             if dn.status == NodeStatus::Running {
-                let last = hb_snap.get(&id).copied().unwrap_or(0);
+                let last_opt = self.heartbeats.read().get(&id).copied();
+                let Some(last) = last_opt else {
+                    // Grant initial grace period on newly promoted Leader instead of evicting immediately.
+                    self.heartbeats.write().insert(id, now_ms);
+                    continue;
+                };
                 if now_ms.saturating_sub(last) > self.heartbeat_timeout_ms {
                     let req = encode_command(&ClusterCommand::UpdateNodeStatus {
                         node_id: id,

@@ -311,9 +311,13 @@ impl MetricsRegistry {
         if let Some(ref srv) = self.server {
             let ainodes_running = srv.running_ainodes_count();
             let ai_inf_total = srv.ainode_inference_total.load(Ordering::Relaxed);
+            let mqtt_errs = srv.mqtt_errors_total.load(Ordering::Relaxed);
             let _ = write!(
                 out,
-                "# HELP iotdb_rust_ainodes_running Running AINodes available to this DataNode.\n\
+                "# HELP iotdb_rust_mqtt_errors_total Total MQTT publish parse, auth, or write rejections.\n\
+                 # TYPE iotdb_rust_mqtt_errors_total counter\n\
+                 iotdb_rust_mqtt_errors_total {mqtt_errs}\n\
+                 # HELP iotdb_rust_ainodes_running Running AINodes available to this DataNode.\n\
                  # TYPE iotdb_rust_ainodes_running gauge\n\
                  iotdb_rust_ainodes_running {ainodes_running}\n\
                  # HELP iotdb_rust_ainode_inference_total Total AINode forecast/inference calls executed.\n\
@@ -395,6 +399,8 @@ impl MetricsRegistry {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let addr = listener.local_addr()?;
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(128));
+        let io_timeout = Duration::from_secs(5);
         info!(
             "Prometheus metrics & health probes listening on http://{addr} (/metrics, /healthz, /readyz)"
         );
@@ -407,10 +413,19 @@ impl MetricsRegistry {
                 }
                 res = listener.accept() => {
                     let (mut stream, peer) = res?;
+                    let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let reg = Arc::clone(&self);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let mut buf = [0u8; 1024];
-                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let n = match tokio::time::timeout(io_timeout, stream.read(&mut buf)).await
+                        {
+                            Ok(Ok(n)) if n > 0 => n,
+                            _ => return,
+                        };
                         let req_line = String::from_utf8_lossy(&buf[..n]);
                         let path = req_line
                             .lines()
@@ -423,7 +438,10 @@ impl MetricsRegistry {
                             body.len(),
                             body
                         );
-                        if let Err(e) = stream.write_all(resp.as_bytes()).await {
+                        if let Ok(Err(e)) =
+                            tokio::time::timeout(io_timeout, stream.write_all(resp.as_bytes()))
+                                .await
+                        {
                             debug!("metrics write error to {peer}: {e}");
                         }
                     });

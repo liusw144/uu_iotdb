@@ -390,7 +390,11 @@ impl Catalog {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let db = Database::create(&db_path).map_err(redb_err)?;
+        // Bounded redb page cache (default is 1 GiB) keeps RSS proportional to the working set.
+        let db = Database::builder()
+            .set_cache_size(16 * 1024 * 1024)
+            .create(&db_path)
+            .map_err(redb_err)?;
 
         // Ensure all tables exist.
         {
@@ -983,21 +987,25 @@ impl Catalog {
         padded_tags.resize(expected_tags, None);
 
         let pkey = DeviceEntry::persistence_key(&db, &tbl, &padded_tags);
-        let mut entry = guard
-            .devices
-            .get(&tk)
-            .and_then(|m| m.get(&pkey))
-            .cloned()
-            .unwrap_or_else(|| DeviceEntry {
-                database: db.clone(),
-                table: tbl.clone(),
-                device_id: DeviceEntry::build_device_id(&tbl, &padded_tags),
-                tag_values: padded_tags,
-                attributes: BTreeMap::new(),
-            });
+        let existing = guard.devices.get(&tk).and_then(|m| m.get(&pkey)).cloned();
+        let mut entry = existing.clone().unwrap_or_else(|| DeviceEntry {
+            database: db.clone(),
+            table: tbl.clone(),
+            device_id: DeviceEntry::build_device_id(&tbl, &padded_tags),
+            tag_values: padded_tags,
+            attributes: BTreeMap::new(),
+        });
 
         for (k, v) in attributes {
             entry.attributes.insert(normalize_ident(&k), v);
+        }
+
+        // Hot-path short-circuit: an already-known device with unchanged attributes needs no
+        // JSON serialization and no redb write transaction (avoids CoW page churn per write batch).
+        if let Some(prev) = &existing {
+            if prev.attributes == entry.attributes {
+                return Ok(entry);
+            }
         }
 
         let json = serde_json::to_string(&entry).map_err(json_err)?;

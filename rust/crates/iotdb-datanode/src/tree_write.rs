@@ -395,7 +395,8 @@ pub fn write_tree_row(
     };
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
-    region.lock().write(&WritePlanNode::InsertRow(node))?;
+    iotdb_storage::DataRegion::write_with_group_commit(&region, &WritePlanNode::InsertRow(node))?;
+    let _ = storage.maybe_auto_flush_throttled();
     if let Some(ref cols) = trigger_cols {
         storage.triggers.fire_tree_write(
             TriggerEvent::AfterInsert,
@@ -642,7 +643,8 @@ fn write_tree_string_row(
     };
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
-    region.lock().write(&WritePlanNode::InsertRow(node))?;
+    iotdb_storage::DataRegion::write_with_group_commit(&region, &WritePlanNode::InsertRow(node))?;
+    let _ = storage.maybe_auto_flush_throttled();
     if let Some(ref cols) = trigger_cols {
         storage.triggers.fire_tree_write(
             TriggerEvent::AfterInsert,
@@ -803,7 +805,11 @@ fn write_tree_tablet_raw(
     };
     storage.check_database_space_quota(&db)?;
     let region = storage.get_or_open_tree_region(&db)?;
-    region.lock().write(&WritePlanNode::InsertTablet(node))?;
+    iotdb_storage::DataRegion::write_with_group_commit(
+        &region,
+        &WritePlanNode::InsertTablet(node),
+    )?;
+    let _ = storage.maybe_auto_flush_throttled();
     if let Some((ref ts_ref, ref cols_ref)) = trigger_capture {
         storage.triggers.fire_tree_write(
             TriggerEvent::AfterInsert,
@@ -1098,6 +1104,44 @@ pub fn execute_tree_ddl_or_insert_sql(
             }
             Ok(())
         }
+        TreeStatement::DeleteData {
+            paths,
+            where_clause,
+        } => {
+            let (start_time, end_time) = parse_tree_delete_time_range(where_clause.as_deref())?;
+            if start_time > end_time {
+                return Ok(());
+            }
+            execute_tree_delete_data(
+                &paths,
+                start_time,
+                end_time,
+                schema,
+                storage,
+                &TreeLastCache::new(),
+            )
+        }
+        TreeStatement::SetTtl { path, ttl } => {
+            let ttl_trim = ttl.trim().trim_matches('\'').trim_matches('"');
+            let ttl_ms = if ttl_trim.eq_ignore_ascii_case("INF")
+                || ttl_trim.eq_ignore_ascii_case("INFINITY")
+            {
+                i64::MAX
+            } else {
+                ttl_trim.parse::<i64>().map_err(|_| {
+                    IoTDBError::status(
+                        TSStatusCode::IllegalParameter,
+                        format!("invalid TTL value '{ttl}'"),
+                    )
+                })?
+            };
+            storage.set_ttl(path, ttl_ms);
+            Ok(())
+        }
+        TreeStatement::UnsetTtl { path } => {
+            storage.set_ttl(path, i64::MAX);
+            Ok(())
+        }
         TreeStatement::Flush { .. } => {
             storage.flush_all()?;
             Ok(())
@@ -1107,6 +1151,87 @@ pub fn execute_tree_ddl_or_insert_sql(
             format!("statement is not a tree DDL/INSERT statement: {sql}"),
         )),
     }
+}
+
+fn parse_tree_delete_time_range(where_clause: Option<&str>) -> Result<(i64, i64)> {
+    let Some(raw) = where_clause.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((i64::MIN, i64::MAX));
+    };
+    let mut start = i64::MIN;
+    let mut end = i64::MAX;
+    let upper = raw.to_ascii_uppercase();
+    if upper.contains(" OR ") || upper.contains("||") {
+        return Err(IoTDBError::status(
+            TSStatusCode::UnsupportedOperation,
+            format!("OR predicate not supported in Tree DELETE WHERE: '{raw}'"),
+        ));
+    }
+    // Split on AND / &&
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    for tok in raw.split_whitespace() {
+        if tok.eq_ignore_ascii_case("AND") || tok == "&&" {
+            if !cur.trim().is_empty() {
+                parts.push(cur.trim().to_string());
+                cur.clear();
+            }
+        } else {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(tok);
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    for part in parts {
+        let p = part.trim().trim_matches(|c| c == '(' || c == ')').trim();
+        let mut matched = false;
+        for sym in [">=", "<=", "==", "=", ">", "<"] {
+            if let Some(idx) = p.find(sym) {
+                let lhs = p[..idx].trim();
+                let rhs = p[idx + sym.len()..].trim();
+                if !lhs.eq_ignore_ascii_case("time") && !lhs.eq_ignore_ascii_case("timestamp") {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::UnsupportedOperation,
+                        format!("Tree DELETE WHERE only supports time predicates, got '{p}'"),
+                    ));
+                }
+                let compact = if let Some(rest) = rhs.strip_prefix('-') {
+                    format!("-{}", rest.trim())
+                } else {
+                    rhs.to_string()
+                };
+                let ts: i64 = compact.parse().map_err(|_| {
+                    IoTDBError::status(
+                        TSStatusCode::SemanticError,
+                        format!("invalid timestamp literal in Tree DELETE WHERE: '{rhs}'"),
+                    )
+                })?;
+                match sym {
+                    ">=" => start = start.max(ts),
+                    ">" => start = start.max(ts.saturating_add(1)),
+                    "<=" => end = end.min(ts),
+                    "<" => end = end.min(ts.saturating_sub(1)),
+                    "=" | "==" => {
+                        start = start.max(ts);
+                        end = end.min(ts);
+                    }
+                    _ => unreachable!(),
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(IoTDBError::status(
+                TSStatusCode::UnsupportedOperation,
+                format!("unsupported Tree DELETE WHERE predicate: '{p}'"),
+            ));
+        }
+    }
+    Ok((start, end))
 }
 
 /// Native Thrift `createTimeseries` RPC helper (reusing `SchemaRegion`).

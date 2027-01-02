@@ -2,7 +2,7 @@
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/plan/execution/config/metadata/relational/*.java
 // - iotdb-core/node-commons/src/main/java/org/apache/iotdb/commons/schema/column/ColumnHeaderConstant.java
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,10 +10,13 @@ use bytes::Bytes;
 use iotdb_common::{IoTDBError, Result, TSStatusCode, IOTDB_VERSION};
 use iotdb_plan_serde::{DeleteDataNode, WritePlanNode};
 use iotdb_query::{
-    execute_query_sql_with_tvf_config, explain_query_sql_with_options, ForecastBackend,
-    IoTDBTableProvider, QueryColumnCategory, QueryColumnSpec, QueryDeviceSpec, TvfExecConfig,
-    TvfRegistry,
+    execute_query_sql_with_options, explain_query_sql_with_options, ForecastBackend,
+    IoTDBTableProvider, QueryColumnCategory, QueryColumnSpec, QueryDeviceSpec, QueryExecOptions,
+    TvfExecConfig, TvfRegistry,
 };
+
+/// Default per-table OOM row cap for Table-model SQL scans (overridable via `QueryExecOptions`).
+pub const DEFAULT_MAX_SCAN_ROWS: usize = 2_000_000;
 use iotdb_sql::{
     AlterTableAction, AstColumnCategory, AstTablePrivilegeKind, AstTablePrivilegeScope,
     AuthHolderType, ColumnDefinition, QualifiedName, Statement, TableAuthStatement,
@@ -105,6 +108,36 @@ pub fn execute_statement_with_forecast_backend(
     audit: Option<&AuditLogger>,
     forecast_backend: Option<Arc<dyn ForecastBackend>>,
 ) -> TsExecuteStatementResp {
+    execute_statement_with_options(
+        sql,
+        session_id,
+        statement_id,
+        sessions,
+        catalog,
+        storage,
+        auth,
+        audit,
+        forecast_backend,
+        QueryExecOptions::default(),
+    )
+}
+
+/// Execute a single Table-model SQL statement with full RBAC, audit logging, optional
+/// [`ForecastBackend`], and explicit [`QueryExecOptions`] (memory budget, cancellation flag,
+/// and `max_scan_rows` OOM guard).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_statement_with_options(
+    sql: &str,
+    session_id: i64,
+    statement_id: i64,
+    sessions: &SessionManager,
+    catalog: &Catalog,
+    storage: &StorageEngine,
+    auth: Option<&Authorizer>,
+    audit: Option<&AuditLogger>,
+    forecast_backend: Option<Arc<dyn ForecastBackend>>,
+    query_options: QueryExecOptions,
+) -> TsExecuteStatementResp {
     let Some(session) = sessions.get_session(session_id) else {
         return err_resp(
             TSStatusCode::NotLogin,
@@ -131,6 +164,7 @@ pub fn execute_statement_with_forecast_backend(
         audit,
         is_table,
         forecast_backend,
+        query_options,
     ) {
         Ok(resp) => {
             if is_auth_stmt {
@@ -178,6 +212,7 @@ fn exec_ast(
     audit: Option<&AuditLogger>,
     is_table: bool,
     forecast_backend: Option<Arc<dyn ForecastBackend>>,
+    query_options: QueryExecOptions,
 ) -> Result<TsExecuteStatementResp> {
     let user = session.username.as_str();
     match stmt {
@@ -541,7 +576,35 @@ fn exec_ast(
             if let Some(a) = auth {
                 a.check_table_privilege(user, &db, Some(&tbl_norm), TablePrivilege::Drop)?;
             }
+            // Capture existing devices & DB metadata BEFORE dropping from catalog so we can
+            // purge underlying DataRegion MemTable/TsFile data and prevent zombie resurrection
+            // if a table with the same name is recreated later.
+            let db_meta = catalog.get_database(&db);
+            let existed = catalog.get_table(&db, &tbl_norm).is_some();
+            let old_devices = if existed {
+                catalog.list_devices(&db, &tbl_norm).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             catalog.drop_table(&db, &target.name, if_exists)?;
+            if existed {
+                if let Some(ref dbm) = db_meta {
+                    let mut paths: Vec<String> = old_devices
+                        .into_iter()
+                        .map(|d| format!("{}.*", d.device_id))
+                        .collect();
+                    paths.push(format!("{tbl_norm}.**"));
+                    let del_node = DeleteDataNode {
+                        plan_node_id: "0".to_string(),
+                        search_index: 0,
+                        paths,
+                        start_time: i64::MIN,
+                        end_time: i64::MAX,
+                    };
+                    let region = storage.get_or_open_region(dbm)?;
+                    region.lock().write(&WritePlanNode::DeleteData(del_node))?;
+                }
+            }
             Ok(ok_ddl_resp(is_table))
         }
         Statement::AlterTable {
@@ -871,6 +934,7 @@ fn exec_ast(
                 auth,
                 is_table,
                 forecast_backend,
+                query_options,
             )
         }
         Statement::IoTDBAdmin { ref kind, .. } if kind == "SHOW_TIMEZONE" => build_query_resp(
@@ -899,6 +963,7 @@ fn exec_ast(
                 auth,
                 is_table,
                 forecast_backend,
+                query_options,
             )
         }
         Statement::IoTDBAdmin { ref kind, ref raw } => {
@@ -1226,9 +1291,13 @@ fn execute_select_query(
     auth: Option<&Authorizer>,
     is_table: bool,
     forecast_backend: Option<Arc<dyn ForecastBackend>>,
+    mut query_options: QueryExecOptions,
 ) -> Result<TsExecuteStatementResp> {
     let expanded_sql = expand_table_views_in_sql(sql, session.database.as_deref(), catalog)?;
-    let providers = build_all_providers(session, catalog, storage, auth)?;
+    let max_rows = query_options.max_scan_rows.unwrap_or(DEFAULT_MAX_SCAN_ROWS);
+    query_options.max_scan_rows = Some(max_rows);
+    let providers =
+        build_providers_for_sql(&expanded_sql, session, catalog, storage, auth, max_rows)?;
     let allow_read_tsfile = match auth {
         Some(a) => check_any_system_priv(
             a,
@@ -1249,11 +1318,12 @@ fn execute_select_query(
 
     let result_set = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| {
-            handle.block_on(execute_query_sql_with_tvf_config(
+            handle.block_on(execute_query_sql_with_options(
                 &expanded_sql,
                 providers,
                 tvf_config,
                 tvf_registry,
+                query_options,
             ))
         })?
     } else {
@@ -1261,11 +1331,12 @@ fn execute_select_query(
             .enable_all()
             .build()
             .map_err(|e| IoTDBError::status(TSStatusCode::InternalServerError, e.to_string()))?;
-        rt.block_on(execute_query_sql_with_tvf_config(
+        rt.block_on(execute_query_sql_with_options(
             &expanded_sql,
             providers,
             tvf_config,
             tvf_registry,
+            query_options,
         ))?
     };
 
@@ -1283,12 +1354,68 @@ fn execute_select_query(
     build_query_resp(statement_id, is_table, headers, cols_data)
 }
 
-fn build_all_providers(
+/// Extracts all normalized identifier tokens appearing in `sql` so `build_providers_for_sql`
+/// only loads metadata and device lists for tables actually referenced by the query.
+fn extract_sql_identifier_tokens(sql: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < n && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            let start = i;
+            while i < n && bytes[i] != q {
+                i += 1;
+            }
+            if i > start {
+                tokens.insert(normalize_ident(&sql[start..i]));
+            }
+            if i < n {
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.insert(normalize_ident(&sql[start..i]));
+            continue;
+        }
+        i += 1;
+    }
+    tokens
+}
+
+fn build_providers_for_sql(
+    sql: &str,
     session: &ClientSession,
     catalog: &Catalog,
     storage: &StorageEngine,
     auth: Option<&Authorizer>,
+    max_scan_rows: usize,
 ) -> Result<Vec<(String, Arc<IoTDBTableProvider>)>> {
+    let referenced = extract_sql_identifier_tokens(sql);
     let mut providers: Vec<(String, Arc<IoTDBTableProvider>)> = Vec::new();
     let current_db = session.database.as_deref().map(normalize_ident);
 
@@ -1296,12 +1423,20 @@ fn build_all_providers(
         if db_meta.is_system {
             continue;
         }
+        // Only inspect databases that are either the current session DB or explicitly referenced in SQL.
+        let is_current_db = current_db.as_deref() == Some(db_meta.name.as_str());
+        if !is_current_db && !referenced.is_empty() && !referenced.contains(&db_meta.name) {
+            continue;
+        }
         let tables = catalog.list_tables(&db_meta.name)?;
         if tables.is_empty() {
             continue;
         }
-        let region = storage.get_or_open_region(&db_meta)?;
+        let mut region_opt = None;
         for tbl in tables {
+            if !referenced.is_empty() && !referenced.contains(&tbl.name) {
+                continue;
+            }
             if let Some(a) = auth {
                 if a.check_table_privilege(
                     &session.username,
@@ -1314,6 +1449,14 @@ fn build_all_providers(
                     continue;
                 }
             }
+            let region = match &region_opt {
+                Some(r) => Arc::clone(r),
+                None => {
+                    let r = storage.get_or_open_region(&db_meta)?;
+                    region_opt = Some(Arc::clone(&r));
+                    r
+                }
+            };
             let cols: Vec<QueryColumnSpec> = tbl
                 .columns
                 .iter()
@@ -1341,13 +1484,11 @@ fn build_all_providers(
                     device_id,
                 });
             }
-            let provider = Arc::new(IoTDBTableProvider::new(
-                &tbl.name,
-                cols,
-                devs,
-                Arc::clone(&region),
-            ));
-            if current_db.as_deref() == Some(db_meta.name.as_str()) {
+            let provider = Arc::new(
+                IoTDBTableProvider::new(&tbl.name, cols, devs, region)
+                    .with_max_scan_rows(max_scan_rows),
+            );
+            if is_current_db {
                 providers.push((tbl.name.clone(), Arc::clone(&provider)));
             }
             providers.push((format!("{}.{}", db_meta.name, tbl.name), provider));
@@ -1392,7 +1533,14 @@ fn execute_explain_sql(
         after_explain
     };
     let expanded_sql = expand_table_views_in_sql(inner_sql, session.database.as_deref(), catalog)?;
-    let providers = build_all_providers(session, catalog, storage, auth)?;
+    let providers = build_providers_for_sql(
+        &expanded_sql,
+        session,
+        catalog,
+        storage,
+        auth,
+        DEFAULT_MAX_SCAN_ROWS,
+    )?;
     let allow_read_tsfile = match auth {
         Some(a) => check_any_system_priv(
             a,
@@ -1483,11 +1631,18 @@ fn execute_delete_sql(
         )
     })?;
 
-    let mut start_time = i64::MIN;
-    let mut end_time = i64::MAX;
-    let mut tag_eqs: BTreeMap<String, String> = BTreeMap::new();
+    let mut preds = DeletePredicates::default();
     if let Some(ref pred) = del.selection {
-        extract_delete_predicates(pred, &mut start_time, &mut end_time, &mut tag_eqs);
+        extract_delete_predicates(pred, &tbl_meta, true, false, &mut preds)?;
+    }
+
+    // Empty time range (e.g. `time >= 200 AND time <= 100`) deletes 0 points.
+    if preds.start_time > preds.end_time {
+        return Ok(());
+    }
+    // Contradictory tag filter (e.g. `device = 'd1' AND device = 'd2'`) matches 0 devices.
+    if preds.tag_filters.values().any(|vals| vals.is_empty()) {
+        return Ok(());
     }
 
     // Build deletion path patterns for matching devices.
@@ -1496,19 +1651,23 @@ fn execute_delete_sql(
     let mut paths = Vec::new();
     for dev in devices {
         let mut matched = true;
-        for (tk, tv) in &tag_eqs {
+        for (tk, allowed) in &preds.tag_filters {
             if let Some(pos) = tag_cols.iter().position(|c| c.name == *tk) {
-                if dev.tag_values.get(pos).and_then(|o| o.as_deref()) != Some(tv.as_str()) {
+                let actual = dev.tag_values.get(pos).and_then(|o| o.as_deref());
+                if !actual.is_some_and(|v| allowed.iter().any(|a| a == v)) {
                     matched = false;
                     break;
                 }
+            } else {
+                matched = false;
+                break;
             }
         }
         if matched {
             paths.push(format!("{}.*", dev.device_id));
         }
     }
-    if paths.is_empty() && tag_eqs.is_empty() {
+    if paths.is_empty() && preds.tag_filters.is_empty() {
         paths.push(format!("{tbl_name}.**"));
     }
 
@@ -1517,8 +1676,8 @@ fn execute_delete_sql(
             plan_node_id: "0".to_string(),
             search_index: 0,
             paths,
-            start_time,
-            end_time,
+            start_time: preds.start_time,
+            end_time: preds.end_time,
         };
         let region = storage.get_or_open_region(&db_meta)?;
         region.lock().write(&WritePlanNode::DeleteData(node))?;
@@ -1580,24 +1739,25 @@ fn execute_update_sql(
         updates.insert(col, val);
     }
 
-    let mut tag_eqs: BTreeMap<String, String> = BTreeMap::new();
-    let mut dummy_s = i64::MIN;
-    let mut dummy_e = i64::MAX;
+    let mut preds = DeletePredicates::default();
     if let Some(ref pred) = selection {
-        extract_delete_predicates(pred, &mut dummy_s, &mut dummy_e, &mut tag_eqs);
+        extract_delete_predicates(pred, &tbl_meta, false, true, &mut preds)?;
+    }
+    if preds.tag_filters.values().any(|vals| vals.is_empty()) {
+        return Ok(());
     }
 
     let tag_cols = tbl_meta.tag_columns();
     let devices = catalog.list_devices(&db_name, &tbl_name)?;
     for dev in devices {
         let mut matched = true;
-        for (tk, tv) in &tag_eqs {
-            if let Some(pos) = tag_cols.iter().position(|c| c.name == *tk) {
-                if dev.tag_values.get(pos).and_then(|o| o.as_deref()) != Some(tv.as_str()) {
-                    matched = false;
-                    break;
-                }
-            } else if dev.attributes.get(tk).and_then(|o| o.as_deref()) != Some(tv.as_str()) {
+        for (tk, allowed) in &preds.tag_filters {
+            let actual = if let Some(pos) = tag_cols.iter().position(|c| c.name == *tk) {
+                dev.tag_values.get(pos).and_then(|o| o.as_deref())
+            } else {
+                dev.attributes.get(tk).and_then(|o| o.as_deref())
+            };
+            if !actual.is_some_and(|v| allowed.iter().any(|a| a == v)) {
                 matched = false;
                 break;
             }
@@ -1632,61 +1792,311 @@ fn resolve_object_name(raw: &str, session: &ClientSession) -> Result<(String, St
     }
 }
 
+struct DeletePredicates {
+    start_time: i64,
+    end_time: i64,
+    /// Conjunctive allowed-value sets per TAG (or ATTRIBUTE for UPDATE) column.
+    tag_filters: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for DeletePredicates {
+    fn default() -> Self {
+        Self {
+            start_time: i64::MIN,
+            end_time: i64::MAX,
+            tag_filters: BTreeMap::new(),
+        }
+    }
+}
+
+impl DeletePredicates {
+    fn intersect_allowed(&mut self, col: String, allowed: Vec<String>) {
+        match self.tag_filters.get_mut(&col) {
+            Some(existing) => {
+                existing.retain(|v| allowed.iter().any(|a| a == v));
+            }
+            None => {
+                self.tag_filters.insert(col, allowed);
+            }
+        }
+    }
+}
+
+/// Strictly parses `DELETE` / `UPDATE` `WHERE` predicates.
+///
+/// Any unsupported predicate (`OR`, `!=`, `LIKE`, `BETWEEN`, `IS NULL`, `NOT IN`, `FIELD`
+/// column filters, `ATTRIBUTE` filters on `DELETE`, `time` filters on `UPDATE`, unknown columns,
+/// or unparseable timestamp literals) MUST return an explicit error — NEVER silently ignore
+/// predicates, which would otherwise wipe or overwrite the entire table.
 fn extract_delete_predicates(
     expr: &SpExpr,
-    start_time: &mut i64,
-    end_time: &mut i64,
-    eq_map: &mut BTreeMap<String, String>,
-) {
+    tbl_meta: &TableMeta,
+    allow_time: bool,
+    allow_attr: bool,
+    out: &mut DeletePredicates,
+) -> Result<()> {
     match expr {
+        SpExpr::Nested(inner) => {
+            extract_delete_predicates(inner, tbl_meta, allow_time, allow_attr, out)
+        }
         SpExpr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => {
-                extract_delete_predicates(left, start_time, end_time, eq_map);
-                extract_delete_predicates(right, start_time, end_time, eq_map);
+                extract_delete_predicates(left, tbl_meta, allow_time, allow_attr, out)?;
+                extract_delete_predicates(right, tbl_meta, allow_time, allow_attr, out)
             }
-            BinaryOperator::Eq => {
-                if let (Some(col), Some(v)) = (sp_col_name(left), sp_i64(right)) {
-                    if col.eq_ignore_ascii_case("time") {
-                        *start_time = (*start_time).max(v);
-                        *end_time = (*end_time).min(v);
+            BinaryOperator::Eq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq => {
+                let (col, eff_op, lit) = if let Some(c) = sp_col_name(left) {
+                    (c, op.clone(), right.as_ref())
+                } else if let Some(c) = sp_col_name(right) {
+                    let flipped = match op {
+                        BinaryOperator::Gt => BinaryOperator::Lt,
+                        BinaryOperator::GtEq => BinaryOperator::LtEq,
+                        BinaryOperator::Lt => BinaryOperator::Gt,
+                        BinaryOperator::LtEq => BinaryOperator::GtEq,
+                        other => other.clone(),
+                    };
+                    (c, flipped, left.as_ref())
+                } else {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::UnsupportedOperation,
+                        format!("unsupported WHERE expression in DELETE/UPDATE: {expr}"),
+                    ));
+                };
+
+                let col_norm = normalize_ident(&col);
+                if col_norm == "time" {
+                    if !allow_time {
+                        return Err(IoTDBError::status(
+                            TSStatusCode::SemanticError,
+                            "UPDATE WHERE clause does not support filtering on 'time'",
+                        ));
                     }
-                } else if let (Some(col), Some(s)) = (sp_col_name(left), sp_str(right)) {
-                    eq_map.insert(normalize_ident(&col), s);
-                }
-            }
-            BinaryOperator::GtEq => {
-                if let (Some(col), Some(v)) = (sp_col_name(left), sp_i64(right)) {
-                    if col.eq_ignore_ascii_case("time") {
-                        *start_time = (*start_time).max(v);
+                    let ts = sp_timestamp_ms(lit).ok_or_else(|| {
+                        IoTDBError::status(
+                            TSStatusCode::SemanticError,
+                            format!("unsupported time literal in DELETE WHERE clause: {lit}"),
+                        )
+                    })?;
+                    match eff_op {
+                        BinaryOperator::Eq => {
+                            out.start_time = out.start_time.max(ts);
+                            out.end_time = out.end_time.min(ts);
+                        }
+                        BinaryOperator::GtEq => out.start_time = out.start_time.max(ts),
+                        BinaryOperator::Gt => {
+                            out.start_time = out.start_time.max(ts.saturating_add(1));
+                        }
+                        BinaryOperator::LtEq => out.end_time = out.end_time.min(ts),
+                        BinaryOperator::Lt => {
+                            out.end_time = out.end_time.min(ts.saturating_sub(1));
+                        }
+                        _ => unreachable!(),
                     }
+                    return Ok(());
                 }
-            }
-            BinaryOperator::Gt => {
-                if let (Some(col), Some(v)) = (sp_col_name(left), sp_i64(right)) {
-                    if col.eq_ignore_ascii_case("time") {
-                        *start_time = (*start_time).max(v.saturating_add(1));
-                    }
+
+                let Some(col_meta) = tbl_meta.column(&col_norm) else {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::ColumnNotExists,
+                        format!(
+                            "Column '{col_norm}' does not exist in table '{}.{}'",
+                            tbl_meta.database, tbl_meta.name
+                        ),
+                    ));
+                };
+                let allowed_cat = col_meta.category == ColumnCategory::Tag
+                    || (allow_attr && col_meta.category == ColumnCategory::Attribute);
+                if !allowed_cat {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::UnsupportedOperation,
+                        format!(
+                            "WHERE clause does not support filtering on {} column '{}'",
+                            col_meta.category.as_str(),
+                            col_norm
+                        ),
+                    ));
                 }
-            }
-            BinaryOperator::LtEq => {
-                if let (Some(col), Some(v)) = (sp_col_name(left), sp_i64(right)) {
-                    if col.eq_ignore_ascii_case("time") {
-                        *end_time = (*end_time).min(v);
-                    }
+                if eff_op != BinaryOperator::Eq {
+                    return Err(IoTDBError::status(
+                        TSStatusCode::UnsupportedOperation,
+                        format!(
+                            "only '=' and 'IN (...)' predicates are supported on {} column '{}' in DELETE/UPDATE WHERE (got '{eff_op}')",
+                            col_meta.category.as_str(),
+                            col_norm
+                        ),
+                    ));
                 }
+                let s = sp_str(lit).ok_or_else(|| {
+                    IoTDBError::status(
+                        TSStatusCode::SemanticError,
+                        format!("expected string literal for column '{col_norm}', got '{lit}'"),
+                    )
+                })?;
+                out.intersect_allowed(col_norm, vec![s]);
+                Ok(())
             }
-            BinaryOperator::Lt => {
-                if let (Some(col), Some(v)) = (sp_col_name(left), sp_i64(right)) {
-                    if col.eq_ignore_ascii_case("time") {
-                        *end_time = (*end_time).min(v.saturating_sub(1));
-                    }
-                }
-            }
-            _ => {}
+            other => Err(IoTDBError::status(
+                TSStatusCode::UnsupportedOperation,
+                format!("unsupported operator '{other}' in DELETE/UPDATE WHERE clause: {expr}"),
+            )),
         },
-        SpExpr::Nested(inner) => extract_delete_predicates(inner, start_time, end_time, eq_map),
-        _ => {}
+        SpExpr::InList {
+            expr: target,
+            list,
+            negated,
+        } => {
+            if *negated {
+                return Err(IoTDBError::status(
+                    TSStatusCode::UnsupportedOperation,
+                    format!("NOT IN is not supported in DELETE/UPDATE WHERE clause: {expr}"),
+                ));
+            }
+            let Some(col) = sp_col_name(target) else {
+                return Err(IoTDBError::status(
+                    TSStatusCode::UnsupportedOperation,
+                    format!("unsupported IN target in DELETE/UPDATE WHERE clause: {expr}"),
+                ));
+            };
+            let col_norm = normalize_ident(&col);
+            let Some(col_meta) = tbl_meta.column(&col_norm) else {
+                return Err(IoTDBError::status(
+                    TSStatusCode::ColumnNotExists,
+                    format!(
+                        "Column '{col_norm}' does not exist in table '{}.{}'",
+                        tbl_meta.database, tbl_meta.name
+                    ),
+                ));
+            };
+            let allowed_cat = col_meta.category == ColumnCategory::Tag
+                || (allow_attr && col_meta.category == ColumnCategory::Attribute);
+            if !allowed_cat {
+                return Err(IoTDBError::status(
+                    TSStatusCode::UnsupportedOperation,
+                    format!(
+                        "IN predicate is not supported on {} column '{}' in DELETE/UPDATE WHERE",
+                        col_meta.category.as_str(),
+                        col_norm
+                    ),
+                ));
+            }
+            let mut allowed = Vec::with_capacity(list.len());
+            for item in list {
+                let s = sp_str(item).ok_or_else(|| {
+                    IoTDBError::status(
+                        TSStatusCode::SemanticError,
+                        format!("IN list item for '{col_norm}' must be a string literal: {item}"),
+                    )
+                })?;
+                allowed.push(s);
+            }
+            out.intersect_allowed(col_norm, allowed);
+            Ok(())
+        }
+        other => Err(IoTDBError::status(
+            TSStatusCode::UnsupportedOperation,
+            format!("unsupported predicate in DELETE/UPDATE WHERE clause: {other}"),
+        )),
     }
+}
+
+fn sp_timestamp_ms(expr: &SpExpr) -> Option<i64> {
+    if let Some(v) = sp_i64(expr) {
+        return Some(v);
+    }
+    if let Some(s) = sp_str(expr) {
+        return parse_iso8601_ms(&s);
+    }
+    None
+}
+
+/// Parses ISO-8601 timestamps (`YYYY-MM-DD`, `YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|+HH:MM|-HH:MM]`)
+/// into Unix epoch milliseconds.
+fn parse_iso8601_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(v) = s.parse::<i64>() {
+        return Some(v);
+    }
+    let (date_part, time_tz_part) = if let Some(idx) = s.find(['T', 't', ' ']) {
+        (&s[..idx], Some(&s[idx + 1..]))
+    } else {
+        (s, None)
+    };
+    let mut dp = date_part.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: u32 = dp.next()?.parse().ok()?;
+    let day: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (mut hour, mut min, mut sec, mut ms, mut tz_offset_secs) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    if let Some(mut t) = time_tz_part {
+        if let Some(stripped) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
+            t = stripped;
+        } else if let Some(pos) = t.rfind(['+', '-']) {
+            if pos >= 8 {
+                let sign = if t.as_bytes()[pos] == b'+' {
+                    1i64
+                } else {
+                    -1i64
+                };
+                let tz = &t[pos + 1..];
+                let (th, tm) = if let Some((h, m)) = tz.split_once(':') {
+                    (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+                } else if tz.len() == 4 {
+                    (tz[..2].parse::<i64>().ok()?, tz[2..].parse::<i64>().ok()?)
+                } else {
+                    return None;
+                };
+                if !(0..=23).contains(&th) || !(0..=59).contains(&tm) {
+                    return None;
+                }
+                tz_offset_secs = sign * (th * 3600 + tm * 60);
+                t = &t[..pos];
+            }
+        }
+        let (hms, frac_opt) = match t.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (t, None),
+        };
+        let mut tp = hms.split(':');
+        hour = tp.next()?.parse().ok()?;
+        min = tp.next()?.parse().ok()?;
+        sec = tp.next().unwrap_or("0").parse().ok()?;
+        if tp.next().is_some()
+            || !(0..=23).contains(&hour)
+            || !(0..=59).contains(&min)
+            || !(0..=60).contains(&sec)
+        {
+            return None;
+        }
+        if let Some(frac) = frac_opt {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let padded = format!("{frac:0<3}");
+            ms = padded[..3].parse().ok()?;
+        }
+    }
+
+    // Howard Hinnant civil-from-days inverse: days since 1970-01-01.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?
+        .checked_sub(tz_offset_secs)?;
+    total_secs.checked_mul(1000)?.checked_add(ms)
 }
 
 fn sp_col_name(expr: &SpExpr) -> Option<String> {
@@ -2109,14 +2519,17 @@ fn execute_table_auth_stmt(
             Ok(ok_ddl_resp(is_table))
         }
         TableAuthStatement::AlterUserPassword { username, password } => {
-            if caller != username {
+            let preserve_sid = if caller == username {
+                Some(session.session_id)
+            } else {
                 check_any_system_priv(
                     auth,
                     caller,
                     &[SystemPrivilege::Security, SystemPrivilege::ManageUser],
                 )?;
-            }
-            auth.alter_user_password(&username, &password)?;
+                None
+            };
+            auth.alter_user_password_preserving_session(&username, &password, preserve_sid)?;
             Ok(ok_ddl_resp(is_table))
         }
         TableAuthStatement::CreateRole { role_name } => {

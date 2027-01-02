@@ -54,7 +54,7 @@ use crate::auth::{Authorizer, SystemPrivilege, TablePrivilege, TreePrivilege};
 use crate::catalog::{normalize_ident, Catalog};
 use crate::cluster::{encode_thrift_msg, ClusterRuntime};
 use crate::cq::{try_execute_cq_sql, ContinuousQueryRuntime};
-use crate::executor::execute_statement_with_forecast_backend;
+use crate::executor::{execute_statement_with_options, DEFAULT_MAX_SCAN_ROWS};
 use crate::guard::{
     reload_runtime_configuration_with_override, AuditLogger, DiskWatermarkMonitor, MemoryManager,
 };
@@ -108,6 +108,7 @@ pub struct ClientRpcServer {
     pub rpc_requests_total: Arc<AtomicU64>,
     pub rest_requests_total: Arc<AtomicU64>,
     pub mqtt_messages_total: Arc<AtomicU64>,
+    pub mqtt_errors_total: Arc<AtomicU64>,
     pub write_latency: Arc<LatencyHistogram>,
     pub query_latency: Arc<LatencyHistogram>,
     pub ainode_inference_total: Arc<AtomicU64>,
@@ -122,6 +123,7 @@ pub struct ClientRpcServer {
     pub active_connections: Arc<AtomicU64>,
     pub cluster: RwLock<Option<Arc<ClusterRuntime>>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
+    max_connections: usize,
     idle_timeout: Duration,
 }
 
@@ -133,6 +135,7 @@ impl Default for ClientRpcServer {
 
 #[derive(Debug, Default)]
 struct RpcConnState {
+    bound_sessions: std::collections::HashSet<i64>,
     pipe_authed_user: Option<String>,
     sub_authed_user: Option<String>,
 }
@@ -206,10 +209,28 @@ impl ClientRpcServer {
             Arc::clone(&tree_last_cache),
         );
         let auth = Arc::new(Authorizer::open(root.join("system").join("users"))?);
+        let sessions = Arc::new(SessionManager::with_authorizer(Arc::clone(&auth)));
+        let query_manager = Arc::new(QueryManager::default());
+        {
+            let sess_hook = Arc::clone(&sessions);
+            let qm_hook = Arc::clone(&query_manager);
+            auth.set_user_revocation_hook(Some(Arc::new(
+                move |username: &str, preserve_sid: Option<i64>| {
+                    let revoked = sess_hook.revoke_user_sessions_except(username, preserve_sid);
+                    for sid in revoked {
+                        qm_hook.close_session_queries(sid);
+                    }
+                    if preserve_sid.is_none() {
+                        qm_hook.close_user_queries(username);
+                    }
+                },
+            )));
+        }
         let audit = AuditLogger::open(root.join("system").join("audit.log"))?;
         let disk_monitor = DiskWatermarkMonitor::new(root, disk_min_free_bytes);
+        let max_conns = max_connections.max(1);
         Ok(Self {
-            sessions: Arc::new(SessionManager::with_authorizer(Arc::clone(&auth))),
+            sessions,
             catalog: Arc::new(catalog),
             storage,
             tree_schema,
@@ -219,10 +240,11 @@ impl ClientRpcServer {
             memory: Arc::new(MemoryManager::new(max_memory_bytes)),
             audit: Arc::new(audit),
             disk_monitor: Arc::new(disk_monitor),
-            query_manager: Arc::new(QueryManager::default()),
+            query_manager,
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
             rest_requests_total: Arc::new(AtomicU64::new(0)),
             mqtt_messages_total: Arc::new(AtomicU64::new(0)),
+            mqtt_errors_total: Arc::new(AtomicU64::new(0)),
             write_latency: Arc::new(LatencyHistogram::new()),
             query_latency: Arc::new(LatencyHistogram::new()),
             ainode_inference_total: Arc::new(AtomicU64::new(0)),
@@ -236,9 +258,18 @@ impl ClientRpcServer {
             cq_runtime,
             active_connections: Arc::new(AtomicU64::new(0)),
             cluster: RwLock::new(None),
-            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
+            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_conns)),
+            max_connections: max_conns,
             idle_timeout,
         })
+    }
+
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
     }
 
     /// Configures an explicit standalone `--ainode-endpoint <host:port>` for direct AINode RPCs.
@@ -358,13 +389,73 @@ impl ClientRpcServer {
         Ok(())
     }
 
+    fn cleanup_conn_sessions(&self, conn_state: &mut RpcConnState) {
+        for sid in conn_state.bound_sessions.drain() {
+            let _ = self.sessions.close_session(sid);
+            self.query_manager.close_session_queries(sid);
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn verify_bound_session(
+        &self,
+        conn_state: &RpcConnState,
+        session_id: i64,
+    ) -> std::result::Result<crate::session::ClientSession, TsStatus> {
+        if !conn_state.bound_sessions.contains(&session_id) {
+            return Err(err_status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not bound to this connection"),
+            ));
+        }
+        self.sessions.get_session(session_id).ok_or_else(|| {
+            err_status(
+                TSStatusCode::NotLogin,
+                format!("session {session_id} is not logged in or has been revoked"),
+            )
+        })
+    }
+
+    fn active_conn_session(
+        &self,
+        conn_state: &RpcConnState,
+    ) -> Option<crate::session::ClientSession> {
+        for &sid in &conn_state.bound_sessions {
+            if let Some(sess) = self.sessions.get_session(sid) {
+                return Some(sess);
+            }
+        }
+        None
+    }
+
+    fn is_admin_user(&self, username: &str, priv_type: SystemPrivilege) -> bool {
+        username == crate::auth::SUPER_USER
+            || self
+                .auth
+                .check_system_privilege(username, priv_type)
+                .is_ok()
+    }
+
     async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+        self: &Arc<Self>,
+        stream: S,
+        peer: SocketAddr,
+    ) -> anyhow::Result<()> {
+        let mut conn_state = RpcConnState::default();
+        let res = self
+            .handle_connection_loop(stream, peer, &mut conn_state)
+            .await;
+        self.cleanup_conn_sessions(&mut conn_state);
+        res
+    }
+
+    async fn handle_connection_loop<S: AsyncRead + AsyncWrite + Unpin>(
         self: &Arc<Self>,
         mut stream: S,
         peer: SocketAddr,
+        conn_state: &mut RpcConnState,
     ) -> anyhow::Result<()> {
         let mut len_buf = [0u8; 4];
-        let mut conn_state = RpcConnState::default();
         loop {
             let read_res =
                 tokio::time::timeout(self.idle_timeout, stream.read_exact(&mut len_buf)).await;
@@ -395,11 +486,10 @@ impl ClientRpcServer {
             let wire_proto = detect_wire_protocol(&frame);
             let reply_payload = match wire_proto {
                 WireProtocol::Binary => {
-                    self.dispatch_binary(Bytes::from(frame), &mut conn_state)
-                        .await?
+                    self.dispatch_binary(Bytes::from(frame), conn_state).await?
                 }
                 WireProtocol::Compact => {
-                    self.dispatch_compact(Bytes::from(frame), &mut conn_state)
+                    self.dispatch_compact(Bytes::from(frame), conn_state)
                         .await?
                 }
             };
@@ -453,14 +543,38 @@ impl ClientRpcServer {
     ) -> RpcReply {
         match call {
             DecodedRpcCall::OpenSession(req) => {
-                RpcReply::OpenSession(self.handle_open_session(req))
+                let resp = self.handle_open_session_async(req).await;
+                if resp.status.code == TSStatusCode::SuccessStatus.code() {
+                    if let Some(sid) = resp.session_id {
+                        conn_state.bound_sessions.insert(sid);
+                    }
+                }
+                RpcReply::OpenSession(resp)
             }
-            DecodedRpcCall::CloseSession(req) => RpcReply::Status(self.handle_close_session(req)),
+            DecodedRpcCall::CloseSession(req) => {
+                if !conn_state.bound_sessions.remove(&req.session_id) {
+                    return RpcReply::Status(err_status(
+                        TSStatusCode::NotLogin,
+                        format!("session {} is not bound to this connection", req.session_id),
+                    ));
+                }
+                self.query_manager.close_session_queries(req.session_id);
+                RpcReply::Status(self.handle_close_session(req))
+            }
             DecodedRpcCall::RequestStatementId(session_id) => {
+                if self.verify_bound_session(conn_state, session_id).is_err() {
+                    return RpcReply::I64(-1);
+                }
                 let stmt_id = self.sessions.request_statement_id(session_id).unwrap_or(-1);
                 RpcReply::I64(stmt_id)
             }
             DecodedRpcCall::GetTimeZone(session_id) => {
+                if let Err(st) = self.verify_bound_session(conn_state, session_id) {
+                    return RpcReply::GetTimeZone(TsGetTimeZoneResp {
+                        status: st,
+                        time_zone: "UTC".into(),
+                    });
+                }
                 let resp = match self.sessions.get_time_zone(session_id) {
                     Ok(tz) => TsGetTimeZoneResp {
                         status: ok_status(),
@@ -474,6 +588,9 @@ impl ClientRpcServer {
                 RpcReply::GetTimeZone(resp)
             }
             DecodedRpcCall::SetTimeZone(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 let resp = match self
                     .sessions
                     .set_time_zone(req.session_id, req.time_zone.to_string())
@@ -488,132 +605,346 @@ impl ClientRpcServer {
             }
             DecodedRpcCall::EmptyOk => RpcReply::Status(ok_status()),
             DecodedRpcCall::CloseOperation(req) => {
+                let sess = match self.verify_bound_session(conn_state, req.session_id) {
+                    Ok(s) => s,
+                    Err(st) => return RpcReply::Status(st),
+                };
+                if let Some(stmt_id) = req.statement_id {
+                    self.sessions.remove_statement_id(req.session_id, stmt_id);
+                }
                 if let Some(qid) = req.query_id {
-                    self.query_manager.close_query(qid);
+                    let is_admin = self.is_admin_user(&sess.username, SystemPrivilege::Maintain);
+                    if let Err(e) =
+                        self.query_manager
+                            .close_query_for_session(req.session_id, is_admin, qid)
+                    {
+                        return RpcReply::Status(err_status(e.status_code(), e.to_string()));
+                    }
                 }
                 RpcReply::Status(ok_status())
             }
             DecodedRpcCall::FetchResults(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::FetchResults(TsFetchResultsResp {
+                        status: st,
+                        has_result_set: false,
+                        is_align: true,
+                        query_data_set: None,
+                        non_align_query_data_set: None,
+                        query_result: None,
+                        more_data: Some(false),
+                    });
+                }
                 RpcReply::FetchResults(self.handle_fetch_results(req))
             }
             DecodedRpcCall::ExecuteBatchStatement(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_execute_batch_statement_async(req).await)
             }
             DecodedRpcCall::FetchMetadata(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::FetchMetadata(TsFetchMetadataResp {
+                        status: st,
+                        metadata_in_json: None,
+                        columns_list: None,
+                        data_type: None,
+                    });
+                }
                 RpcReply::FetchMetadata(self.handle_fetch_metadata(req))
             }
             DecodedRpcCall::ExecuteStatement(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::ExecuteStatement(Box::new(TsExecuteStatementResp {
+                        status: st,
+                        ..Default::default()
+                    }));
+                }
                 RpcReply::ExecuteStatement(Box::new(self.handle_execute_statement_async(req).await))
             }
             DecodedRpcCall::InsertTablet(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_insert_tablet_async(req).await)
             }
             DecodedRpcCall::InsertTablets(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_insert_tablets_async(req).await)
             }
             DecodedRpcCall::InsertRecord(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_insert_record_async(req).await)
             }
             DecodedRpcCall::InsertRecords(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_insert_records_async(req).await)
             }
             DecodedRpcCall::InsertRecordsOfOneDevice(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_insert_records_of_one_device_async(req).await)
             }
             DecodedRpcCall::InsertStringRecord(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_insert_string_record_async(req).await)
             }
             DecodedRpcCall::InsertStringRecords(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_insert_string_records_async(req).await)
             }
-            DecodedRpcCall::InsertStringRecordsOfOneDevice(req) => RpcReply::Status(
-                self.handle_insert_string_records_of_one_device_async(req)
-                    .await,
-            ),
+            DecodedRpcCall::InsertStringRecordsOfOneDevice(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(
+                    self.handle_insert_string_records_of_one_device_async(req)
+                        .await,
+                )
+            }
             DecodedRpcCall::SetStorageGroup {
                 session_id,
                 storage_group,
-            } => RpcReply::Status(
-                self.handle_set_storage_group_async(session_id, storage_group)
-                    .await,
-            ),
+            } => {
+                if let Err(st) = self.verify_bound_session(conn_state, session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(
+                    self.handle_set_storage_group_async(session_id, storage_group)
+                        .await,
+                )
+            }
             DecodedRpcCall::DeleteStorageGroups {
                 session_id,
                 storage_groups,
-            } => RpcReply::Status(
-                self.handle_delete_storage_groups_async(session_id, storage_groups)
-                    .await,
-            ),
+            } => {
+                if let Err(st) = self.verify_bound_session(conn_state, session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(
+                    self.handle_delete_storage_groups_async(session_id, storage_groups)
+                        .await,
+                )
+            }
             DecodedRpcCall::CreateTimeseries(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_create_timeseries_async(req).await)
             }
             DecodedRpcCall::CreateAlignedTimeseries(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_create_aligned_timeseries_async(req).await)
             }
             DecodedRpcCall::CreateMultiTimeseries(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_create_multi_timeseries_async(req).await)
             }
             DecodedRpcCall::DeleteTimeseries { session_id, paths } => {
+                if let Err(st) = self.verify_bound_session(conn_state, session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_delete_timeseries_async(session_id, paths).await)
             }
-            DecodedRpcCall::DeleteData(req) => RpcReply::Status(self.handle_delete_data(req)),
-            DecodedRpcCall::ExecuteRawDataQuery(req) => RpcReply::ExecuteStatement(Box::new(
-                self.handle_execute_raw_data_query_async(req).await,
-            )),
-            DecodedRpcCall::ExecuteLastDataQuery(req) => RpcReply::ExecuteStatement(Box::new(
-                self.handle_execute_last_data_query_async(req).await,
-            )),
+            DecodedRpcCall::DeleteData(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(self.handle_delete_data_async(req).await)
+            }
+            DecodedRpcCall::ExecuteRawDataQuery(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::ExecuteStatement(Box::new(TsExecuteStatementResp {
+                        status: st,
+                        ..Default::default()
+                    }));
+                }
+                RpcReply::ExecuteStatement(Box::new(
+                    self.handle_execute_raw_data_query_async(req).await,
+                ))
+            }
+            DecodedRpcCall::ExecuteLastDataQuery(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::ExecuteStatement(Box::new(TsExecuteStatementResp {
+                        status: st,
+                        ..Default::default()
+                    }));
+                }
+                RpcReply::ExecuteStatement(Box::new(
+                    self.handle_execute_last_data_query_async(req).await,
+                ))
+            }
             DecodedRpcCall::ExecuteFastLastDataQueryForOnePrefixPath(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::ExecuteStatement(Box::new(TsExecuteStatementResp {
+                        status: st,
+                        ..Default::default()
+                    }));
+                }
                 RpcReply::ExecuteStatement(Box::new(
                     self.handle_execute_fast_last_prefix_async(req).await,
                 ))
             }
             DecodedRpcCall::ExecuteFastLastDataQueryForOneDevice(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::ExecuteStatement(Box::new(TsExecuteStatementResp {
+                        status: st,
+                        ..Default::default()
+                    }));
+                }
                 RpcReply::ExecuteStatement(Box::new(
                     self.handle_execute_fast_last_device_async(req).await,
                 ))
             }
-            DecodedRpcCall::ExecuteAggregationQuery(req) => RpcReply::ExecuteStatement(Box::new(
-                self.handle_execute_aggregation_query_async(req).await,
-            )),
+            DecodedRpcCall::ExecuteAggregationQuery(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::ExecuteStatement(Box::new(TsExecuteStatementResp {
+                        status: st,
+                        ..Default::default()
+                    }));
+                }
+                RpcReply::ExecuteStatement(Box::new(
+                    self.handle_execute_aggregation_query_async(req).await,
+                ))
+            }
             DecodedRpcCall::FetchAllConnectionsInfo => {
-                RpcReply::ConnectionInfo(self.handle_fetch_all_connections_info())
+                let Some(sess) = self.active_conn_session(conn_state) else {
+                    self.audit.record(
+                        "anonymous",
+                        "FETCH_CONNECTIONS",
+                        "fetchAllConnectionsInfo",
+                        TSStatusCode::NotLogin,
+                    );
+                    return RpcReply::AppException(
+                        "Not logged in: authentication required for fetchAllConnectionsInfo"
+                            .to_string(),
+                    );
+                };
+                RpcReply::ConnectionInfo(self.handle_fetch_all_connections_info(&sess))
             }
             DecodedRpcCall::GetBackupConfiguration => {
+                let Some(sess) = self.active_conn_session(conn_state) else {
+                    return RpcReply::BackupConfiguration(TsBackupConfigurationResp {
+                        status: err_status(
+                            TSStatusCode::NotLogin,
+                            "authentication required for getBackupConfiguration".to_string(),
+                        ),
+                        enable_operation_sync: None,
+                        secondary_address: None,
+                        secondary_port: None,
+                    });
+                };
+                if let Err(e) = self
+                    .auth
+                    .check_system_privilege(&sess.username, SystemPrivilege::Maintain)
+                {
+                    return RpcReply::BackupConfiguration(TsBackupConfigurationResp {
+                        status: err_status(e.status_code(), e.to_string()),
+                        enable_operation_sync: None,
+                        secondary_address: None,
+                        secondary_port: None,
+                    });
+                }
                 RpcReply::BackupConfiguration(self.handle_get_backup_configuration())
             }
             DecodedRpcCall::PrepareStatement(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Prepare(TsPrepareResp {
+                        status: st,
+                        parameter_count: None,
+                    });
+                }
                 RpcReply::Prepare(self.handle_prepare_statement(req))
             }
-            DecodedRpcCall::ExecutePreparedStatement(req) => RpcReply::ExecuteStatement(Box::new(
-                self.handle_execute_prepared_statement_async(req).await,
-            )),
+            DecodedRpcCall::ExecutePreparedStatement(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::ExecuteStatement(Box::new(TsExecuteStatementResp {
+                        status: st,
+                        ..Default::default()
+                    }));
+                }
+                RpcReply::ExecuteStatement(Box::new(
+                    self.handle_execute_prepared_statement_async(req).await,
+                ))
+            }
             DecodedRpcCall::DeallocatePreparedStatement(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
                 RpcReply::Status(self.handle_deallocate_prepared_statement(req))
             }
             DecodedRpcCall::CreateSchemaTemplate(req) => {
-                RpcReply::Status(self.handle_create_schema_template(req))
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(self.handle_create_schema_template_async(req).await)
             }
             DecodedRpcCall::AppendSchemaTemplate(req) => {
-                RpcReply::Status(self.handle_append_schema_template(req))
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(self.handle_append_schema_template_async(req).await)
             }
             DecodedRpcCall::PruneSchemaTemplate(req) => {
-                RpcReply::Status(self.handle_prune_schema_template(req))
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(self.handle_prune_schema_template_async(req).await)
             }
             DecodedRpcCall::QuerySchemaTemplate(req) => {
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::QueryTemplate(TsQueryTemplateResp {
+                        status: st,
+                        query_type: req.query_type,
+                        result: None,
+                        count: None,
+                        measurements: None,
+                    });
+                }
                 RpcReply::QueryTemplate(self.handle_query_schema_template(req))
             }
             DecodedRpcCall::SetSchemaTemplate(req) => {
-                RpcReply::Status(self.handle_set_schema_template(req))
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(self.handle_set_schema_template_async(req).await)
             }
             DecodedRpcCall::UnsetSchemaTemplate(req) => {
-                RpcReply::Status(self.handle_unset_schema_template(req))
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(self.handle_unset_schema_template_async(req).await)
             }
             DecodedRpcCall::DropSchemaTemplate(req) => {
-                RpcReply::Status(self.handle_drop_schema_template(req))
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(self.handle_drop_schema_template_async(req).await)
             }
             DecodedRpcCall::CreateTimeseriesUsingSchemaTemplate(req) => {
-                RpcReply::Status(self.handle_create_timeseries_using_schema_template(req))
+                if let Err(st) = self.verify_bound_session(conn_state, req.session_id) {
+                    return RpcReply::Status(st);
+                }
+                RpcReply::Status(
+                    self.handle_create_timeseries_using_schema_template_async(req)
+                        .await,
+                )
             }
             DecodedRpcCall::PipeTransfer(req) => RpcReply::PipeTransfer(handle_pipe_transfer(
                 self,
@@ -639,6 +970,83 @@ impl ClientRpcServer {
             DecodedRpcCall::Unknown(name) => {
                 warn!("unimplemented RPC method: {name}");
                 RpcReply::AppException(format!("Unknown or unimplemented method: {name}"))
+            }
+        }
+    }
+
+    async fn handle_open_session_async(&self, req: TsOpenSessionReq) -> TsOpenSessionResp {
+        if req.client_protocol != TsProtocolVersion::IOTDB_SERVICE_PROTOCOL_V3 {
+            return TsOpenSessionResp {
+                status: err_status(
+                    TSStatusCode::IncompatibleVersion,
+                    format!(
+                        "Unsupported protocol version {:?}, expected IOTDB_SERVICE_PROTOCOL_V3",
+                        req.client_protocol
+                    ),
+                ),
+                server_protocol_version: TsProtocolVersion::IOTDB_SERVICE_PROTOCOL_V3,
+                session_id: None,
+                configuration: None,
+            };
+        }
+
+        let mut dialect = SqlDialect::Tree;
+        let mut database: Option<String> = None;
+        if let Some(ref cfg) = req.configuration {
+            for (k, v) in cfg {
+                if k.as_str() == "sql_dialect" {
+                    dialect = SqlDialect::parse(v.as_str());
+                } else if k.as_str() == "db" {
+                    database = Some(v.to_string());
+                }
+            }
+        }
+
+        match self
+            .auth
+            .authenticate_async(
+                req.username.to_string(),
+                req.password.as_deref().unwrap_or("").to_string(),
+            )
+            .await
+        {
+            Ok(()) => {
+                self.audit.record(
+                    req.username.as_str(),
+                    "LOGIN",
+                    dialect.as_str(),
+                    TSStatusCode::SuccessStatus,
+                );
+                let session_id = self.sessions.create_authenticated_session(
+                    req.username.as_str(),
+                    req.zone_id.as_str(),
+                    dialect,
+                    database,
+                );
+                let mut cfg = AHashMap::default();
+                cfg.insert("version".into(), IOTDB_VERSION.into());
+                cfg.insert("timestamp_precision".into(), "ms".into());
+                cfg.insert("sql_dialect".into(), dialect.as_str().into());
+                TsOpenSessionResp {
+                    status: ok_status(),
+                    server_protocol_version: TsProtocolVersion::IOTDB_SERVICE_PROTOCOL_V3,
+                    session_id: Some(session_id),
+                    configuration: Some(cfg),
+                }
+            }
+            Err(e) => {
+                self.audit.record(
+                    req.username.as_str(),
+                    "LOGIN_FAILED",
+                    dialect.as_str(),
+                    e.status_code(),
+                );
+                TsOpenSessionResp {
+                    status: err_status(e.status_code(), e.to_string()),
+                    server_protocol_version: TsProtocolVersion::IOTDB_SERVICE_PROTOCOL_V3,
+                    session_id: None,
+                    configuration: None,
+                }
             }
         }
     }
@@ -838,21 +1246,62 @@ impl ClientRpcServer {
     }
 
     fn handle_fetch_metadata(&self, req: TsFetchMetadataReq) -> TsFetchMetadataResp {
+        let Some(sess) = self.sessions.get_session(req.session_id) else {
+            return TsFetchMetadataResp {
+                status: err_status(
+                    TSStatusCode::NotLogin,
+                    format!("session {} is not logged in", req.session_id),
+                ),
+                metadata_in_json: None,
+                columns_list: None,
+                data_type: None,
+            };
+        };
+        let username = sess.username.as_str();
         let kind = req.r#type.to_ascii_uppercase();
         let path_str = req
             .column_path
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("root.**");
+        let is_super = username == crate::auth::SUPER_USER;
         match kind.as_str() {
             "COLUMNS" | "ALL_COLUMNS" => {
                 let pat = iotdb_common::PartialPath::parse(path_str)
                     .unwrap_or_else(|_| iotdb_common::PartialPath::parse("root.**").unwrap());
+                if !is_super
+                    && req
+                        .column_path
+                        .as_deref()
+                        .is_some_and(|p| !p.is_empty() && p != "root.**")
+                    && self
+                        .auth
+                        .check_tree_privilege(username, &pat, TreePrivilege::ReadSchema)
+                        .is_err()
+                {
+                    return TsFetchMetadataResp {
+                        status: err_status(
+                            TSStatusCode::NoPermission,
+                            format!("No permissions for ReadSchema on {pat}"),
+                        ),
+                        metadata_in_json: None,
+                        columns_list: None,
+                        data_type: None,
+                    };
+                }
                 let cols: Vec<_> = self
                     .tree_schema
                     .show_timeseries(&pat, false, None)
                     .unwrap_or_default()
                     .into_iter()
+                    .filter(|s| {
+                        is_super
+                            || iotdb_common::PartialPath::parse(&s.full_path).is_ok_and(|p| {
+                                self.auth
+                                    .check_tree_privilege(username, &p, TreePrivilege::ReadSchema)
+                                    .is_ok()
+                            })
+                    })
                     .map(|s| s.full_path.into())
                     .collect();
                 TsFetchMetadataResp {
@@ -868,6 +1317,14 @@ impl ClientRpcServer {
                     .tree_schema
                     .list_databases(&pat)
                     .into_iter()
+                    .filter(|d| {
+                        is_super
+                            || iotdb_common::PartialPath::parse(&format!("{d}.**")).is_ok_and(|p| {
+                                self.auth
+                                    .check_tree_privilege(username, &p, TreePrivilege::ReadSchema)
+                                    .is_ok()
+                            })
+                    })
                     .map(|d| d.into())
                     .collect();
                 TsFetchMetadataResp {
@@ -880,6 +1337,22 @@ impl ClientRpcServer {
             "DATA_TYPE" => {
                 let pat = iotdb_common::PartialPath::parse(path_str)
                     .unwrap_or_else(|_| iotdb_common::PartialPath::parse("root.**").unwrap());
+                if !is_super
+                    && self
+                        .auth
+                        .check_tree_privilege(username, &pat, TreePrivilege::ReadSchema)
+                        .is_err()
+                {
+                    return TsFetchMetadataResp {
+                        status: err_status(
+                            TSStatusCode::NoPermission,
+                            format!("No permissions for ReadSchema on {pat}"),
+                        ),
+                        metadata_in_json: None,
+                        columns_list: None,
+                        data_type: None,
+                    };
+                }
                 let dt = self
                     .tree_schema
                     .show_timeseries(&pat, false, None)
@@ -896,7 +1369,19 @@ impl ClientRpcServer {
             }
             _ => {
                 let pat = iotdb_common::PartialPath::parse("root.**").unwrap();
-                let dbs = self.tree_schema.list_databases(&pat);
+                let dbs: Vec<String> = self
+                    .tree_schema
+                    .list_databases(&pat)
+                    .into_iter()
+                    .filter(|d| {
+                        is_super
+                            || iotdb_common::PartialPath::parse(&format!("{d}.**")).is_ok_and(|p| {
+                                self.auth
+                                    .check_tree_privilege(username, &p, TreePrivilege::ReadSchema)
+                                    .is_ok()
+                            })
+                    })
+                    .collect();
                 let json = serde_json::json!({ "databases": dbs }).to_string();
                 TsFetchMetadataResp {
                     status: ok_status(),
@@ -909,7 +1394,23 @@ impl ClientRpcServer {
     }
 
     fn handle_fetch_results(&self, req: TsFetchResultsReq) -> TsFetchResultsResp {
-        self.query_manager.fetch_next(req.query_id)
+        let Some(sess) = self.sessions.get_session(req.session_id) else {
+            return TsFetchResultsResp {
+                status: err_status(
+                    TSStatusCode::NotLogin,
+                    format!("session {} is not logged in", req.session_id),
+                ),
+                has_result_set: false,
+                is_align: true,
+                query_data_set: None,
+                non_align_query_data_set: None,
+                query_result: None,
+                more_data: Some(false),
+            };
+        };
+        let is_admin = self.is_admin_user(&sess.username, SystemPrivilege::Maintain);
+        self.query_manager
+            .fetch_next_for_session(req.session_id, is_admin, req.query_id)
     }
 
     async fn handle_execute_statement_async(
@@ -917,11 +1418,20 @@ impl ClientRpcServer {
         req: TsExecuteStatementReq,
     ) -> TsExecuteStatementResp {
         let started = std::time::Instant::now();
-        let session = self.sessions.get_session(req.session_id);
+        let Some(sess) = self.sessions.get_session(req.session_id) else {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::NotLogin,
+                    format!("session {} is not logged in", req.session_id),
+                ),
+                ..Default::default()
+            };
+        };
+        let session = Some(sess);
         let username = session
             .as_ref()
             .map(|s| s.username.clone())
-            .unwrap_or_else(|| "anonymous".to_string());
+            .unwrap_or_default();
         let upper = req
             .statement
             .trim()
@@ -929,7 +1439,7 @@ impl ClientRpcServer {
             .to_ascii_uppercase();
 
         if upper == "SHOW QUERIES" {
-            return self.handle_show_queries();
+            return self.handle_show_queries(&username);
         }
         if let Some(rest) = upper.strip_prefix("KILL QUERY ") {
             return self.handle_kill_query(&username, rest.trim(), &req.statement);
@@ -1015,6 +1525,27 @@ impl ClientRpcServer {
             }
         }
 
+        let running_guard =
+            self.query_manager
+                .register_running_query(req.session_id, &username, &req.statement);
+        let cancel_flag = running_guard.cancel_flag();
+        let query_opts = iotdb_query::QueryExecOptions {
+            memory_limit_bytes: (self.memory.max_bytes() as usize)
+                .clamp(16 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+            max_scan_rows: Some(DEFAULT_MAX_SCAN_ROWS),
+        };
+        let timeout_ms = self.query_manager.query_timeout_ms();
+        let timeout_handle = if timeout_ms > 0 {
+            let cf = Arc::clone(&cancel_flag);
+            Some(tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
+                cf.store(true, std::sync::atomic::Ordering::SeqCst);
+            }))
+        } else {
+            None
+        };
+
         let cluster_rt = self.cluster.read().clone();
         let mut resp = if let Some(rt) = cluster_rt {
             if let Some(ref sess) = session {
@@ -1046,7 +1577,7 @@ impl ClientRpcServer {
                     .await
                 }
             } else {
-                execute_statement_with_forecast_backend(
+                execute_statement_with_options(
                     &req.statement,
                     req.session_id,
                     req.statement_id,
@@ -1056,11 +1587,20 @@ impl ClientRpcServer {
                     Some(&self.auth),
                     Some(&self.audit),
                     Some(self.forecast_backend()),
+                    query_opts,
                 )
             }
         } else {
+            if let Some(h) = timeout_handle {
+                h.abort();
+            }
+            drop(running_guard);
             return self.handle_execute_statement(req);
         };
+        if let Some(h) = timeout_handle {
+            h.abort();
+        }
+        drop(running_guard);
 
         self.finalize_execute_statement_resp(
             req.session_id,
@@ -1122,11 +1662,20 @@ impl ClientRpcServer {
 
     fn handle_execute_statement(&self, req: TsExecuteStatementReq) -> TsExecuteStatementResp {
         let started = std::time::Instant::now();
-        let session = self.sessions.get_session(req.session_id);
+        let Some(sess) = self.sessions.get_session(req.session_id) else {
+            return TsExecuteStatementResp {
+                status: err_status(
+                    TSStatusCode::NotLogin,
+                    format!("session {} is not logged in", req.session_id),
+                ),
+                ..Default::default()
+            };
+        };
+        let session = Some(sess);
         let username = session
             .as_ref()
             .map(|s| s.username.clone())
-            .unwrap_or_else(|| "anonymous".to_string());
+            .unwrap_or_default();
         let upper = req
             .statement
             .trim()
@@ -1134,7 +1683,7 @@ impl ClientRpcServer {
             .to_ascii_uppercase();
 
         if upper == "SHOW QUERIES" {
-            return self.handle_show_queries();
+            return self.handle_show_queries(&username);
         }
         if let Some(rest) = upper.strip_prefix("KILL QUERY ") {
             return self.handle_kill_query(&username, rest.trim(), &req.statement);
@@ -1231,6 +1780,16 @@ impl ClientRpcServer {
             }
         }
 
+        let running_guard =
+            self.query_manager
+                .register_running_query(req.session_id, &username, &req.statement);
+        let query_opts = iotdb_query::QueryExecOptions {
+            memory_limit_bytes: (self.memory.max_bytes() as usize)
+                .clamp(16 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
+            cancel_flag: Some(running_guard.cancel_flag()),
+            max_scan_rows: Some(DEFAULT_MAX_SCAN_ROWS),
+        };
+
         let mut resp = if let Some(ref sess) = session {
             if sess.sql_dialect == SqlDialect::Tree {
                 let r = if let Some(inf_resp) =
@@ -1261,7 +1820,7 @@ impl ClientRpcServer {
                 }
                 r
             } else {
-                execute_statement_with_forecast_backend(
+                execute_statement_with_options(
                     &req.statement,
                     req.session_id,
                     req.statement_id,
@@ -1271,10 +1830,11 @@ impl ClientRpcServer {
                     Some(&self.auth),
                     Some(&self.audit),
                     Some(self.forecast_backend()),
+                    query_opts,
                 )
             }
         } else {
-            execute_statement_with_forecast_backend(
+            execute_statement_with_options(
                 &req.statement,
                 req.session_id,
                 req.statement_id,
@@ -1284,8 +1844,10 @@ impl ClientRpcServer {
                 Some(&self.auth),
                 Some(&self.audit),
                 Some(self.forecast_backend()),
+                query_opts,
             )
         };
+        drop(running_guard);
 
         let elapsed = started.elapsed();
         if resp.query_result.is_some() || resp.columns.is_some() {
@@ -1403,12 +1965,15 @@ impl ClientRpcServer {
         }
     }
 
-    fn handle_show_queries(&self) -> TsExecuteStatementResp {
+    fn handle_show_queries(&self, username: &str) -> TsExecuteStatementResp {
         use tsfile::enums::TSDataType;
         use tsfile::reader::TsValue;
         use tsfile::utils::Binary;
 
-        let active = self.query_manager.list_active_queries();
+        let is_admin = self.is_admin_user(username, SystemPrivilege::Maintain);
+        let active = self
+            .query_manager
+            .list_active_queries_for_user(username, is_admin);
         let row_cnt = active.len();
         let times = vec![0i64; row_cnt];
         let qids = active
@@ -2018,6 +2583,20 @@ impl ClientRpcServer {
         {
             return err_status(e.status_code(), e.to_string());
         }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "createTimeseries", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
         match execute_tree_create_timeseries(&req, &self.tree_schema) {
             Ok(()) => ok_status(),
             Err(e) => err_status(e.status_code(), e.to_string()),
@@ -2043,6 +2622,20 @@ impl ClientRpcServer {
                 .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteSchema)
         {
             return err_status(e.status_code(), e.to_string());
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "createAlignedTimeseries", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
         }
         match execute_tree_create_aligned_timeseries(&req, &self.tree_schema) {
             Ok(()) => ok_status(),
@@ -2071,6 +2664,24 @@ impl ClientRpcServer {
             {
                 return err_status(e.status_code(), e.to_string());
             }
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "createMultiTimeseries", &session.username, bytes)
+                .await
+            {
+                Ok(()) => TsStatus {
+                    code: TSStatusCode::SuccessStatus.code(),
+                    sub_status: Some(vec![ok_status(); req.paths.len()]),
+                    ..Default::default()
+                },
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
         }
         match execute_tree_create_multi_timeseries(&req, &self.tree_schema) {
             Ok((true, sub)) => TsStatus {
@@ -2480,6 +3091,278 @@ impl ClientRpcServer {
         ok_status()
     }
 
+    async fn handle_create_schema_template_async(
+        &self,
+        req: TsCreateSchemaTemplateReq,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "createSchemaTemplate", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
+        self.handle_create_schema_template(req)
+    }
+
+    async fn handle_append_schema_template_async(
+        &self,
+        req: TsAppendSchemaTemplateReq,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "appendSchemaTemplate", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
+        self.handle_append_schema_template(req)
+    }
+
+    async fn handle_prune_schema_template_async(&self, req: TsPruneSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "pruneSchemaTemplate", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
+        self.handle_prune_schema_template(req)
+    }
+
+    async fn handle_set_schema_template_async(&self, req: TsSetSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let mount_path = match PartialPath::parse(req.prefix_path.as_str()) {
+            Ok(p) => p,
+            Err(e) => return err_status(e.status_code(), e.to_string()),
+        };
+        if let Err(e) = self.auth.check_tree_privilege(
+            &session.username,
+            &mount_path,
+            TreePrivilege::WriteSchema,
+        ) {
+            return err_status(e.status_code(), e.to_string());
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "setSchemaTemplate", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
+        self.handle_set_schema_template(req)
+    }
+
+    async fn handle_unset_schema_template_async(&self, req: TsUnsetSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let mount_path = match PartialPath::parse(req.prefix_path.as_str()) {
+            Ok(p) => p,
+            Err(e) => return err_status(e.status_code(), e.to_string()),
+        };
+        if let Err(e) = self.auth.check_tree_privilege(
+            &session.username,
+            &mount_path,
+            TreePrivilege::WriteSchema,
+        ) {
+            return err_status(e.status_code(), e.to_string());
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "unsetSchemaTemplate", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
+        self.handle_unset_schema_template(req)
+    }
+
+    async fn handle_drop_schema_template_async(&self, req: TsDropSchemaTemplateReq) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        if let Some(st) = self.check_template_rpc_priv(&session.username) {
+            return st;
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(self, "dropSchemaTemplate", &session.username, bytes)
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
+        self.handle_drop_schema_template(req)
+    }
+
+    async fn handle_create_timeseries_using_schema_template_async(
+        &self,
+        req: TCreateTimeseriesUsingSchemaTemplateReq,
+    ) -> TsStatus {
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        for dev in &req.device_path_list {
+            let dev_path = match PartialPath::parse(dev.as_str()) {
+                Ok(p) => p,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            if let Err(e) = self.auth.check_tree_privilege(
+                &session.username,
+                &dev_path,
+                TreePrivilege::WriteSchema,
+            ) {
+                return err_status(e.status_code(), e.to_string());
+            }
+        }
+        let cluster_rt = self.cluster.read().clone();
+        if let Some(rt) = cluster_rt {
+            let bytes = match crate::cluster::encode_thrift_msg(&req) {
+                Ok(b) => b,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            return match rt
+                .broadcast_thrift_ddl(
+                    self,
+                    "createTimeseriesUsingSchemaTemplate",
+                    &session.username,
+                    bytes,
+                )
+                .await
+            {
+                Ok(()) => ok_status(),
+                Err(e) => err_status(e.status_code(), e.to_string()),
+            };
+        }
+        self.handle_create_timeseries_using_schema_template(req)
+    }
+
+    async fn handle_delete_data_async(&self, req: TsDeleteDataReq) -> TsStatus {
+        let t0 = std::time::Instant::now();
+        let Some(session) = self.sessions.get_session(req.session_id) else {
+            return err_status(
+                TSStatusCode::NotLogin,
+                format!("session {} is not logged in", req.session_id),
+            );
+        };
+        let paths: Vec<String> = req.paths.iter().map(|s| s.to_string()).collect();
+        for p in &paths {
+            let pat = match PartialPath::parse(p) {
+                Ok(p) => p,
+                Err(e) => return err_status(e.status_code(), e.to_string()),
+            };
+            if let Err(e) =
+                self.auth
+                    .check_tree_privilege(&session.username, &pat, TreePrivilege::WriteData)
+            {
+                return err_status(e.status_code(), e.to_string());
+            }
+        }
+        let cluster_rt = self.cluster.read().clone();
+        let res = if let Some(rt) = cluster_rt {
+            rt.execute_thrift_delete_data(self, &req, &session.username)
+                .await
+        } else {
+            execute_tree_delete_data(
+                &paths,
+                req.start_time,
+                req.end_time,
+                &self.tree_schema,
+                &self.storage,
+                &self.tree_last_cache,
+            )
+        };
+        self.write_latency.observe(t0.elapsed());
+        match res {
+            Ok(()) => ok_status(),
+            Err(e) => err_status(e.status_code(), e.to_string()),
+        }
+    }
+
+    #[allow(dead_code)]
     fn handle_delete_data(&self, req: TsDeleteDataReq) -> TsStatus {
         let t0 = std::time::Instant::now();
         let Some(session) = self.sessions.get_session(req.session_id) else {
@@ -2741,20 +3624,27 @@ impl ClientRpcServer {
             .await
     }
 
-    fn handle_fetch_all_connections_info(&self) -> TsConnectionInfoResp {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+    fn handle_fetch_all_connections_info(
+        &self,
+        caller: &crate::session::ClientSession,
+    ) -> TsConnectionInfoResp {
+        let is_admin = self.is_admin_user(&caller.username, SystemPrivilege::ManageUser)
+            || self.is_admin_user(&caller.username, SystemPrivilege::Maintain);
         let list = self
             .sessions
             .list_sessions()
             .into_iter()
-            .map(|s| TsConnectionInfo {
-                user_name: s.username.into(),
-                log_in_time: now_ms,
-                connection_id: format!("session-{}", s.session_id).into(),
-                r#type: TsConnectionType::THRIFT_BASED,
+            .filter(|s| is_admin || s.username == caller.username)
+            .map(|s| {
+                // Never expose the raw `session_id` over `fetchAllConnectionsInfo` (defense in depth
+                // alongside TCP connection-to-session binding).
+                let masked = (s.session_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                TsConnectionInfo {
+                    user_name: s.username.into(),
+                    log_in_time: self.sessions.session_login_time_ms(s.session_id),
+                    connection_id: format!("conn-{masked:016x}").into(),
+                    r#type: TsConnectionType::THRIFT_BASED,
+                }
             })
             .collect();
         TsConnectionInfoResp {
@@ -2868,8 +3758,8 @@ impl ClientRpcServer {
                 "last_value".into(),
             ],
             timestamp_precision: "ms".into(),
-            max_concurrent_client_num: Some(65535),
-            is_read_only: Some(false),
+            max_concurrent_client_num: Some(self.max_connections.min(i32::MAX as usize) as i32),
+            is_read_only: Some(self.storage.is_read_only()),
             build_info: Some(format!("iotdb-rust-{IOTDB_VERSION}").into()),
             thrift_max_frame_size: Some(MAX_FRAME_SIZE as i32),
             ..Default::default()

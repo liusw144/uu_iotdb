@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use iotdb_common::security::cluster_transport::{ClusterSecurityConfig, ClusterTlsFiles};
 use iotdb_common::{
     default_advertise_host, format_host_port, parse_host_port, strip_ipv6_brackets,
 };
@@ -50,6 +51,24 @@ struct Args {
     /// DataNode heartbeat liveness timeout in milliseconds
     #[arg(long, default_value_t = 5000)]
     heartbeat_timeout_ms: i64,
+    /// Shared secret token authenticating internal cluster Control (10710) and Raft (10720) ports; also reads `IOTDB_CLUSTER_TOKEN` env var
+    #[arg(long)]
+    cluster_token: Option<String>,
+    /// PEM certificate chain for internal cluster TLS/mTLS
+    #[arg(long)]
+    cluster_tls_cert: Option<PathBuf>,
+    /// PEM private key for internal cluster TLS/mTLS
+    #[arg(long)]
+    cluster_tls_key: Option<PathBuf>,
+    /// PEM CA bundle for internal cluster TLS/mTLS peer verification
+    #[arg(long)]
+    cluster_tls_ca: Option<PathBuf>,
+    /// Optional SNI server name override for outbound cluster TLS connections
+    #[arg(long)]
+    cluster_tls_server_name: Option<String>,
+    /// Maximum concurrent inbound TCP connections per internal listener
+    #[arg(long, default_value_t = 1024)]
+    max_connections: usize,
 }
 
 fn parse_peer_map(raw: Option<&str>) -> BTreeMap<i32, String> {
@@ -101,8 +120,37 @@ async fn main() -> Result<()> {
     let raft_peers = parse_peer_map(args.peers.as_deref());
     let mut control_peers = parse_peer_map(args.control_peers.as_deref());
 
+    let cluster_tls = match (
+        &args.cluster_tls_cert,
+        &args.cluster_tls_key,
+        &args.cluster_tls_ca,
+    ) {
+        (Some(cert), Some(key), Some(ca)) => Some(ClusterTlsFiles {
+            cert_path: cert.clone(),
+            key_path: key.clone(),
+            ca_path: ca.clone(),
+            server_name: args.cluster_tls_server_name.clone(),
+            require_client_auth: true,
+        }),
+        (None, None, None) => None,
+        _ => {
+            anyhow::bail!(
+                "--cluster-tls-cert, --cluster-tls-key, and --cluster-tls-ca must all be specified together"
+            );
+        }
+    };
+    let cluster_sec = Arc::new(ClusterSecurityConfig::build(
+        args.cluster_token
+            .clone()
+            .or_else(|| std::env::var("IOTDB_CLUSTER_TOKEN").ok()),
+        cluster_tls.as_ref(),
+        args.max_connections,
+    )?);
+
     let mut members: BTreeSet<i32> = [args.node_id].into_iter().collect();
-    let transport = Arc::new(TcpRaftTransport::new(Duration::from_millis(900)));
+    let transport = Arc::new(
+        TcpRaftTransport::new(Duration::from_millis(900)).with_security(Arc::clone(&cluster_sec)),
+    );
 
     for (&peer_id, addr_str) in &raft_peers {
         members.insert(peer_id);
@@ -172,6 +220,7 @@ async fn main() -> Result<()> {
         Arc::clone(&pm),
         control_peers,
     ));
+    control_srv.set_security(Arc::clone(&cluster_sec));
     let proc_exec = Arc::new(ProcedureExecutor::open(
         args.data_dir.join("cn_proc.redb"),
         Arc::clone(&raft),
@@ -216,6 +265,6 @@ async fn main() -> Result<()> {
         wait_for_shutdown_signal().await;
         let _ = tx.send(true);
     });
-    TcpRaftServer::serve(raft_listener, raft, rx).await?;
+    TcpRaftServer::serve_with_security(raft_listener, raft, cluster_sec, rx).await?;
     Ok(())
 }

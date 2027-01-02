@@ -64,6 +64,17 @@ pub fn check_tree_ddl_or_dml_rbac(auth: &Authorizer, user: &str, sql: &str) -> R
             let pat = PartialPath::parse(&device_path)?;
             auth.check_tree_privilege(user, &pat, TreePrivilege::WriteData)
         }
+        TreeStatement::DeleteData { paths, .. } => {
+            for p in paths {
+                let pat = PartialPath::parse(&p)?;
+                auth.check_tree_privilege(user, &pat, TreePrivilege::WriteData)?;
+            }
+            Ok(())
+        }
+        TreeStatement::SetTtl { path, .. } | TreeStatement::UnsetTtl { path } => {
+            let pat = PartialPath::parse(&path)?;
+            auth.check_tree_privilege(user, &pat, TreePrivilege::WriteSchema)
+        }
         TreeStatement::Flush { .. } => auth.check_system_privilege(user, SystemPrivilege::Maintain),
         _ => Ok(()),
     }

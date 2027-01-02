@@ -7,7 +7,7 @@ rust-version.workspace = true
 description = "Apache IoTDB 2.0.12 consensus layer (SimpleConsensus, Raft, IoTConsensus)"
 
 [dependencies]
-iotdb-common.workspace = true
+iotdb-common = { workspace = true, features = ["net-security"] }
 parking_lot.workspace = true
 redb.workspace = true
 serde.workspace = true

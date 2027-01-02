@@ -111,11 +111,23 @@ struct ExecutionStatusResp {
 /// `/rest/v1/*`, `/rest/v2/*`, and `/rest/table/v1/*` endpoints.
 pub struct RestServer {
     server: Arc<ClientRpcServer>,
+    conn_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl RestServer {
     pub fn new(server: Arc<ClientRpcServer>) -> Self {
-        Self { server }
+        let max_conns = server.max_connections().max(1);
+        Self {
+            server,
+            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_conns)),
+        }
+    }
+
+    pub fn with_max_connections(server: Arc<ClientRpcServer>, max_connections: usize) -> Self {
+        Self {
+            server,
+            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
+        }
     }
 
     pub async fn serve(
@@ -142,9 +154,14 @@ impl RestServer {
                 }
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
+                    let Ok(permit) = Arc::clone(&self.conn_semaphore).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let this = Arc::clone(&self);
                     let tls_acc = tls.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         match tls_acc {
                             Some(acceptor) => {
                                 if let Ok(tls_stream) = acceptor.accept(stream).await {
@@ -238,6 +255,27 @@ impl RestServer {
                 let _ = stream.shutdown().await;
                 return Ok(());
             }
+            let _body_mem_guard = if content_len > 0 {
+                match self.server.memory.try_reserve(content_len as u64) {
+                    Ok(g) => Some(g),
+                    Err(_) => {
+                        let resp_body = serde_json::to_vec(&json!(ExecutionStatusResp {
+                            code: TSStatusCode::MppMemoryNotEnough.code(),
+                            message: "MemoryManager rejected REST request body".to_string(),
+                        }))?;
+                        let hdr = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
 
             let (body_vec, consumed_bytes) = if is_chunked {
                 loop {
@@ -271,6 +309,27 @@ impl RestServer {
 
             // Retain any pipelined / next-request bytes in `raw`.
             raw.drain(..consumed_bytes);
+            let _chunked_mem_guard = if is_chunked && !body_vec.is_empty() {
+                match self.server.memory.try_reserve(body_vec.len() as u64) {
+                    Ok(g) => Some(g),
+                    Err(_) => {
+                        let resp_body = serde_json::to_vec(&json!(ExecutionStatusResp {
+                            code: TSStatusCode::MppMemoryNotEnough.code(),
+                            message: "MemoryManager rejected chunked REST request body".to_string(),
+                        }))?;
+                        let hdr = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
 
             let (status_code, status_text, resp_json) = self
                 .dispatch(
@@ -349,7 +408,12 @@ impl RestServer {
                 );
             }
         };
-        if let Err(e) = self.server.auth.authenticate(&username, &password) {
+        if let Err(e) = self
+            .server
+            .auth
+            .authenticate_async(username.clone(), password.clone())
+            .await
+        {
             self.server
                 .audit
                 .record(&username, "REST_AUTH", path, e.status_code());
@@ -424,7 +488,7 @@ impl RestServer {
                 r
             }
             ("POST", "/grafana/v2/node") => {
-                let r = self.handle_grafana_node(body);
+                let r = self.handle_grafana_node(&username, body);
                 self.server.query_latency.observe(t0.elapsed());
                 r
             }
@@ -1220,7 +1284,7 @@ impl RestServer {
             .await
     }
 
-    fn handle_grafana_node(&self, body: &[u8]) -> (u16, &'static str, Value) {
+    fn handle_grafana_node(&self, username: &str, body: &[u8]) -> (u16, &'static str, Value) {
         let segs: Vec<String> = match serde_json::from_slice(body) {
             Ok(v) => v,
             Err(e) => {
@@ -1243,21 +1307,54 @@ impl RestServer {
         let Ok(pat) = PartialPath::parse(&pat_str) else {
             return (200, "OK", json!([]));
         };
+        let subtree_pat =
+            PartialPath::parse(&format!("{prefix}.**")).unwrap_or_else(|_| pat.clone());
+        let is_super = username == crate::auth::SUPER_USER;
+        let has_subtree_perm = is_super
+            || self
+                .server
+                .auth
+                .check_tree_privilege(username, &subtree_pat, TreePrivilege::ReadSchema)
+                .is_ok();
         let mut children = std::collections::BTreeSet::new();
         let depth = prefix.split('.').count();
-        for ts in self
+        let all_series = self
             .server
             .tree_schema
-            .show_timeseries(
-                &PartialPath::parse(&format!("{prefix}.**")).unwrap_or(pat),
-                false,
-                None,
-            )
-            .unwrap_or_default()
-        {
+            .show_timeseries(&subtree_pat, false, None)
+            .unwrap_or_default();
+        let mut any_authorized = has_subtree_perm;
+        for ts in all_series {
+            let allowed = has_subtree_perm
+                || PartialPath::parse(&ts.full_path).is_ok_and(|p| {
+                    self.server
+                        .auth
+                        .check_tree_privilege(username, &p, TreePrivilege::ReadSchema)
+                        .is_ok()
+                });
+            if !allowed {
+                continue;
+            }
+            any_authorized = true;
             if let Some(node) = ts.full_path.split('.').nth(depth) {
                 children.insert(node.to_string());
             }
+        }
+        if !any_authorized {
+            self.server.audit.record(
+                username,
+                "REST_GRAFANA_NODE",
+                &prefix,
+                TSStatusCode::NoPermission,
+            );
+            return (
+                403,
+                "Forbidden",
+                json!(ExecutionStatusResp {
+                    code: TSStatusCode::NoPermission.code(),
+                    message: format!("No permissions for ReadSchema on {prefix}.**"),
+                }),
+            );
         }
         let arr: Vec<Value> = children.into_iter().map(Value::String).collect();
         (200, "OK", Value::Array(arr))

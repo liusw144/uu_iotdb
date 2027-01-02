@@ -164,6 +164,7 @@ async fn ldap_v3_simple_bind_external_auth_integration() {
             port: ldap_port,
             bind_dn_template: "uid={username},ou=users,dc=corp,dc=local".to_string(),
             timeout_ms: 3_000,
+            ..Default::default()
         }))));
 
     // 1. Valid LDAP user succeeds even without prior local `CREATE USER`.

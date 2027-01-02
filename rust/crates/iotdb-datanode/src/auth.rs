@@ -3,20 +3,40 @@
 // - iotdb-core/node-commons/src/main/java/org/apache/iotdb/commons/auth/entity/PrivilegeType.java
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/plan/relational/security/TreeAccessCheckContext.java
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use iotdb_common::security::{
+    constant_time_eq, hash_password_pbkdf2, hmac_sha256_tag, random_bytes,
+    restrict_file_permissions_owner_only, verify_password_pbkdf2, PBKDF2_PREFIX,
+};
 use iotdb_common::{IoTDBError, PartialPath, Result, TSStatusCode};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 
 pub const SUPER_USER: &str = "root";
 pub const DEFAULT_ROOT_PASSWORD: &str = "root";
+/// Default minimum password length for newly created or rotated user passwords.
+pub const DEFAULT_MIN_PASSWORD_LEN: usize = 6;
+/// Consecutive failed logins before exponential lockout backoff activates.
+const LOGIN_BACKOFF_THRESHOLD: u32 = 5;
+/// Rolling window for consecutive failed login attempts.
+const LOGIN_BACKOFF_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum exponential login lockout duration.
+const LOGIN_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Maximum in-memory keyed-HMAC verified-credential cache entries.
+const MAX_VERIFIED_CACHE_ENTRIES: usize = 4096;
+/// RFC 4511 LDAP StartTLS Extended Operation OID.
+const LDAP_STARTTLS_OID: &str = "1.3.6.1.4.1.1466.20037";
 
 /// System-wide RBAC privileges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -196,7 +216,8 @@ impl PrivilegeSet {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserRecord {
     pub name: String,
-    /// Hex-encoded MD5 hash matching Java `AuthUtils.encryptPassword`.
+    /// Password digest: salted PBKDF2-HMAC-SHA256 (`pbkdf2_sha256$...`) or legacy 32-char MD5 hex
+    /// (transparently upgraded to PBKDF2-HMAC-SHA256 on successful authentication).
     pub password_hash: String,
     pub roles: BTreeSet<String>,
     pub privileges: PrivilegeSet,
@@ -220,7 +241,8 @@ pub trait ExternalAuthProvider: Send + Sync {
     fn authenticate(&self, username: &str, password: &str) -> Result<()>;
 }
 
-/// Configuration for [`LdapAuthProvider`] performing RFC 4511 LDAP v3 Simple Bind.
+/// Configuration for [`LdapAuthProvider`] performing RFC 4511 LDAP v3 Simple Bind
+/// over plain TCP, LDAPS (`use_tls = true`), or RFC 4511 StartTLS (`start_tls = true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LdapAuthConfig {
     pub host: String,
@@ -228,6 +250,15 @@ pub struct LdapAuthConfig {
     /// Distinguished Name template containing `{username}`, e.g. `"uid={username},ou=users,dc=example,dc=com"`.
     pub bind_dn_template: String,
     pub timeout_ms: u64,
+    /// Connect immediately over TLS (LDAPS, typically port 636).
+    #[serde(default)]
+    pub use_tls: bool,
+    /// Upgrade a plaintext LDAP connection via RFC 4511 StartTLS (`1.3.6.1.4.1.1466.20037`).
+    #[serde(default)]
+    pub start_tls: bool,
+    /// PEM CA bundle used to verify the LDAP server certificate when `use_tls` or `start_tls` is enabled.
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
 }
 
 impl Default for LdapAuthConfig {
@@ -237,11 +268,15 @@ impl Default for LdapAuthConfig {
             port: 389,
             bind_dn_template: "uid={username},ou=users,dc=iotdb,dc=local".to_string(),
             timeout_ms: 5_000,
+            use_tls: false,
+            start_tls: false,
+            ca_cert_path: None,
         }
     }
 }
 
-/// Zero-dependency pure-Rust RFC 4511 LDAP v3 Simple Bind external authenticator.
+/// Zero-dependency pure-Rust RFC 4511 LDAP v3 Simple Bind external authenticator
+/// supporting LDAPS and StartTLS via `rustls`.
 pub struct LdapAuthProvider {
     config: LdapAuthConfig,
 }
@@ -257,6 +292,11 @@ impl LdapAuthProvider {
 
     /// Encodes an RFC 4511 LDAP v3 `BindRequest` (`messageID = 1`, `version = 3`, simple bind).
     pub fn encode_simple_bind_request(dn: &str, password: &str) -> Vec<u8> {
+        Self::encode_simple_bind_request_with_id(1, dn, password)
+    }
+
+    /// Encodes an RFC 4511 LDAP v3 `BindRequest` with an explicit `messageID`.
+    pub fn encode_simple_bind_request_with_id(msg_id: u8, dn: &str, password: &str) -> Vec<u8> {
         let mut bind_body = Vec::new();
         // version INTEGER 3
         bind_body.extend_from_slice(&[0x02, 0x01, 0x03]);
@@ -266,14 +306,54 @@ impl LdapAuthProvider {
         encode_ber_tlv(0x80, password.as_bytes(), &mut bind_body);
 
         let mut msg_body = Vec::new();
-        // messageID INTEGER 1
-        msg_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        // messageID INTEGER
+        msg_body.extend_from_slice(&[0x02, 0x01, msg_id]);
         // protocolOp [APPLICATION 0] SEQUENCE (BindRequest = 0x60)
         encode_ber_tlv(0x60, &bind_body, &mut msg_body);
 
         let mut out = Vec::new();
         encode_ber_tlv(0x30, &msg_body, &mut out);
         out
+    }
+
+    /// Encodes an RFC 4511 `ExtendedRequest` (`0x77`) initiating StartTLS (`1.3.6.1.4.1.1466.20037`).
+    pub fn encode_starttls_request(msg_id: u8) -> Vec<u8> {
+        let mut ext_body = Vec::new();
+        // requestName [0] LDAPOID
+        encode_ber_tlv(0x80, LDAP_STARTTLS_OID.as_bytes(), &mut ext_body);
+        let mut msg_body = Vec::new();
+        msg_body.extend_from_slice(&[0x02, 0x01, msg_id]);
+        encode_ber_tlv(0x77, &ext_body, &mut msg_body);
+        let mut out = Vec::new();
+        encode_ber_tlv(0x30, &msg_body, &mut out);
+        out
+    }
+
+    /// Parses an RFC 4511 `ExtendedResponse` (`0x78`) and returns its `resultCode`.
+    pub fn decode_extended_response_code(resp: &[u8]) -> Result<u8> {
+        let (tag, msg_body, _) = decode_ber_tlv(resp)?;
+        if tag != 0x30 {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("unexpected LDAP StartTLS outer BER tag 0x{tag:02x}"),
+            ));
+        }
+        let (_, _, rest) = decode_ber_tlv(msg_body)?;
+        let (op_tag, op_body, _) = decode_ber_tlv(rest)?;
+        if op_tag != 0x78 {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("unexpected LDAP ExtendedResponse tag 0x{op_tag:02x}"),
+            ));
+        }
+        let (rc_tag, rc_val, _) = decode_ber_tlv(op_body)?;
+        if rc_tag != 0x0A || rc_val.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                "malformed LDAP resultCode in ExtendedResponse",
+            ));
+        }
+        Ok(rc_val[0])
     }
 
     /// Parses an RFC 4511 `BindResponse` (`0x30 -> [messageID, 0x61 -> [ENUMERATED resultCode, ...]]`)
@@ -306,11 +386,80 @@ impl LdapAuthProvider {
         }
         Ok(rc_val[0])
     }
+
+    fn build_tls_client_connection(&self) -> Result<ClientConnection> {
+        let ca_path = self.config.ca_cert_path.as_ref().ok_or_else(|| {
+            IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                "LDAP TLS/StartTLS requires ca_cert_path to verify the LDAP server certificate",
+            )
+        })?;
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("open LDAP CA cert {}: {e}", ca_path.display()),
+                )
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("parse LDAP CA cert {}: {e}", ca_path.display()),
+                )
+            })?;
+        if ca_certs.is_empty() {
+            return Err(IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("no PEM certificates found in LDAP CA {}", ca_path.display()),
+            ));
+        }
+        let mut roots = RootCertStore::empty();
+        for cert in ca_certs {
+            roots.add(cert).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("add LDAP CA cert to root store: {e}"),
+                )
+            })?;
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAP TLS protocol config failed: {e}"),
+                )
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let sni_host = iotdb_common::strip_ipv6_brackets(&self.config.host).to_string();
+        let server_name = ServerName::try_from(sni_host.clone()).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("invalid LDAP TLS server name '{sni_host}': {e}"),
+            )
+        })?;
+        ClientConnection::new(Arc::new(cfg), server_name).map_err(|e| {
+            IoTDBError::status(
+                TSStatusCode::WrongLoginPassword,
+                format!("LDAP TLS client connection init failed: {e}"),
+            )
+        })
+    }
 }
 
 impl ExternalAuthProvider for LdapAuthProvider {
     fn provider_name(&self) -> &'static str {
-        "LDAP"
+        if self.config.use_tls {
+            "LDAPS"
+        } else if self.config.start_tls {
+            "LDAP+StartTLS"
+        } else {
+            "LDAP"
+        }
     }
 
     fn authenticate(&self, username: &str, password: &str) -> Result<()> {
@@ -325,7 +474,6 @@ impl ExternalAuthProvider for LdapAuthProvider {
             .config
             .bind_dn_template
             .replace("{username}", &escaped_user);
-        let req = Self::encode_simple_bind_request(&dn, password);
         let timeout = Duration::from_millis(self.config.timeout_ms.max(200));
         let addr_str = format!("{}:{}", self.config.host, self.config.port);
         let addr = addr_str
@@ -346,14 +494,69 @@ impl ExternalAuthProvider for LdapAuthProvider {
         })?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
-        stream.write_all(&req).map_err(|e| {
-            IoTDBError::status(
-                TSStatusCode::WrongLoginPassword,
-                format!("LDAP write BindRequest failed: {e}"),
-            )
-        })?;
-        let frame = read_ldap_ber_frame(&mut stream)?;
-        let code = Self::decode_bind_response_code(&frame)?;
+
+        let code = if self.config.use_tls {
+            let conn = self.build_tls_client_connection()?;
+            let mut tls_stream = StreamOwned::new(conn, stream);
+            let req = Self::encode_simple_bind_request(&dn, password);
+            tls_stream.write_all(&req).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAPS write BindRequest failed: {e}"),
+                )
+            })?;
+            tls_stream.flush().map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAPS flush BindRequest failed: {e}"),
+                )
+            })?;
+            let frame = read_ldap_ber_frame(&mut tls_stream)?;
+            Self::decode_bind_response_code(&frame)?
+        } else if self.config.start_tls {
+            let start_req = Self::encode_starttls_request(1);
+            stream.write_all(&start_req).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAP write StartTLS request failed: {e}"),
+                )
+            })?;
+            let ext_frame = read_ldap_ber_frame(&mut stream)?;
+            let ext_rc = Self::decode_extended_response_code(&ext_frame)?;
+            if ext_rc != 0 {
+                return Err(IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAP StartTLS rejected by server (resultCode={ext_rc})"),
+                ));
+            }
+            let conn = self.build_tls_client_connection()?;
+            let mut tls_stream = StreamOwned::new(conn, stream);
+            let req = Self::encode_simple_bind_request_with_id(2, &dn, password);
+            tls_stream.write_all(&req).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAP StartTLS write BindRequest failed: {e}"),
+                )
+            })?;
+            tls_stream.flush().map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAP StartTLS flush BindRequest failed: {e}"),
+                )
+            })?;
+            let frame = read_ldap_ber_frame(&mut tls_stream)?;
+            Self::decode_bind_response_code(&frame)?
+        } else {
+            let req = Self::encode_simple_bind_request(&dn, password);
+            stream.write_all(&req).map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("LDAP write BindRequest failed: {e}"),
+                )
+            })?;
+            let frame = read_ldap_ber_frame(&mut stream)?;
+            Self::decode_bind_response_code(&frame)?
+        };
         if code == 0 {
             Ok(())
         } else {
@@ -388,7 +591,7 @@ pub fn escape_ldap_dn_value(raw: &str) -> String {
     out
 }
 
-fn read_ldap_ber_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+fn read_ldap_ber_frame<R: Read>(stream: &mut R) -> Result<Vec<u8>> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).map_err(|e| {
         IoTDBError::status(
@@ -492,11 +695,54 @@ fn decode_ber_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     Ok((tag, &input[hdr_len..hdr_len + len], &input[hdr_len + len..]))
 }
 
+#[derive(Debug, Clone)]
+struct FailedLoginState {
+    consecutive_failures: u32,
+    last_failure: Instant,
+    locked_until: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordVerifyOutcome {
+    MatchedCurrent,
+    MatchedLegacyMd5,
+    Mismatch,
+}
+
+fn verify_stored_password(password: &str, stored_hash: &str) -> PasswordVerifyOutcome {
+    if stored_hash.is_empty() {
+        return PasswordVerifyOutcome::Mismatch;
+    }
+    if stored_hash.starts_with(PBKDF2_PREFIX) {
+        if verify_password_pbkdf2(password, stored_hash) {
+            PasswordVerifyOutcome::MatchedCurrent
+        } else {
+            PasswordVerifyOutcome::Mismatch
+        }
+    } else {
+        // Legacy 32-char unsalted MD5 hex (Java IoTDB migration compatibility), checked in
+        // constant time and transparently upgraded to PBKDF2-HMAC-SHA256 upon login.
+        let computed = md5_hex(password.as_bytes());
+        if constant_time_eq(stored_hash.as_bytes(), computed.as_bytes()) {
+            PasswordVerifyOutcome::MatchedLegacyMd5
+        } else {
+            PasswordVerifyOutcome::Mismatch
+        }
+    }
+}
+
+type UserRevocationHook = Arc<dyn Fn(&str, Option<i64>) + Send + Sync>;
+
 /// Thread-safe RBAC Authorizer for both Tree-Model and Table-Model IoTDB 2.0.12.
 pub struct Authorizer {
     snapshot_path: Option<PathBuf>,
     state: RwLock<AuthState>,
     external_auth: RwLock<Option<Arc<dyn ExternalAuthProvider>>>,
+    min_password_len: AtomicUsize,
+    failed_logins: Mutex<HashMap<String, FailedLoginState>>,
+    verified_cache_key: [u8; 32],
+    verified_cache: Mutex<HashMap<String, [u8; 32]>>,
+    on_user_revoked: RwLock<Option<UserRevocationHook>>,
 }
 
 impl Default for Authorizer {
@@ -506,6 +752,12 @@ impl Default for Authorizer {
 }
 
 impl Authorizer {
+    fn new_cache_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        let _ = random_bytes(&mut key);
+        key
+    }
+
     pub fn new_in_memory() -> Self {
         let mut state = AuthState::default();
         ensure_root_user(&mut state);
@@ -513,6 +765,11 @@ impl Authorizer {
             snapshot_path: None,
             state: RwLock::new(state),
             external_auth: RwLock::new(None),
+            min_password_len: AtomicUsize::new(DEFAULT_MIN_PASSWORD_LEN),
+            failed_logins: Mutex::new(HashMap::new()),
+            verified_cache_key: Self::new_cache_key(),
+            verified_cache: Mutex::new(HashMap::new()),
+            on_user_revoked: RwLock::new(None),
         }
     }
 
@@ -546,7 +803,31 @@ impl Authorizer {
             snapshot_path: Some(snap),
             state: RwLock::new(state),
             external_auth: RwLock::new(None),
+            min_password_len: AtomicUsize::new(DEFAULT_MIN_PASSWORD_LEN),
+            failed_logins: Mutex::new(HashMap::new()),
+            verified_cache_key: Self::new_cache_key(),
+            verified_cache: Mutex::new(HashMap::new()),
+            on_user_revoked: RwLock::new(None),
         })
+    }
+
+    /// Configures minimum password length enforced by `create_user` and `alter_user_password`.
+    pub fn set_min_password_len(&self, min_len: usize) {
+        self.min_password_len
+            .store(min_len.max(4), Ordering::Relaxed);
+    }
+
+    /// Registers a hook invoked whenever a user is dropped or their password is rotated so active
+    /// sessions and query cursors can be revoked immediately.
+    pub fn set_user_revocation_hook(&self, hook: Option<UserRevocationHook>) {
+        *self.on_user_revoked.write() = hook;
+    }
+
+    fn notify_user_revoked(&self, username: &str, preserve_session_id: Option<i64>) {
+        self.verified_cache.lock().remove(username);
+        if let Some(hook) = self.on_user_revoked.read().clone() {
+            hook(username, preserve_session_id);
+        }
     }
 
     /// Configures an optional external enterprise authentication provider (e.g. [`LdapAuthProvider`]).
@@ -565,16 +846,160 @@ impl Authorizer {
         iotdb_common::atomic_write_synced(snap, &bytes).map_err(|e| {
             IoTDBError::status(TSStatusCode::AuthIoException, format!("persist auth: {e}"))
         })?;
+        restrict_file_permissions_owner_only(snap);
         Ok(())
+    }
+
+    fn check_login_backoff(&self, username: &str) -> Result<()> {
+        let now = Instant::now();
+        let mut map = self.failed_logins.lock();
+        if let Some(st) = map.get(username) {
+            if let Some(until) = st.locked_until {
+                if now < until {
+                    let wait_ms = until.duration_since(now).as_millis().max(1);
+                    return Err(IoTDBError::status(
+                        TSStatusCode::WrongLoginPassword,
+                        format!(
+                            "Too many failed login attempts for user '{username}'; retry after {wait_ms}ms"
+                        ),
+                    ));
+                }
+            }
+            if now.duration_since(st.last_failure) > LOGIN_BACKOFF_WINDOW {
+                map.remove(username);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_login_failure(&self, username: &str) {
+        let now = Instant::now();
+        let mut map = self.failed_logins.lock();
+        if map.len() > 8192 {
+            map.retain(|_, v| now.duration_since(v.last_failure) <= LOGIN_BACKOFF_WINDOW);
+        }
+        let st = map
+            .entry(username.to_string())
+            .or_insert_with(|| FailedLoginState {
+                consecutive_failures: 0,
+                last_failure: now,
+                locked_until: None,
+            });
+        if now.duration_since(st.last_failure) > LOGIN_BACKOFF_WINDOW {
+            st.consecutive_failures = 0;
+            st.locked_until = None;
+        }
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        st.last_failure = now;
+        if st.consecutive_failures >= LOGIN_BACKOFF_THRESHOLD {
+            let exp = (st.consecutive_failures - LOGIN_BACKOFF_THRESHOLD).min(5);
+            let delay = Duration::from_secs(1u64 << exp).min(LOGIN_BACKOFF_MAX);
+            st.locked_until = Some(now + delay);
+        }
+    }
+
+    fn clear_login_failures(&self, username: &str) {
+        self.failed_logins.lock().remove(username);
+    }
+
+    fn check_verified_cache(&self, username: &str, stored_hash: &str, password: &str) -> bool {
+        let candidate = hmac_sha256_tag(
+            &self.verified_cache_key,
+            &[
+                username.as_bytes(),
+                stored_hash.as_bytes(),
+                password.as_bytes(),
+            ],
+        );
+        let cache = self.verified_cache.lock();
+        cache
+            .get(username)
+            .is_some_and(|cached| constant_time_eq(cached, &candidate))
+    }
+
+    fn put_verified_cache(&self, username: &str, stored_hash: &str, password: &str) {
+        let tag = hmac_sha256_tag(
+            &self.verified_cache_key,
+            &[
+                username.as_bytes(),
+                stored_hash.as_bytes(),
+                password.as_bytes(),
+            ],
+        );
+        let mut cache = self.verified_cache.lock();
+        if cache.len() >= MAX_VERIFIED_CACHE_ENTRIES && !cache.contains_key(username) {
+            cache.clear();
+        }
+        cache.insert(username.to_string(), tag);
+    }
+
+    fn verify_local_user_password(&self, username: &str, password: &str) -> Result<bool> {
+        let stored_hash = {
+            let guard = self.state.read();
+            let user = guard.users.get(username).ok_or_else(|| {
+                IoTDBError::status(
+                    TSStatusCode::UserNotExist,
+                    format!("User '{username}' does not exist"),
+                )
+            })?;
+            user.password_hash.clone()
+        };
+        if stored_hash.starts_with(PBKDF2_PREFIX)
+            && self.check_verified_cache(username, &stored_hash, password)
+        {
+            return Ok(true);
+        }
+        match verify_stored_password(password, &stored_hash) {
+            PasswordVerifyOutcome::MatchedCurrent => {
+                self.put_verified_cache(username, &stored_hash, password);
+                Ok(true)
+            }
+            PasswordVerifyOutcome::MatchedLegacyMd5 => {
+                // Transparently upgrade legacy unsalted MD5 hash to salted PBKDF2-HMAC-SHA256.
+                let upgraded = hash_password_pbkdf2(password);
+                {
+                    let mut guard = self.state.write();
+                    if let Some(u) = guard.users.get_mut(username) {
+                        if u.password_hash == stored_hash {
+                            u.password_hash = upgraded.clone();
+                            let _ = self.persist_locked(&guard);
+                        }
+                    }
+                }
+                self.put_verified_cache(username, &upgraded, password);
+                Ok(true)
+            }
+            PasswordVerifyOutcome::Mismatch => Ok(false),
+        }
+    }
+
+    /// Async wrapper offloading PBKDF2/LDAP verification to `spawn_blocking` so Tokio worker
+    /// threads are never blocked during authentication.
+    pub async fn authenticate_async(
+        self: &Arc<Self>,
+        username: String,
+        password: String,
+    ) -> Result<()> {
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || me.authenticate(&username, &password))
+            .await
+            .map_err(|e| {
+                IoTDBError::status(
+                    TSStatusCode::InternalServerError,
+                    format!("auth task join error: {e}"),
+                )
+            })?
     }
 
     /// Authenticates `username` with plaintext `password` (delegating non-root users to the
     /// configured [`ExternalAuthProvider`] when enabled, with local RBAC fallback).
     pub fn authenticate(&self, username: &str, password: &str) -> Result<()> {
+        self.check_login_backoff(username)?;
         if username != SUPER_USER {
             if let Some(ext) = self.external_auth.read().clone() {
                 match ext.authenticate(username, password) {
                     Ok(()) => {
+                        self.clear_login_failures(username);
                         let exists = self.state.read().users.contains_key(username);
                         if !exists {
                             let mut guard = self.state.write();
@@ -593,43 +1018,49 @@ impl Authorizer {
                     }
                     Err(ext_err) => {
                         // Fall back to locally created RBAC user if one exists with a local password hash.
-                        let guard = self.state.read();
-                        if let Some(local_user) = guard.users.get(username) {
-                            if !local_user.password_hash.is_empty()
-                                && local_user.password_hash == md5_hex(password.as_bytes())
-                            {
-                                return Ok(());
-                            }
+                        if let Ok(true) = self.verify_local_user_password(username, password) {
+                            self.clear_login_failures(username);
+                            return Ok(());
                         }
+                        self.record_login_failure(username);
                         return Err(ext_err);
                     }
                 }
             }
         }
-        let guard = self.state.read();
-        let user = guard.users.get(username).ok_or_else(|| {
-            IoTDBError::status(
-                TSStatusCode::UserNotExist,
-                format!("User '{username}' does not exist"),
-            )
-        })?;
-        let hash = md5_hex(password.as_bytes());
-        if user.password_hash != hash {
+        match self.verify_local_user_password(username, password) {
+            Ok(true) => {
+                self.clear_login_failures(username);
+                Ok(())
+            }
+            Ok(false) => {
+                self.record_login_failure(username);
+                Err(IoTDBError::status(
+                    TSStatusCode::WrongLoginPassword,
+                    format!("Authentication failed for user '{username}'"),
+                ))
+            }
+            Err(e) => {
+                self.record_login_failure(username);
+                Err(e)
+            }
+        }
+    }
+
+    fn validate_password_policy(&self, password: &str) -> Result<()> {
+        let min_len = self.min_password_len.load(Ordering::Relaxed);
+        if password.len() < min_len || password.trim().is_empty() {
             return Err(IoTDBError::status(
-                TSStatusCode::WrongLoginPassword,
-                format!("Authentication failed for user '{username}'"),
+                TSStatusCode::IllegalPassword,
+                format!("password length must be at least {min_len} non-whitespace characters"),
             ));
         }
         Ok(())
     }
 
     pub fn create_user(&self, username: &str, password: &str) -> Result<()> {
-        if password.len() < 4 {
-            return Err(IoTDBError::status(
-                TSStatusCode::IllegalPassword,
-                "password length must be at least 4 characters",
-            ));
-        }
+        self.validate_password_policy(password)?;
+        let hash = hash_password_pbkdf2(password);
         let mut guard = self.state.write();
         if guard.users.contains_key(username) {
             return Err(IoTDBError::status(
@@ -641,11 +1072,12 @@ impl Authorizer {
             username.to_string(),
             UserRecord {
                 name: username.to_string(),
-                password_hash: md5_hex(password.as_bytes()),
+                password_hash: hash,
                 roles: BTreeSet::new(),
                 privileges: PrivilegeSet::default(),
             },
         );
+        self.verified_cache.lock().remove(username);
         self.persist_locked(&guard)
     }
 
@@ -663,16 +1095,24 @@ impl Authorizer {
                 format!("User '{username}' does not exist"),
             ));
         }
-        self.persist_locked(&guard)
+        let res = self.persist_locked(&guard);
+        drop(guard);
+        self.notify_user_revoked(username, None);
+        res
     }
 
     pub fn alter_user_password(&self, username: &str, new_password: &str) -> Result<()> {
-        if new_password.len() < 4 {
-            return Err(IoTDBError::status(
-                TSStatusCode::IllegalPassword,
-                "password length must be at least 4 characters",
-            ));
-        }
+        self.alter_user_password_preserving_session(username, new_password, None)
+    }
+
+    pub fn alter_user_password_preserving_session(
+        &self,
+        username: &str,
+        new_password: &str,
+        preserve_session_id: Option<i64>,
+    ) -> Result<()> {
+        self.validate_password_policy(new_password)?;
+        let hash = hash_password_pbkdf2(new_password);
         let mut guard = self.state.write();
         let user = guard.users.get_mut(username).ok_or_else(|| {
             IoTDBError::status(
@@ -680,8 +1120,11 @@ impl Authorizer {
                 format!("User '{username}' does not exist"),
             )
         })?;
-        user.password_hash = md5_hex(new_password.as_bytes());
-        self.persist_locked(&guard)
+        user.password_hash = hash;
+        let res = self.persist_locked(&guard);
+        drop(guard);
+        self.notify_user_revoked(username, preserve_session_id);
+        res
     }
 
     pub fn create_role(&self, role_name: &str) -> Result<()> {
@@ -1201,7 +1644,7 @@ fn ensure_root_user(state: &mut AuthState) {
         .entry(SUPER_USER.to_string())
         .or_insert_with(|| UserRecord {
             name: SUPER_USER.to_string(),
-            password_hash: md5_hex(DEFAULT_ROOT_PASSWORD.as_bytes()),
+            password_hash: hash_password_pbkdf2(DEFAULT_ROOT_PASSWORD),
             roles: BTreeSet::new(),
             privileges: PrivilegeSet::default(),
         });

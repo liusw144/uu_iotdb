@@ -1210,7 +1210,8 @@ impl TreeParser {
     }
 
     fn collect_until_top_keywords(&mut self, stop_kws: &[&str]) -> Result<String> {
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
+        let mut prev_allows_unary_minus = true;
         let mut depth = 0usize;
         while !self.at_eof() && !matches!(self.peek().kind, TokenKind::Semi) {
             if depth == 0 && stop_kws.iter().any(|kw| self.peek().is_keyword(kw)) {
@@ -1218,6 +1219,15 @@ impl TreeParser {
             }
             let tok = self.advance();
             update_depth(&tok.kind, &mut depth)?;
+            if prev_allows_unary_minus && matches!(tok.kind, TokenKind::Minus) {
+                if let TokenKind::Number(_) = &self.peek().kind {
+                    let num_tok = self.advance();
+                    parts.push(format!("-{}", num_tok.text()));
+                    prev_allows_unary_minus = false;
+                    continue;
+                }
+            }
+            prev_allows_unary_minus = token_allows_unary_minus(&tok.kind);
             parts.push(tok.text());
         }
         if depth != 0 {
@@ -1227,17 +1237,57 @@ impl TreeParser {
     }
 
     fn collect_balanced_until_eof(&mut self) -> Result<String> {
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
+        let mut prev_allows_unary_minus = true;
         let mut depth = 0usize;
         while !self.at_eof() && !matches!(self.peek().kind, TokenKind::Semi) {
             let tok = self.advance();
             update_depth(&tok.kind, &mut depth)?;
+            if prev_allows_unary_minus && matches!(tok.kind, TokenKind::Minus) {
+                if let TokenKind::Number(_) = &self.peek().kind {
+                    let num_tok = self.advance();
+                    parts.push(format!("-{}", num_tok.text()));
+                    prev_allows_unary_minus = false;
+                    continue;
+                }
+            }
+            prev_allows_unary_minus = token_allows_unary_minus(&tok.kind);
             parts.push(tok.text());
         }
         if depth != 0 {
             return Err(self.err("unbalanced parentheses/brackets in statement"));
         }
         Ok(parts.join(" "))
+    }
+}
+
+fn token_allows_unary_minus(kind: &TokenKind) -> bool {
+    match kind {
+        TokenKind::Eq
+        | TokenKind::EqEq
+        | TokenKind::Neq
+        | TokenKind::Lt
+        | TokenKind::Le
+        | TokenKind::Gt
+        | TokenKind::Ge
+        | TokenKind::LParen
+        | TokenKind::LBracket
+        | TokenKind::Comma
+        | TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::Star
+        | TokenKind::Slash
+        | TokenKind::Percent
+        | TokenKind::AndAnd
+        | TokenKind::OrOr => true,
+        TokenKind::Word(w) => {
+            w.eq_ignore_ascii_case("AND")
+                || w.eq_ignore_ascii_case("OR")
+                || w.eq_ignore_ascii_case("NOT")
+                || w.eq_ignore_ascii_case("BETWEEN")
+                || w.eq_ignore_ascii_case("KEEP")
+        }
+        _ => false,
     }
 }
 

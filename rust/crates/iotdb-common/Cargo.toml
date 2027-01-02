@@ -9,12 +9,17 @@ description = "Common status codes, configuration, and utilities for IoTDB Rust 
 [features]
 default = []
 java-compat = ["tsfile/java-compat"]
+net-security = ["dep:rustls", "dep:tokio-rustls", "dep:tokio"]
 
 [dependencies]
 bytes.workspace = true
 parking_lot.workspace = true
+ring.workspace = true
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 tracing.workspace = true
 tsfile.workspace = true
 

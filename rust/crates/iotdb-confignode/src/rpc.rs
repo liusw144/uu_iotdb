@@ -148,6 +148,7 @@ pub struct ConfigControlServer {
     pub partition_manager: Arc<PartitionManager>,
     pub control_peers: Arc<BTreeMap<i32, String>>,
     procedure_executor: RwLock<Option<Arc<ProcedureExecutor>>>,
+    security: RwLock<Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>>,
     /// Lock serializing write proposals so concurrent DataNode allocations don't race IDs.
     write_lock: tokio::sync::Mutex<()>,
 }
@@ -169,8 +170,20 @@ impl ConfigControlServer {
             partition_manager,
             control_peers: Arc::new(control_peers),
             procedure_executor: RwLock::new(None),
+            security: RwLock::new(Arc::new(
+                iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(
+                ),
+            )),
             write_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Configures TLS/mTLS, shared cluster token, and connection concurrency limits on port 10710.
+    pub fn set_security(
+        &self,
+        security: Arc<iotdb_common::security::cluster_transport::ClusterSecurityConfig>,
+    ) {
+        *self.security.write() = security;
     }
 
     /// Attaches a persistent [`ProcedureExecutor`] (`cn_proc.redb`) for two-phase distributed DDL
@@ -243,6 +256,20 @@ impl ConfigControlServer {
                     // Allow read-only fallback if no leader is visible yet, otherwise redirect to leader
                     // so callers see the freshest committed state.
                     if self.leader_control_addr().is_some() {
+                        return self.not_leader_resp();
+                    }
+                    return ConfigControlResponse::Overview(self.build_overview());
+                }
+                // Linearizable ReadIndex check on multi-node clusters: verify quorum leadership
+                // before serving cluster topology so a partitioned stale leader never serves stale state.
+                if self.raft.members().len() > 1 {
+                    let raft = Arc::clone(&self.raft);
+                    let confirmed = tokio::task::spawn_blocking(move || raft.confirm_leadership())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .is_some();
+                    if !confirmed {
                         return self.not_leader_resp();
                     }
                 }
@@ -379,8 +406,10 @@ impl ConfigControlServer {
                 }
                 let _guard = self.write_lock.lock().await;
                 let pm = Arc::clone(&self.partition_manager);
-                let running_count = self.sm.running_data_nodes().len().max(1);
-                let eff_rf = replication_factor.max(1).min(running_count);
+                // Strictly honor the requested replication factor (never silently downgrade to RF=1
+                // when `running_count < replication_factor`; PartitionManager returns NoEnoughDataNode
+                // for new region allocations while continuing to serve existing partitions).
+                let eff_rf = replication_factor.max(1);
                 let res = tokio::task::spawn_blocking(move || {
                     pm.get_or_create_data_partition(&database, &device_id, timestamp, eff_rf)
                 })
@@ -703,6 +732,13 @@ impl ConfigControlServer {
         listener: TcpListener,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
+        use iotdb_common::security::cluster_transport::{
+            accept_cluster_stream, read_authed_frame_len_async,
+        };
+        let sec_snapshot = self.security.read().clone();
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(
+            sec_snapshot.effective_max_connections(),
+        ));
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -711,19 +747,34 @@ impl ConfigControlServer {
                     }
                 }
                 res = listener.accept() => {
-                    let (mut stream, _) = res?;
-                    let _ = stream.set_nodelay(true);
+                    let (raw_stream, _) = res?;
+                    let _ = raw_stream.set_nodelay(true);
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(raw_stream);
+                        continue;
+                    };
                     let this = Arc::clone(&self);
+                    let sec = this.security.read().clone();
                     tokio::spawn(async move {
-                        let mut len_buf = [0u8; 4];
-                        if tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.read_exact(&mut len_buf))
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .is_none()
+                        let _permit = permit;
+                        let mut stream = match tokio::time::timeout(
+                            CONTROL_IO_TIMEOUT,
+                            accept_cluster_stream(raw_stream, &sec),
+                        )
+                        .await
                         {
-                            return;
-                        }
+                            Ok(Ok(s)) => s,
+                            _ => return,
+                        };
+                        let len_buf = match tokio::time::timeout(
+                            CONTROL_IO_TIMEOUT,
+                            read_authed_frame_len_async(&mut stream, &sec),
+                        )
+                        .await
+                        {
+                            Ok(Ok(b)) => b,
+                            _ => return,
+                        };
                         let len = u32::from_be_bytes(len_buf) as usize;
                         if len == 0 || len > MAX_CONTROL_FRAME_BYTES {
                             return;
@@ -813,6 +864,22 @@ impl ConfigControlClient {
         endpoint: &str,
         req: &ConfigControlRequest,
     ) -> Result<ConfigControlResponse> {
+        Self::send_once_with_security(
+            endpoint,
+            req,
+            &iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(),
+        )
+        .await
+    }
+
+    pub async fn send_once_with_security(
+        endpoint: &str,
+        req: &ConfigControlRequest,
+        security: &iotdb_common::security::cluster_transport::ClusterSecurityConfig,
+    ) -> Result<ConfigControlResponse> {
+        use iotdb_common::security::cluster_transport::{
+            connect_cluster_stream, write_cluster_token_async,
+        };
         let addrs: Vec<std::net::SocketAddr> = endpoint
             .to_socket_addrs()
             .map_err(|e| {
@@ -852,7 +919,7 @@ impl ConfigControlClient {
                 }
             }
         }
-        let mut stream = connected.ok_or_else(|| {
+        let raw_stream = connected.ok_or_else(|| {
             last_err.unwrap_or_else(|| {
                 IoTDBError::status(
                     TSStatusCode::InternalRequestTimeOut,
@@ -860,11 +927,13 @@ impl ConfigControlClient {
                 )
             })
         })?;
-        let _ = stream.set_nodelay(true);
+        let _ = raw_stream.set_nodelay(true);
+        let mut stream = connect_cluster_stream(raw_stream, endpoint, security).await?;
         let payload = serde_json::to_vec(req).map_err(|e| {
             IoTDBError::status(TSStatusCode::InternalServerError, format!("encode: {e}"))
         })?;
         tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+            write_cluster_token_async(&mut stream, security).await?;
             stream
                 .write_all(&(payload.len() as u32).to_be_bytes())
                 .await?;
@@ -904,6 +973,19 @@ impl ConfigControlClient {
         seeds: &[String],
         req: &ConfigControlRequest,
     ) -> Result<ConfigControlResponse> {
+        Self::call_any_with_security(
+            seeds,
+            req,
+            &iotdb_common::security::cluster_transport::ClusterSecurityConfig::insecure_default(),
+        )
+        .await
+    }
+
+    pub async fn call_any_with_security(
+        seeds: &[String],
+        req: &ConfigControlRequest,
+        security: &iotdb_common::security::cluster_transport::ClusterSecurityConfig,
+    ) -> Result<ConfigControlResponse> {
         let mut last_err: Option<IoTDBError> = None;
         let max_attempts = match req {
             ConfigControlRequest::GetOrCreateDataPartition { .. }
@@ -914,11 +996,11 @@ impl ConfigControlClient {
         for attempt in 0..max_attempts {
             let mut saw_not_leader = false;
             for seed in seeds {
-                match Self::send_once(seed, req).await {
+                match Self::send_once_with_security(seed, req, security).await {
                     Ok(ConfigControlResponse::NotLeader {
                         leader_control_addr: Some(leader_addr),
                         ..
-                    }) => match Self::send_once(&leader_addr, req).await {
+                    }) => match Self::send_once_with_security(&leader_addr, req, security).await {
                         Ok(resp) if !matches!(resp, ConfigControlResponse::NotLeader { .. }) => {
                             return Ok(resp);
                         }
@@ -982,8 +1064,25 @@ async fn sync_cn_status(srv: &ConfigControlServer, cn_id: i32, target: NodeStatu
     }
 }
 
+const CONFIGNODE_RAFT_SNAPSHOT_LOG_THRESHOLD: usize = 1000;
+
+fn next_randomized_election_timeout(base: Duration, node_id: i32) -> Duration {
+    let base_ms = base.as_millis() as u64;
+    let jitter_span = (base_ms / 2).max(200);
+    let mut rnd = [0u8; 8];
+    let rand_u64 = if iotdb_common::security::random_bytes(&mut rnd).is_ok() {
+        u64::from_le_bytes(rnd)
+    } else {
+        (node_id.unsigned_abs() as u64)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(now_epoch_ms() as u64)
+    };
+    let jitter_ms = rand_u64 % jitter_span;
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
 /// Spawns the background Raft leader-heartbeat, follower-election, ConfigNode peer health,
-/// and DataNode liveness watchdog loops for multi-node ConfigNode deployments.
+/// periodic Raft log compaction, and DataNode liveness watchdog loops for multi-node ConfigNode deployments.
 pub fn spawn_confignode_background_tasks(
     srv: Arc<ConfigControlServer>,
     configured_cns: Vec<ConfigNodeLocation>,
@@ -993,9 +1092,7 @@ pub fn spawn_confignode_background_tasks(
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let node_id = srv.node_id;
-    // Stagger election timeout per node_id to avoid split-vote ties.
-    let stagger_ms = ((node_id.unsigned_abs() as u64) % 7) * 350;
-    let election_timeout = base_election_timeout + Duration::from_millis(stagger_ms);
+    let mut election_timeout = next_randomized_election_timeout(base_election_timeout, node_id);
 
     // Spawn independent liveness watchdog task so connect timeouts on dead peers
     // never delay Raft heartbeats or elections.
@@ -1117,6 +1214,9 @@ pub fn spawn_confignode_background_tasks(
                         let term = srv.raft.current_term();
                         if term != last_seeded_term {
                             last_seeded_term = term;
+                            // Immediately initialize DataNode heartbeat grace window on the newly
+                            // promoted Leader so healthy DataNodes never flap to Unknown!
+                            srv.node_manager.refresh_all_running_heartbeats(now_epoch_ms());
                             let _guard = srv.write_lock.lock().await;
                             // Raft §5.4.2 new-term barrier: commit one entry in the new term so
                             // all log entries from prior terms (including in-flight Procedures)
@@ -1157,14 +1257,31 @@ pub fn spawn_confignode_background_tasks(
                                 }
                             }
                         }
+                        // Periodic Raft log compaction: snapshot once uncompacted log grows past threshold.
+                        if srv.raft.log_len() >= CONFIGNODE_RAFT_SNAPSHOT_LOG_THRESHOLD {
+                            let raft_snap = Arc::clone(&srv.raft);
+                            if let Ok(Ok(idx)) =
+                                tokio::task::spawn_blocking(move || raft_snap.trigger_snapshot())
+                                    .await
+                            {
+                                info!(node_id, snapshot_index = idx, "Compacted ConfigNode Raft log via snapshot");
+                            }
+                        }
                     } else if srv.raft.members().len() > 1
                         && srv.raft.leader_heartbeat_elapsed() > election_timeout
                     {
                         let raft = Arc::clone(&srv.raft);
-                        let won = tokio::task::spawn_blocking(move || raft.campaign().unwrap_or(false))
-                            .await
-                            .unwrap_or(false);
+                        let lease = base_election_timeout;
+                        let won = tokio::task::spawn_blocking(move || {
+                            raft.campaign_with_pre_vote(lease).unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        // Re-randomize timeout after every election attempt to break split-vote ties.
+                        election_timeout =
+                            next_randomized_election_timeout(base_election_timeout, node_id);
                         if won {
+                            srv.node_manager.refresh_all_running_heartbeats(now_epoch_ms());
                             info!(node_id, term = srv.raft.current_term(), "ConfigNode elected Raft Leader");
                             let raft2 = Arc::clone(&srv.raft);
                             let _ = tokio::task::spawn_blocking(move || raft2.replicate_all()).await;

@@ -521,11 +521,31 @@ impl Accumulator for ModeAcc {
     }
 
     fn state(&mut self) -> DfResult<Vec<ScalarValue>> {
-        Ok(vec![self.evaluate()?])
+        let encoded = serde_json::to_string(&self.counts)
+            .map_err(|e| DataFusionError::Execution(format!("mode state serialize error: {e}")))?;
+        Ok(vec![ScalarValue::Utf8(Some(encoded))])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> DfResult<()> {
-        self.update_batch(states)
+        let arr = states[0]
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| DataFusionError::Execution("mode merge state expects string".into()))?;
+        for i in 0..arr.len() {
+            if arr.is_null(i) {
+                continue;
+            }
+            let raw = arr.value(i);
+            if let Ok(map) = serde_json::from_str::<HashMap<String, usize>>(raw) {
+                for (k, c) in map {
+                    *self.counts.entry(k).or_insert(0) += c;
+                }
+            } else {
+                // Backward-compatible fallback if a single raw value is ever passed
+                *self.counts.entry(raw.to_string()).or_insert(0) += 1;
+            }
+        }
+        Ok(())
     }
 }
 

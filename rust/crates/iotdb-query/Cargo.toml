@@ -11,12 +11,15 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 async-trait = "0.1"
 datafusion.workspace = true
+futures = "0.3"
 iotdb-common.workspace = true
 iotdb-plan-serde.workspace = true
 iotdb-schema.workspace = true
 iotdb-sql.workspace = true
 iotdb-storage.workspace = true
 parking_lot.workspace = true
+serde_json.workspace = true
+sqlparser.workspace = true
 tsfile.workspace = true
 
 [dev-dependencies]

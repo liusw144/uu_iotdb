@@ -123,8 +123,8 @@ pub fn write_table_batch(
         schemas.push(MeasurementSchema::new(
             normalize_ident(&col.name),
             col.data_type,
-            TSEncoding::Plain,
-            CompressionType::Uncompressed,
+            default_table_encoding(col.data_type),
+            default_table_compression(col.data_type),
             None,
         ));
         categories.push(match col.category {
@@ -164,9 +164,11 @@ pub fn write_table_batch(
             column_categories: categories,
         };
         let region = storage.get_or_open_region(&db_meta)?;
-        region
-            .lock()
-            .write(&WritePlanNode::RelationalInsertTablet(node))?;
+        iotdb_storage::DataRegion::write_with_group_commit(
+            &region,
+            &WritePlanNode::RelationalInsertTablet(node),
+        )?;
+        let _ = storage.maybe_auto_flush_throttled();
         if let Some((ref names, ref ts_ref, ref cols_ref)) = trigger_capture {
             storage.triggers.fire_table_write(
                 TriggerEvent::AfterInsert,
@@ -810,4 +812,19 @@ fn bad_ts(s: &str) -> IoTDBError {
         TSStatusCode::IllegalParameter,
         format!("invalid timestamp/date literal '{s}'"),
     )
+}
+
+/// Default TsFile column encoding for table-model fields by data type (mirrors IoTDB defaults).
+pub(crate) fn default_table_encoding(dt: TSDataType) -> TSEncoding {
+    match dt {
+        TSDataType::Int32 | TSDataType::Int64 => TSEncoding::Ts2Diff,
+        TSDataType::Float | TSDataType::Double => TSEncoding::Gorilla,
+        TSDataType::Boolean => TSEncoding::Rle,
+        _ => TSEncoding::Plain,
+    }
+}
+
+/// Default TsFile column compression for table-model fields (`LZ4`, the IoTDB 2.x default).
+pub(crate) fn default_table_compression(_dt: TSDataType) -> CompressionType {
+    CompressionType::Lz4
 }

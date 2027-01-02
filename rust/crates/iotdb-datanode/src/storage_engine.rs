@@ -50,6 +50,7 @@ pub struct StorageEngine {
     ttl_purged_files_total: AtomicU64,
     memtable_flush_threshold_bytes: AtomicU64,
     auto_flushes_total: AtomicU64,
+    auto_flush_check_counter: AtomicU64,
     pub pipe_hub: Arc<PipeEventHub>,
     pub triggers: Arc<TriggerRuntime>,
 }
@@ -71,6 +72,7 @@ impl StorageEngine {
             ttl_purged_files_total: AtomicU64::new(0),
             memtable_flush_threshold_bytes: AtomicU64::new(256 * 1024 * 1024),
             auto_flushes_total: AtomicU64::new(0),
+            auto_flush_check_counter: AtomicU64::new(0),
             pipe_hub: Arc::new(PipeEventHub::new()),
             triggers: Arc::new(triggers),
         }
@@ -100,6 +102,24 @@ impl StorageEngine {
     /// Checks whether active MemTable memory exceeds the configured watermark and, if so,
     /// synchronously flushes dirty regions to TsFiles (applying natural write backpressure).
     pub fn maybe_auto_flush(&self) -> Result<bool> {
+        self.maybe_auto_flush_inner()
+    }
+
+    /// Throttled variant for hot write paths (Thrift / Table / REST / MQTT): only inspects the
+    /// global MemTable watermark every 32nd call to keep the per-write cost negligible.
+    pub fn maybe_auto_flush_throttled(&self) -> Result<bool> {
+        if self
+            .auto_flush_check_counter
+            .fetch_add(1, Ordering::Relaxed)
+            % 32
+            != 0
+        {
+            return Ok(false);
+        }
+        self.maybe_auto_flush_inner()
+    }
+
+    fn maybe_auto_flush_inner(&self) -> Result<bool> {
         let threshold = self.memtable_flush_threshold_bytes.load(Ordering::Relaxed);
         if threshold == 0 {
             return Ok(false);
@@ -160,7 +180,8 @@ impl StorageEngine {
             let inner_tasks = reg
                 .lock()
                 .prepare_inner_compaction_tasks(min_file_num, max_file_num);
-            for pending in inner_tasks {
+            let mut inner_iter = inner_tasks.into_iter();
+            while let Some(pending) = inner_iter.next() {
                 let src_paths = pending.src_paths.clone();
                 match pending.execute(Some(&self.compaction_rate_limiter)) {
                     Ok(done) => {
@@ -168,7 +189,11 @@ impl StorageEngine {
                         total += 1;
                     }
                     Err(e) => {
-                        reg.lock().abort_compaction(&src_paths);
+                        let mut g = reg.lock();
+                        g.abort_compaction(&src_paths);
+                        for rest in inner_iter {
+                            g.abort_compaction(&rest.src_paths);
+                        }
                         return Err(e);
                     }
                 }
@@ -176,7 +201,8 @@ impl StorageEngine {
 
             // Phase 1-3: Cross-space compaction (lock dropped during disk I/O)
             let cross_tasks = reg.lock().prepare_cross_compaction_tasks();
-            for pending in cross_tasks {
+            let mut cross_iter = cross_tasks.into_iter();
+            while let Some(pending) = cross_iter.next() {
                 let src_paths = pending.src_paths.clone();
                 match pending.execute(Some(&self.compaction_rate_limiter)) {
                     Ok(done) => {
@@ -184,7 +210,11 @@ impl StorageEngine {
                         total += 1;
                     }
                     Err(e) => {
-                        reg.lock().abort_compaction(&src_paths);
+                        let mut g = reg.lock();
+                        g.abort_compaction(&src_paths);
+                        for rest in cross_iter {
+                            g.abort_compaction(&rest.src_paths);
+                        }
                         return Err(e);
                     }
                 }
@@ -361,7 +391,11 @@ impl StorageEngine {
     pub fn flush_all(&self) -> Result<()> {
         let regions: Vec<Arc<Mutex<DataRegion>>> = self.regions.read().values().cloned().collect();
         for reg in regions {
-            let tasks = reg.lock().prepare_flush_tasks();
+            let flush_gate = reg.lock().flush_gate();
+            let tasks = {
+                let _exclusive = flush_gate.write();
+                reg.lock().prepare_flush_tasks()
+            };
             for task in tasks {
                 let done = task.execute()?;
                 reg.lock().commit_flush_result(done)?;

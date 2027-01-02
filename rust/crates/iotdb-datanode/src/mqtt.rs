@@ -126,13 +126,16 @@ impl PayloadFormatter for JsonPayloadFormatter {
 pub struct MqttBrokerServer {
     server: Arc<ClientRpcServer>,
     formatter: Arc<dyn PayloadFormatter>,
+    conn_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl MqttBrokerServer {
     pub fn new(server: Arc<ClientRpcServer>) -> Self {
+        let max_conns = server.max_connections().max(1);
         Self {
             server,
             formatter: Arc::new(JsonPayloadFormatter),
+            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_conns)),
         }
     }
 
@@ -140,7 +143,20 @@ impl MqttBrokerServer {
         server: Arc<ClientRpcServer>,
         formatter: Arc<dyn PayloadFormatter>,
     ) -> Self {
-        Self { server, formatter }
+        let max_conns = server.max_connections().max(1);
+        Self {
+            server,
+            formatter,
+            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_conns)),
+        }
+    }
+
+    pub fn with_max_connections(server: Arc<ClientRpcServer>, max_connections: usize) -> Self {
+        Self {
+            server,
+            formatter: Arc::new(JsonPayloadFormatter),
+            conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
+        }
     }
 
     pub async fn serve(
@@ -167,9 +183,14 @@ impl MqttBrokerServer {
                 }
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
+                    let Ok(permit) = Arc::clone(&self.conn_semaphore).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let this = Arc::clone(&self);
                     let tls_acc = tls.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         match tls_acc {
                             Some(acceptor) => {
                                 if let Ok(tls_stream) = acceptor.accept(stream).await {
@@ -192,14 +213,18 @@ impl MqttBrokerServer {
         mut stream: S,
     ) -> anyhow::Result<()> {
         let mut authed_user: Option<String> = None;
+        let idle_timeout = self.server.idle_timeout();
         loop {
             let mut hdr = [0u8; 1];
-            if stream.read_exact(&mut hdr).await.is_err() {
-                break;
+            match tokio::time::timeout(idle_timeout, stream.read_exact(&mut hdr)).await {
+                Ok(Ok(_)) => {}
+                _ => break,
             }
             let packet_type = hdr[0] >> 4;
             let flags = hdr[0] & 0x0F;
-            let rem_len = read_remaining_length(&mut stream).await?;
+            let rem_len = tokio::time::timeout(idle_timeout, read_remaining_length(&mut stream))
+                .await
+                .map_err(|_| anyhow::anyhow!("MQTT remaining length read timeout"))??;
             let max_allowed = if authed_user.is_none() {
                 64 * 1024
             } else {
@@ -215,7 +240,9 @@ impl MqttBrokerServer {
                 .map_err(|e| anyhow::anyhow!("MQTT OOM guard rejected packet: {e}"))?;
             let mut body = vec![0u8; rem_len];
             if rem_len > 0 {
-                stream.read_exact(&mut body).await?;
+                tokio::time::timeout(idle_timeout, stream.read_exact(&mut body))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("MQTT body read timeout"))??;
             }
 
             match packet_type {
@@ -223,7 +250,14 @@ impl MqttBrokerServer {
                 1 => {
                     let (user, pass) = parse_connect_credentials(&body)?;
                     let rc = match (user, pass) {
-                        (Some(u), Some(p)) if self.server.auth.authenticate(&u, &p).is_ok() => {
+                        (Some(u), Some(p))
+                            if self
+                                .server
+                                .auth
+                                .authenticate_async(u.clone(), p.clone())
+                                .await
+                                .is_ok() =>
+                        {
                             authed_user = Some(u);
                             0x00 // Connection Accepted
                         }
@@ -244,43 +278,101 @@ impl MqttBrokerServer {
                     let t0 = std::time::Instant::now();
                     let qos = (flags >> 1) & 0x03;
                     let (topic, packet_id, payload) = parse_publish(&body, qos)?;
-                    if let Ok(msgs) = self.formatter.format(&topic, payload) {
-                        for m in msgs {
-                            if let Ok(dev_path) = iotdb_common::PartialPath::parse(&m.device) {
-                                if self
-                                    .server
-                                    .auth
-                                    .check_tree_privilege(
+                    let mut publish_failed = false;
+                    match self.formatter.format(&topic, payload) {
+                        Ok(msgs) => {
+                            for m in msgs {
+                                let dev_path = match iotdb_common::PartialPath::parse(&m.device) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            user = user.as_str(),
+                                            device = m.device.as_str(),
+                                            "MQTT rejected invalid device path: {e}"
+                                        );
+                                        self.server
+                                            .mqtt_errors_total
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        publish_failed = true;
+                                        continue;
+                                    }
+                                };
+                                if let Err(e) = self.server.auth.check_tree_privilege(
+                                    user,
+                                    &dev_path,
+                                    crate::auth::TreePrivilege::WriteData,
+                                ) {
+                                    tracing::warn!(
+                                        user = user.as_str(),
+                                        device = m.device.as_str(),
+                                        "MQTT write denied by RBAC: {e}"
+                                    );
+                                    self.server.audit.record(
                                         user,
-                                        &dev_path,
-                                        crate::auth::TreePrivilege::WriteData,
-                                    )
-                                    .is_err()
-                                {
+                                        "MQTT_PUBLISH",
+                                        &m.device,
+                                        e.status_code(),
+                                    );
+                                    self.server
+                                        .mqtt_errors_total
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    publish_failed = true;
                                     continue;
                                 }
-                            } else {
-                                continue;
+                                let cluster_rt = self.server.cluster.read().clone();
+                                let write_res = if let Some(rt) = cluster_rt {
+                                    rt.execute_mqtt_write(&self.server, &m).await
+                                } else {
+                                    write_tree_row(
+                                        &m.device,
+                                        m.timestamp,
+                                        &m.measurements,
+                                        &m.types,
+                                        m.values,
+                                        false,
+                                        &self.server.tree_schema,
+                                        &self.server.storage,
+                                        &self.server.tree_write_config,
+                                    )
+                                };
+                                if let Err(e) = write_res {
+                                    tracing::warn!(
+                                        user = user.as_str(),
+                                        device = m.device.as_str(),
+                                        "MQTT write failed: {e}"
+                                    );
+                                    self.server
+                                        .mqtt_errors_total
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    publish_failed = true;
+                                    continue;
+                                }
+                                self.server.tree_last_cache.invalidate_prefix(&m.device);
+                                self.server
+                                    .mqtt_messages_total
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            let _ = write_tree_row(
-                                &m.device,
-                                m.timestamp,
-                                &m.measurements,
-                                &m.types,
-                                m.values,
-                                false,
-                                &self.server.tree_schema,
-                                &self.server.storage,
-                                &self.server.tree_write_config,
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                user = user.as_str(),
+                                topic = topic.as_str(),
+                                "MQTT payload parse failed: {e}"
                             );
-                            self.server.tree_last_cache.invalidate_prefix(&m.device);
                             self.server
-                                .mqtt_messages_total
+                                .mqtt_errors_total
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            publish_failed = true;
                         }
                     }
                     self.server.write_latency.observe(t0.elapsed());
-                    if qos == 1 {
+                    if publish_failed {
+                        // Do NOT send QoS 1 PUBACK on rejected/failed publishes; close connection
+                        // so MQTT 3.1.1 clients observe rejection instead of false acknowledgement.
+                        if qos == 1 {
+                            break;
+                        }
+                    } else if qos == 1 {
                         if let Some(pid) = packet_id {
                             // PUBACK: 0x40, 0x02, pid_hi, pid_lo
                             let mut ack = [0x40, 0x02, 0, 0];

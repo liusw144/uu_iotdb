@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use iotdb_common::security::random_session_id;
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
 use parking_lot::RwLock;
 
@@ -59,9 +61,9 @@ pub struct ClientSession {
 
 /// Thread-safe session registry (`SessionManager.java`).
 pub struct SessionManager {
-    next_session_id: AtomicI64,
     next_statement_id: AtomicI64,
     sessions: RwLock<HashMap<i64, ClientSession>>,
+    login_times: RwLock<HashMap<i64, i64>>,
     prepared_statements: RwLock<HashMap<i64, HashMap<String, PreparedStmtEntry>>>,
     auth: Option<Arc<Authorizer>>,
 }
@@ -75,9 +77,9 @@ impl Default for SessionManager {
 impl SessionManager {
     pub fn new() -> Self {
         Self {
-            next_session_id: AtomicI64::new(1),
             next_statement_id: AtomicI64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            login_times: RwLock::new(HashMap::new()),
             prepared_statements: RwLock::new(HashMap::new()),
             auth: None,
         }
@@ -87,9 +89,9 @@ impl SessionManager {
     /// calls enforce real users, rotated passwords, and persistent auth state.
     pub fn with_authorizer(auth: Arc<Authorizer>) -> Self {
         Self {
-            next_session_id: AtomicI64::new(1),
             next_statement_id: AtomicI64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            login_times: RwLock::new(HashMap::new()),
             prepared_statements: RwLock::new(HashMap::new()),
             auth: Some(auth),
         }
@@ -119,6 +121,7 @@ impl SessionManager {
     }
 
     /// Registers a session after external RBAC [`crate::auth::Authorizer`] verification has succeeded.
+    /// Uses a cryptographically secure random 64-bit positive session ID to prevent prediction/hijacking.
     pub fn create_authenticated_session(
         &self,
         username: &str,
@@ -126,7 +129,15 @@ impl SessionManager {
         sql_dialect: SqlDialect,
         database: Option<String>,
     ) -> i64 {
-        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let login_time_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut sessions = self.sessions.write();
+        let mut session_id = random_session_id();
+        while sessions.contains_key(&session_id) {
+            session_id = random_session_id();
+        }
         let session = ClientSession {
             session_id,
             username: username.to_string(),
@@ -139,14 +150,66 @@ impl SessionManager {
             database,
             statement_ids: HashSet::new(),
         };
-        self.sessions.write().insert(session_id, session);
+        sessions.insert(session_id, session);
+        drop(sessions);
+        self.login_times.write().insert(session_id, login_time_ms);
         session_id
+    }
+
+    pub fn session_login_time_ms(&self, session_id: i64) -> i64 {
+        self.login_times
+            .read()
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn close_session(&self, session_id: i64) -> Result<()> {
         self.sessions.write().remove(&session_id);
+        self.login_times.write().remove(&session_id);
         self.prepared_statements.write().remove(&session_id);
         Ok(())
+    }
+
+    /// Immediately revokes all active sessions belonging to `username` (invoked on `DROP USER`
+    /// and `ALTER USER` password rotation) and returns the revoked session IDs.
+    pub fn revoke_user_sessions(&self, username: &str) -> Vec<i64> {
+        self.revoke_user_sessions_except(username, None)
+    }
+
+    /// Revokes all active sessions of `username`, optionally preserving `preserve_session_id`
+    /// (used when a user rotates their own password so their other sessions are terminated).
+    pub fn revoke_user_sessions_except(
+        &self,
+        username: &str,
+        preserve_session_id: Option<i64>,
+    ) -> Vec<i64> {
+        let mut sessions = self.sessions.write();
+        let revoked: Vec<i64> = sessions
+            .iter()
+            .filter(|(&id, s)| s.username == username && Some(id) != preserve_session_id)
+            .map(|(&id, _)| id)
+            .collect();
+        for &sid in &revoked {
+            sessions.remove(&sid);
+        }
+        drop(sessions);
+        if !revoked.is_empty() {
+            let mut lts = self.login_times.write();
+            let mut prepared = self.prepared_statements.write();
+            for &sid in &revoked {
+                lts.remove(&sid);
+                prepared.remove(&sid);
+            }
+        }
+        revoked
+    }
+
+    /// Removes a closed statement ID from `session_id`'s tracked statement set.
+    pub fn remove_statement_id(&self, session_id: i64, statement_id: i64) {
+        if let Some(sess) = self.sessions.write().get_mut(&session_id) {
+            sess.statement_ids.remove(&statement_id);
+        }
     }
 
     pub fn request_statement_id(&self, session_id: i64) -> Result<i64> {

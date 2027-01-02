@@ -4,6 +4,8 @@
 // - rust/third_party/tsfile/java/tsfile/src/main/java/org/apache/tsfile/write/writer/tsmiterator/TSMIterator.java#TSMIterator
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path as FsPath, PathBuf};
 
 use crate::config::TSFileConfig;
@@ -20,13 +22,142 @@ use crate::metadata::{
     MetadataIndexEntry, MetadataIndexNode, TableSchema, TimeseriesMetadata, TsFileMetadata,
 };
 use crate::utils::bloom_filter::BloomFilter;
-use crate::utils::io::{write_i32, write_u8};
+use crate::utils::io::write_i32;
 use crate::writer::chunk::SerializedChunk;
 
+const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Underlying output sink for [`TsFileIOWriter`]: either an in-memory buffer or a crash-atomic
+/// streaming file writer (`<path>.tmp` -> `sync_all` -> atomic `rename` -> parent-dir `fsync`).
+enum WriterSink {
+    InMemory(Vec<u8>),
+    File {
+        final_path: PathBuf,
+        tmp_path: PathBuf,
+        writer: Option<BufWriter<File>>,
+        bytes_written: usize,
+        committed: bool,
+    },
+}
+
+impl WriterSink {
+    fn open_file(path: PathBuf) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut tmp_name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path = path.with_file_name(tmp_name);
+        let file = File::create(&tmp_path)?;
+        Ok(Self::File {
+            final_path: path,
+            tmp_path,
+            writer: Some(BufWriter::with_capacity(STREAM_BUF_CAPACITY, file)),
+            bytes_written: 0,
+            committed: false,
+        })
+    }
+
+    #[inline]
+    fn pos(&self) -> usize {
+        match self {
+            Self::InMemory(b) => b.len(),
+            Self::File { bytes_written, .. } => *bytes_written,
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::InMemory(b) => {
+                b.extend_from_slice(bytes);
+                Ok(())
+            }
+            Self::File {
+                writer,
+                bytes_written,
+                ..
+            } => {
+                let w = writer.as_mut().ok_or_else(|| {
+                    TsFileError::InvalidArgument("TsFileIOWriter file sink already closed".into())
+                })?;
+                w.write_all(bytes)?;
+                *bytes_written += bytes.len();
+                Ok(())
+            }
+        }
+    }
+
+    fn finish_file_sink(&mut self) -> Result<u64> {
+        match self {
+            Self::InMemory(b) => Ok(b.len() as u64),
+            Self::File {
+                final_path,
+                tmp_path,
+                writer,
+                bytes_written,
+                committed,
+            } => {
+                if *committed {
+                    return Ok(*bytes_written as u64);
+                }
+                if let Some(mut bw) = writer.take() {
+                    bw.flush()?;
+                    let file = bw
+                        .into_inner()
+                        .map_err(|e| TsFileError::Io(e.into_error()))?;
+                    file.sync_all()?;
+                }
+                if let Err(e) = std::fs::rename(&*tmp_path, &*final_path) {
+                    let _ = std::fs::remove_file(&*tmp_path);
+                    return Err(e.into());
+                }
+                #[cfg(unix)]
+                {
+                    if let Some(parent) = final_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Ok(dir) = File::open(parent) {
+                                let _ = dir.sync_all();
+                            }
+                        }
+                    }
+                }
+                *committed = true;
+                Ok(*bytes_written as u64)
+            }
+        }
+    }
+}
+
+impl Drop for WriterSink {
+    fn drop(&mut self) {
+        if let Self::File {
+            tmp_path,
+            writer,
+            committed,
+            ..
+        } = self
+        {
+            if !*committed {
+                // Drop writer handle before removing orphan `.tmp` file (required on Windows).
+                let _ = writer.take();
+                let _ = std::fs::remove_file(&*tmp_path);
+            }
+        }
+    }
+}
+
 /// Low-level TsFile file & metadata index writer (`TsFileIOWriter.java`).
+///
+/// Path-backed writers stream chunks and metadata directly to a 64 KiB buffered temporary file
+/// (`<path>.tmp.<pid>`), avoiding whole-file RAM buffering, and commit via `sync_all` + atomic
+/// `rename` + parent-directory `fsync`.
 pub struct TsFileIOWriter {
-    file_path: Option<PathBuf>,
-    buf: Vec<u8>,
+    sink: WriterSink,
     config: TSFileConfig,
     current_device: Option<DeviceID>,
     current_chunk_metadata_list: Vec<ChunkMetadata>,
@@ -38,7 +169,7 @@ pub struct TsFileIOWriter {
 }
 
 impl TsFileIOWriter {
-    /// Creates a new TsFile writer that writes to `path` on `end_file()`.
+    /// Creates a new streaming TsFile writer that commits atomically to `path` on finalize.
     pub fn new(path: impl AsRef<FsPath>) -> Result<Self> {
         Self::with_config(Some(path.as_ref().to_path_buf()), TSFileConfig::default())
     }
@@ -49,14 +180,16 @@ impl TsFileIOWriter {
     }
 
     pub fn with_config(file_path: Option<PathBuf>, config: TSFileConfig) -> Result<Self> {
-        let mut buf = Vec::with_capacity(4096);
+        let mut sink = match file_path {
+            Some(path) => WriterSink::open_file(path)?,
+            None => WriterSink::InMemory(Vec::with_capacity(4096)),
+        };
         // Header: MAGIC ("TsFile") + VERSION_NUMBER (4)
-        buf.extend_from_slice(TsFileConstant::MAGIC_BYTES);
-        buf.push(TsFileConstant::VERSION_NUMBER);
+        sink.write_all(TsFileConstant::MAGIC_BYTES)?;
+        sink.write_all(&[TsFileConstant::VERSION_NUMBER])?;
 
         Ok(Self {
-            file_path,
-            buf,
+            sink,
             config,
             current_device: None,
             current_chunk_metadata_list: Vec::new(),
@@ -75,9 +208,21 @@ impl TsFileIOWriter {
         chunk_group_metadata_list: Vec<ChunkGroupMetadata>,
         config: TSFileConfig,
     ) -> Self {
+        let sink = match file_path {
+            Some(path) => match WriterSink::open_file(path.clone()) {
+                Ok(mut s) => {
+                    if s.write_all(&buf).is_ok() {
+                        s
+                    } else {
+                        WriterSink::InMemory(buf)
+                    }
+                }
+                Err(_) => WriterSink::InMemory(buf),
+            },
+            None => WriterSink::InMemory(buf),
+        };
         Self {
-            file_path,
-            buf,
+            sink,
             config,
             current_device: None,
             current_chunk_metadata_list: Vec::new(),
@@ -110,7 +255,7 @@ impl TsFileIOWriter {
 
     #[inline]
     pub fn pos(&self) -> usize {
-        self.buf.len()
+        self.sink.pos()
     }
 
     #[inline]
@@ -139,7 +284,10 @@ impl TsFileIOWriter {
         self.current_device = Some(device_id.clone());
         self.current_chunk_metadata_list.clear();
         let header = ChunkGroupHeader::new(device_id)?;
-        header.serialize(&mut self.buf)
+        let mut scratch = Vec::with_capacity(64);
+        let written = header.serialize(&mut scratch)?;
+        self.sink.write_all(&scratch)?;
+        Ok(written)
     }
 
     /// Writes a completed non-aligned or aligned chunk and records its `ChunkMetadata`.
@@ -154,15 +302,15 @@ impl TsFileIOWriter {
                 "write_chunk called before start_chunk_group".into(),
             ));
         }
-        let offset = self.buf.len() as i64;
+        let offset = self.sink.pos() as i64;
+        let mut hdr = Vec::with_capacity(chunk.header.serialized_size());
+        chunk.header.serialize(&mut hdr)?;
+        self.sink.write_all(&hdr)?;
         if let Some(ref enc) = self.encrypt_config {
-            let mut hdr = Vec::with_capacity(chunk.header.serialized_size());
-            let _ = chunk.header.serialize(&mut hdr);
             let ct = enc.apply_ctr(offset as u64, &chunk.data);
-            self.buf.extend_from_slice(&hdr);
-            self.buf.extend_from_slice(&ct);
+            self.sink.write_all(&ct)?;
         } else {
-            self.buf.extend_from_slice(&chunk.to_bytes());
+            self.sink.write_all(&chunk.data)?;
         }
 
         let mask = chunk.header.chunk_type
@@ -212,16 +360,39 @@ impl TsFileIOWriter {
     /// Finalizes the TsFile: writes `SEPARATOR`, `TimeseriesMetadata`, `MetadataIndexNode` trees,
     /// `TsFileMetadata` (with `BloomFilter` and properties), metadata size, and tail magic.
     ///
-    /// If constructed with a file path, persists the bytes to disk. Returns the complete file bytes.
+    /// For in-memory writers, returns the completed buffer. For path-backed writers, commits the
+    /// streaming file atomically to disk and returns its bytes (prefer [`Self::end_file_to_disk`]
+    /// on flush/compaction hot paths to avoid reading the file back into memory).
     pub fn end_file(&mut self) -> Result<Vec<u8>> {
+        self.finish_inner()?;
+        match &self.sink {
+            WriterSink::InMemory(b) => Ok(b.clone()),
+            WriterSink::File { final_path, .. } => Ok(std::fs::read(final_path)?),
+        }
+    }
+
+    /// Finalizes the streaming TsFile and commits it atomically (`<file>.tmp.<pid>`, `sync_all`,
+    /// `rename`, parent-dir `fsync`) without holding or cloning the full file in RAM.
+    ///
+    /// Returns the final on-disk size in bytes. Only valid for path-backed writers.
+    pub fn end_file_to_disk(&mut self) -> Result<u64> {
+        if matches!(self.sink, WriterSink::InMemory(_)) {
+            return Err(TsFileError::InvalidArgument(
+                "end_file_to_disk requires a path-backed TsFileIOWriter".into(),
+            ));
+        }
+        self.finish_inner()
+    }
+
+    fn finish_inner(&mut self) -> Result<u64> {
         if self.closed {
-            return Ok(self.buf.clone());
+            return Ok(self.sink.pos() as u64);
         }
         self.end_chunk_group()?;
         self.closed = true;
 
-        let meta_offset = self.buf.len() as i64;
-        write_u8(MetaMarker::SEPARATOR, &mut self.buf)?;
+        let meta_offset = self.sink.pos() as i64;
+        self.sink.write_all(&[MetaMarker::SEPARATOR])?;
 
         // Group ChunkMetadata by (DeviceID, measurement_uid) in sorted TreeMap order (TSMIterator).
         let mut path_count = 0usize;
@@ -242,6 +413,7 @@ impl TsFileIOWriter {
         let max_degree = self.config.max_degree_of_index_node.max(1);
 
         let mut device_metadata_index_map: BTreeMap<DeviceID, MetadataIndexNode> = BTreeMap::new();
+        let mut scratch = Vec::with_capacity(4096);
 
         for (device_id, measurements) in grouped {
             if measurements.is_empty() {
@@ -259,7 +431,7 @@ impl TsFileIOWriter {
 
                 if series_idx % max_degree == 0 {
                     if current_node.children.len() >= max_degree {
-                        current_node.end_offset = self.buf.len() as i64;
+                        current_node.end_offset = self.sink.pos() as i64;
                         meas_queue.push_back(current_node);
                         current_node =
                             MetadataIndexNode::new(MetadataIndexNodeType::LeafMeasurement);
@@ -270,19 +442,22 @@ impl TsFileIOWriter {
                         measurement_id.clone()
                     };
                     current_node.children.push(MetadataIndexEntry::Measurement(
-                        MeasurementMetadataIndexEntry::new(entry_name, self.buf.len() as i64),
+                        MeasurementMetadataIndexEntry::new(entry_name, self.sink.pos() as i64),
                     ));
                 }
 
-                tsm.serialize(&mut self.buf)?;
+                scratch.clear();
+                tsm.serialize(&mut scratch)?;
+                self.sink.write_all(&scratch)?;
             }
 
-            current_node.end_offset = self.buf.len() as i64;
+            current_node.end_offset = self.sink.pos() as i64;
             meas_queue.push_back(current_node);
 
             let root = generate_root_node(
                 &mut meas_queue,
-                &mut self.buf,
+                &mut self.sink,
+                &mut scratch,
                 MetadataIndexNodeType::InternalMeasurement,
                 max_degree,
             )?;
@@ -300,7 +475,8 @@ impl TsFileIOWriter {
 
         let mut table_nodes_map: BTreeMap<String, MetadataIndexNode> = BTreeMap::new();
         for (table_name, dev_map) in by_table {
-            let root = check_and_build_level_index(dev_map, &mut self.buf, max_degree)?;
+            let root =
+                check_and_build_level_index(dev_map, &mut self.sink, &mut scratch, max_degree)?;
             table_nodes_map.insert(table_name, root);
         }
 
@@ -327,27 +503,25 @@ impl TsFileIOWriter {
             .entry("encryptKey".to_string())
             .or_insert_with(|| Some(Vec::new()));
 
-        let meta_size = tsfile_meta.serialize(&mut self.buf)? as i32;
-        write_i32(meta_size, &mut self.buf)?;
-        self.buf.extend_from_slice(TsFileConstant::MAGIC_BYTES);
+        scratch.clear();
+        let meta_size = tsfile_meta.serialize(&mut scratch)? as i32;
+        write_i32(meta_size, &mut scratch)?;
+        scratch.extend_from_slice(TsFileConstant::MAGIC_BYTES);
+        self.sink.write_all(&scratch)?;
 
-        if let Some(ref path) = self.file_path {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-            std::fs::write(path, &self.buf)?;
-        }
+        // Drop chunk metadata lists now that the file metadata is serialized.
+        self.chunk_group_metadata_list.clear();
+        self.chunk_group_metadata_list.shrink_to_fit();
 
-        Ok(self.buf.clone())
+        self.sink.finish_file_sink()
     }
 }
 
 /// Mirrors `MetadataIndexConstructor.checkAndBuildLevelIndex`.
 fn check_and_build_level_index(
     device_map: BTreeMap<DeviceID, MetadataIndexNode>,
-    out: &mut Vec<u8>,
+    sink: &mut WriterSink,
+    scratch: &mut Vec<u8>,
     max_degree: usize,
 ) -> Result<MetadataIndexNode> {
     if device_map.len() <= max_degree {
@@ -356,11 +530,13 @@ fn check_and_build_level_index(
             node.children
                 .push(MetadataIndexEntry::Device(DeviceMetadataIndexEntry::new(
                     dev,
-                    out.len() as i64,
+                    sink.pos() as i64,
                 )));
-            sub_node.serialize(out)?;
+            scratch.clear();
+            sub_node.serialize(scratch)?;
+            sink.write_all(scratch)?;
         }
-        node.end_offset = out.len() as i64;
+        node.end_offset = sink.pos() as i64;
         return Ok(node);
     }
 
@@ -368,7 +544,7 @@ fn check_and_build_level_index(
     let mut current = MetadataIndexNode::new(MetadataIndexNodeType::LeafDevice);
     for (dev, sub_node) in device_map {
         if current.children.len() >= max_degree {
-            current.end_offset = out.len() as i64;
+            current.end_offset = sink.pos() as i64;
             queue.push_back(current);
             current = MetadataIndexNode::new(MetadataIndexNodeType::LeafDevice);
         }
@@ -376,27 +552,31 @@ fn check_and_build_level_index(
             .children
             .push(MetadataIndexEntry::Device(DeviceMetadataIndexEntry::new(
                 dev,
-                out.len() as i64,
+                sink.pos() as i64,
             )));
-        sub_node.serialize(out)?;
+        scratch.clear();
+        sub_node.serialize(scratch)?;
+        sink.write_all(scratch)?;
     }
-    current.end_offset = out.len() as i64;
+    current.end_offset = sink.pos() as i64;
     queue.push_back(current);
 
     let mut root = generate_root_node(
         &mut queue,
-        out,
+        sink,
+        scratch,
         MetadataIndexNodeType::InternalDevice,
         max_degree,
     )?;
-    root.end_offset = out.len() as i64;
+    root.end_offset = sink.pos() as i64;
     Ok(root)
 }
 
 /// Mirrors `MetadataIndexConstructor.generateRootNode`.
 fn generate_root_node(
     queue: &mut VecDeque<MetadataIndexNode>,
-    out: &mut Vec<u8>,
+    sink: &mut WriterSink,
+    scratch: &mut Vec<u8>,
     node_type: MetadataIndexNodeType,
     max_degree: usize,
 ) -> Result<MetadataIndexNode> {
@@ -408,7 +588,7 @@ fn generate_root_node(
                 .pop_front()
                 .ok_or_else(|| TsFileError::InvalidArgument("empty metadata index queue".into()))?;
             if current.children.len() >= max_degree {
-                current.end_offset = out.len() as i64;
+                current.end_offset = sink.pos() as i64;
                 queue.push_back(current);
                 current = MetadataIndexNode::new(node_type);
             }
@@ -417,21 +597,23 @@ fn generate_root_node(
             })?;
             let entry = match first_entry {
                 MetadataIndexEntry::Device(d) => MetadataIndexEntry::Device(
-                    DeviceMetadataIndexEntry::new(d.device_id.clone(), out.len() as i64),
+                    DeviceMetadataIndexEntry::new(d.device_id.clone(), sink.pos() as i64),
                 ),
                 MetadataIndexEntry::Measurement(m) => MetadataIndexEntry::Measurement(
-                    MeasurementMetadataIndexEntry::new(m.name.clone(), out.len() as i64),
+                    MeasurementMetadataIndexEntry::new(m.name.clone(), sink.pos() as i64),
                 ),
             };
             current.children.push(entry);
-            child_node.serialize(out)?;
+            scratch.clear();
+            child_node.serialize(scratch)?;
+            sink.write_all(scratch)?;
         }
-        current.end_offset = out.len() as i64;
+        current.end_offset = sink.pos() as i64;
         queue.push_back(current);
         current = MetadataIndexNode::new(node_type);
         queue_size = queue.len();
     }
     queue
         .pop_front()
-        .ok_or_else(|| TsFileError::InvalidArgument("empty metadata index queue".into()))
+        .ok_or_else(|| TsFileError::InvalidArgument("empty metadata index root".into()))
 }

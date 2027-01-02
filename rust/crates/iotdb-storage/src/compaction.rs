@@ -272,7 +272,7 @@ fn compact_files(
         }
     }
 
-    let _bytes = writer.end_file()?;
+    let _bytes = writer.end_file_to_disk()?;
     target_res.status = TsFileResourceStatus::Normal;
     target_res.serialize_to_file()?;
     Ok(target_res)

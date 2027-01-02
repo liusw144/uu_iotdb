@@ -23,12 +23,17 @@ use crate::functions::parse_iotdb_duration_ms;
 use crate::signal::{fft, high_pass, low_pass, parse_signal_call, xcorr, SignalCall};
 
 use super::planner::{
-    compute_agg, execute_tree_plan, plan_tree_select, rows_to_result_set, ts_value_to_f64, AggFunc,
-    ExpandedSeries, TreeDataSource, TreeQueryPlan,
+    apply_having_filter, apply_limit_offset_rs, compute_agg, execute_tree_plan, plan_tree_select,
+    rows_to_result_set, scan_filtered_series_map, ts_value_to_f64, AggFunc, ExpandedSeries,
+    TreeDataSource, TreeQueryPlan,
 };
 
+/// Maximum number of series retained in [`TreeLastCache`] before oldest entries are evicted
+/// (prevents unbounded RAM growth under high-cardinality device workloads).
+pub const MAX_TREE_LAST_CACHE_ENTRIES: usize = 100_000;
+
 /// In-memory `LastCache` for tree-model `SELECT LAST` queries (`full_path -> (time, value, data_type)`),
-/// with per-database enable/disable switches and invalidation versioning.
+/// with per-database enable/disable switches, bounded capacity, and invalidation versioning.
 #[derive(Debug)]
 pub struct TreeLastCache {
     entries: RwLock<BTreeMap<String, (i64, TsValue, TSDataType)>>,
@@ -102,6 +107,16 @@ impl TreeLastCache {
         match guard.get(&key) {
             Some((existing_t, _, _)) if *existing_t > time => {}
             _ => {
+                if !guard.contains_key(&key) && guard.len() >= MAX_TREE_LAST_CACHE_ENTRIES {
+                    // Evict oldest ~10% of entries by timestamp to keep memory strictly bounded.
+                    let drop_n = (MAX_TREE_LAST_CACHE_ENTRIES / 10).max(1);
+                    let mut by_time: Vec<(i64, String)> =
+                        guard.iter().map(|(k, (t, _, _))| (*t, k.clone())).collect();
+                    by_time.sort_by_key(|(t, _)| *t);
+                    for (_, victim) in by_time.into_iter().take(drop_n) {
+                        guard.remove(&victim);
+                    }
+                }
                 guard.insert(key, (time, value, dt));
             }
         }
@@ -339,7 +354,7 @@ fn try_execute_tree_signal_query(
     Ok(Some(rows_to_result_set(col_defs, rows)))
 }
 
-/// 1. `SELECT LAST ...` with `TreeLastCache` acceleration & backfill.
+/// 1. `SELECT LAST ...` with `TreeLastCache` acceleration & backfill (and exact `WHERE` value filter support).
 fn execute_last_query(
     plan: &TreeQueryPlan,
     source: &dyn TreeDataSource,
@@ -353,6 +368,23 @@ fn execute_last_query(
     ];
 
     let mut rows = Vec::new();
+    if !plan.value_predicates.is_empty() {
+        let filtered = scan_filtered_series_map(plan, source)?;
+        for (idx, s) in plan.series.iter().enumerate() {
+            if let Some((t, v)) = filtered[idx].iter().max_by_key(|(t, _)| *t) {
+                rows.push(vec![
+                    Some(TsValue::Timestamp(*t)),
+                    Some(TsValue::Text(Binary::from_str_utf8(&s.info.full_path))),
+                    Some(TsValue::Text(Binary::from_str_utf8(&format_ts_value(v)))),
+                    Some(TsValue::Text(Binary::from_str_utf8(
+                        &format!("{:?}", s.info.data_type).to_ascii_uppercase(),
+                    ))),
+                ]);
+            }
+        }
+        return Ok(rows_to_result_set(col_defs, rows));
+    }
+
     for s in &plan.series {
         let cached = if plan.time_filter.is_none() {
             last_cache.and_then(|c| c.get(&s.info.full_path))
@@ -400,26 +432,32 @@ fn execute_group_by(
     let trimmed = gb_clause.trim();
     let upper = trimmed.to_ascii_uppercase();
 
-    if upper.starts_with('(') {
-        execute_group_by_time(plan, trimmed, source)
+    let mut rs = if upper.starts_with('(') {
+        execute_group_by_time(plan, trimmed, source)?
     } else if upper.starts_with("LEVEL") {
-        execute_group_by_level(plan, trimmed, source)
+        execute_group_by_level(plan, trimmed, source)?
     } else if upper.starts_with("TAGS") {
-        execute_group_by_tags(plan, trimmed, source)
+        execute_group_by_tags(plan, trimmed, source)?
     } else if upper.starts_with("VARIATION") {
-        execute_event_window_variation(plan, trimmed, source)
+        execute_event_window_variation(plan, trimmed, source)?
     } else if upper.starts_with("CONDITION") {
-        execute_event_window_condition(plan, trimmed, source)
+        execute_event_window_condition(plan, trimmed, source)?
     } else if upper.starts_with("SESSION") {
-        execute_event_window_session(plan, trimmed, source)
+        execute_event_window_session(plan, trimmed, source)?
     } else if upper.starts_with("COUNT") {
-        execute_event_window_count(plan, trimmed, source)
+        execute_event_window_count(plan, trimmed, source)?
     } else {
-        Err(IoTDBError::status(
+        return Err(IoTDBError::status(
             TSStatusCode::SemanticError,
             format!("unsupported tree GROUP BY clause: {gb_clause}"),
-        ))
+        ));
+    };
+
+    if let Some(ref having) = plan.having_clause {
+        apply_having_filter(&mut rs, having)?;
     }
+    apply_limit_offset_rs(&mut rs, plan.offset, plan.limit);
+    Ok(rs)
 }
 
 /// `GROUP BY ([t_start, t_end), interval [, sliding_step])`
@@ -482,12 +520,11 @@ fn execute_group_by_time(
         ));
     }
 
-    let mut all_pts = Vec::with_capacity(plan.series.len());
+    let all_pts = scan_filtered_series_map(plan, source)?;
     let mut col_defs = vec![("Time".to_string(), TSDataType::Timestamp)];
     for s in &plan.series {
         let agg = s.agg.as_ref().unwrap_or(&AggFunc::Count);
         col_defs.push((s.output_name.clone(), agg.result_type(s.info.data_type)));
-        all_pts.push(scan_series(s, plan.time_filter.as_ref(), source)?);
     }
 
     let mut rows = Vec::new();
@@ -533,7 +570,8 @@ fn execute_group_by_level(
 
     type LevelGroup = (AggFunc, TSDataType, Vec<(i64, TsValue)>);
     let mut groups: BTreeMap<String, LevelGroup> = BTreeMap::new();
-    for s in &plan.series {
+    let all_pts = scan_filtered_series_map(plan, source)?;
+    for (s, pts) in plan.series.iter().zip(all_pts) {
         let p = PartialPath::parse(&s.info.full_path)?;
         let nodes = p.nodes();
         let mut masked: Vec<String> = Vec::with_capacity(nodes.len());
@@ -546,7 +584,6 @@ fn execute_group_by_level(
         }
         let agg = s.agg.clone().unwrap_or(AggFunc::Count);
         let group_col = format!("{}({})", agg.display_name(), masked.join("."));
-        let pts = scan_series(s, plan.time_filter.as_ref(), source)?;
         let entry = groups
             .entry(group_col)
             .or_insert_with(|| (agg.clone(), agg.result_type(s.info.data_type), Vec::new()));
@@ -590,7 +627,8 @@ fn execute_group_by_tags(
     type TaggedSeriesPts<'a> = (&'a ExpandedSeries, Vec<(i64, TsValue)>);
     let mut grouped: BTreeMap<TagTuple, Vec<TaggedSeriesPts<'_>>> = BTreeMap::new();
     let mut agg_cols: Vec<(String, AggFunc, TSDataType)> = Vec::new();
-    for s in &plan.series {
+    let all_pts = scan_filtered_series_map(plan, source)?;
+    for (s, pts) in plan.series.iter().zip(all_pts) {
         let agg = s.agg.clone().unwrap_or(AggFunc::Count);
         let key_name = format!("{}({})", agg.display_name(), s.measurement);
         if !agg_cols.iter().any(|(n, _, _)| n == &key_name) {
@@ -600,7 +638,6 @@ fn execute_group_by_tags(
             .iter()
             .map(|k| s.info.tags.get(k).cloned())
             .collect();
-        let pts = scan_series(s, plan.time_filter.as_ref(), source)?;
         grouped.entry(tuple).or_default().push((s, pts));
     }
 
@@ -634,6 +671,29 @@ fn execute_group_by_tags(
     Ok(rows_to_result_set(col_defs, rows))
 }
 
+/// Resolve which series drives event window boundaries (`col` in `VARIATION(col, ...)`,
+/// `CONDITION(col > x, ...)`, or `COUNT(col, ...)`), falling back to index 0.
+fn find_event_control_series_idx(plan: &TreeQueryPlan, col_hint: Option<&str>) -> Option<usize> {
+    if let Some(hint) = col_hint {
+        let clean = hint
+            .replace(" . ", ".")
+            .replace(" .", ".")
+            .replace(". ", ".")
+            .trim()
+            .to_string();
+        if let Some(idx) = plan.series.iter().position(|s| {
+            s.info.full_path == clean || s.measurement == clean || s.output_name == clean
+        }) {
+            return Some(idx);
+        }
+    }
+    if plan.series.is_empty() {
+        None
+    } else {
+        Some(0)
+    }
+}
+
 /// Event window: `GROUP BY VARIATION(col, delta)`
 fn execute_event_window_variation(
     plan: &TreeQueryPlan,
@@ -645,42 +705,50 @@ fn execute_event_window_variation(
         .get(1)
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0);
-    let primary = plan
-        .series
-        .first()
+    let ctrl_idx = find_event_control_series_idx(plan, args.first().map(String::as_str))
         .ok_or_else(|| IoTDBError::status(TSStatusCode::SemanticError, "no series matched"))?;
-    let pts = scan_series(primary, plan.time_filter.as_ref(), source)?;
+    let all_pts = scan_filtered_series_map(plan, source)?;
+    let pts = &all_pts[ctrl_idx];
 
-    let mut windows: Vec<Vec<(i64, TsValue)>> = Vec::new();
-    let mut cur_win: Vec<(i64, TsValue)> = Vec::new();
+    let mut bounds: Vec<(i64, i64)> = Vec::new();
+    let mut cur_start: Option<i64> = None;
+    let mut cur_end: i64 = 0;
     let mut anchor: Option<f64> = None;
     for (t, v) in pts {
-        let num = ts_value_to_f64(&v);
+        let num = ts_value_to_f64(v);
         match (anchor, num) {
             (None, Some(x)) => {
                 anchor = Some(x);
-                cur_win.push((t, v));
+                cur_start = Some(*t);
+                cur_end = *t;
             }
             (Some(a), Some(x)) if (x - a).abs() <= delta => {
-                cur_win.push((t, v));
+                if cur_start.is_none() {
+                    cur_start = Some(*t);
+                }
+                cur_end = *t;
             }
             (_, Some(x)) => {
-                if !cur_win.is_empty() {
-                    windows.push(std::mem::take(&mut cur_win));
+                if let Some(s) = cur_start {
+                    bounds.push((s, cur_end));
                 }
                 anchor = Some(x);
-                cur_win.push((t, v));
+                cur_start = Some(*t);
+                cur_end = *t;
             }
             _ => {
-                cur_win.push((t, v));
+                if cur_start.is_none() {
+                    cur_start = Some(*t);
+                }
+                cur_end = *t;
             }
         }
     }
-    if !cur_win.is_empty() {
-        windows.push(cur_win);
+    if let Some(s) = cur_start {
+        bounds.push((s, cur_end));
     }
 
-    aggregate_event_windows(plan, &windows)
+    aggregate_event_windows_multi(plan, &bounds, &all_pts)
 }
 
 /// Event window: `GROUP BY CONDITION(col > threshold, keep >= n)`
@@ -701,31 +769,29 @@ fn execute_event_window_condition(
         .unwrap_or(1);
 
     // Parse simple numeric condition `<col> <op> <num>`
-    let (op, rhs) = parse_simple_num_cond(cond_str)?;
-    let primary = plan
-        .series
-        .first()
+    let (lhs_col, op, rhs) = parse_simple_num_cond(cond_str)?;
+    let ctrl_idx = find_event_control_series_idx(plan, Some(&lhs_col))
         .ok_or_else(|| IoTDBError::status(TSStatusCode::SemanticError, "no series matched"))?;
-    let pts = scan_series(primary, plan.time_filter.as_ref(), source)?;
+    let all_pts = scan_filtered_series_map(plan, source)?;
+    let pts = &all_pts[ctrl_idx];
 
-    let mut windows: Vec<Vec<(i64, TsValue)>> = Vec::new();
-    let mut cur: Vec<(i64, TsValue)> = Vec::new();
+    let mut bounds: Vec<(i64, i64)> = Vec::new();
+    let mut cur: Vec<i64> = Vec::new();
     for (t, v) in pts {
-        let matches = ts_value_to_f64(&v).is_some_and(|x| eval_num_op(x, op, rhs));
+        let matches = ts_value_to_f64(v).is_some_and(|x| eval_num_op(x, op, rhs));
         if matches {
-            cur.push((t, v));
+            cur.push(*t);
         } else if !cur.is_empty() {
             if cur.len() >= keep_min {
-                windows.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
+                bounds.push((cur[0], *cur.last().unwrap()));
             }
+            cur.clear();
         }
     }
     if cur.len() >= keep_min {
-        windows.push(cur);
+        bounds.push((cur[0], *cur.last().unwrap()));
     }
-    aggregate_event_windows(plan, &windows)
+    aggregate_event_windows_multi(plan, &bounds, &all_pts)
 }
 
 /// Event window: `GROUP BY SESSION(gap)`
@@ -736,28 +802,41 @@ fn execute_event_window_session(
 ) -> Result<QueryResultSet> {
     let args = extract_paren_args(clause)?;
     let gap_ms = parse_duration_or_ms(args.first().map(String::as_str).unwrap_or("0"))?;
-    let primary = plan
-        .series
-        .first()
-        .ok_or_else(|| IoTDBError::status(TSStatusCode::SemanticError, "no series matched"))?;
-    let pts = scan_series(primary, plan.time_filter.as_ref(), source)?;
+    if plan.series.is_empty() {
+        return Err(IoTDBError::status(
+            TSStatusCode::SemanticError,
+            "no series matched",
+        ));
+    }
+    let all_pts = scan_filtered_series_map(plan, source)?;
+    // Merge all timestamps across all projected series to form global session windows.
+    let mut all_times: BTreeSet<i64> = BTreeSet::new();
+    for s_pts in &all_pts {
+        for (t, _) in s_pts {
+            all_times.insert(*t);
+        }
+    }
 
-    let mut windows: Vec<Vec<(i64, TsValue)>> = Vec::new();
-    let mut cur: Vec<(i64, TsValue)> = Vec::new();
+    let mut bounds: Vec<(i64, i64)> = Vec::new();
+    let mut cur_start: Option<i64> = None;
     let mut last_t: Option<i64> = None;
-    for (t, v) in pts {
+    for t in all_times {
         if let Some(prev) = last_t {
-            if t - prev > gap_ms && !cur.is_empty() {
-                windows.push(std::mem::take(&mut cur));
+            if t - prev > gap_ms {
+                if let Some(s) = cur_start {
+                    bounds.push((s, prev));
+                }
+                cur_start = Some(t);
             }
+        } else {
+            cur_start = Some(t);
         }
         last_t = Some(t);
-        cur.push((t, v));
     }
-    if !cur.is_empty() {
-        windows.push(cur);
+    if let (Some(s), Some(e)) = (cur_start, last_t) {
+        bounds.push((s, e));
     }
-    aggregate_event_windows(plan, &windows)
+    aggregate_event_windows_multi(plan, &bounds, &all_pts)
 }
 
 /// Event window: `GROUP BY COUNT(col, n)`
@@ -772,32 +851,40 @@ fn execute_event_window_count(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
         .max(1);
-    let primary = plan
-        .series
-        .first()
+    let ctrl_idx = find_event_control_series_idx(plan, args.first().map(String::as_str))
         .ok_or_else(|| IoTDBError::status(TSStatusCode::SemanticError, "no series matched"))?;
-    let pts = scan_series(primary, plan.time_filter.as_ref(), source)?;
-    let windows: Vec<Vec<(i64, TsValue)>> = pts.chunks(win_size).map(|c| c.to_vec()).collect();
-    aggregate_event_windows(plan, &windows)
+    let all_pts = scan_filtered_series_map(plan, source)?;
+    let pts = &all_pts[ctrl_idx];
+    let bounds: Vec<(i64, i64)> = pts
+        .chunks(win_size)
+        .filter(|c| !c.is_empty())
+        .map(|c| (c[0].0, c.last().unwrap().0))
+        .collect();
+    aggregate_event_windows_multi(plan, &bounds, &all_pts)
 }
 
-fn aggregate_event_windows(
+fn aggregate_event_windows_multi(
     plan: &TreeQueryPlan,
-    windows: &[Vec<(i64, TsValue)>],
+    window_bounds: &[(i64, i64)],
+    all_series_pts: &[Vec<(i64, TsValue)>],
 ) -> Result<QueryResultSet> {
     let mut col_defs = vec![("Time".to_string(), TSDataType::Timestamp)];
     for s in &plan.series {
         let agg = s.agg.as_ref().unwrap_or(&AggFunc::Count);
         col_defs.push((s.output_name.clone(), agg.result_type(s.info.data_type)));
     }
-    let mut rows = Vec::with_capacity(windows.len());
-    for win in windows {
-        let start_t = win.first().map(|(t, _)| *t).unwrap_or(0);
+    let mut rows = Vec::with_capacity(window_bounds.len());
+    for &(win_start, win_end) in window_bounds {
         let mut row = Vec::with_capacity(plan.series.len() + 1);
-        row.push(Some(TsValue::Timestamp(start_t)));
-        for s in &plan.series {
+        row.push(Some(TsValue::Timestamp(win_start)));
+        for (idx, s) in plan.series.iter().enumerate() {
             let agg = s.agg.as_ref().unwrap_or(&AggFunc::Count);
-            row.push(compute_agg(agg, win));
+            let slice: Vec<(i64, TsValue)> = all_series_pts[idx]
+                .iter()
+                .filter(|(t, _)| *t >= win_start && *t <= win_end)
+                .cloned()
+                .collect();
+            row.push(compute_agg(agg, &slice));
         }
         rows.push(row);
     }
@@ -1048,16 +1135,23 @@ fn extract_paren_args(clause: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn parse_simple_num_cond(s: &str) -> Result<(&'static str, f64)> {
+fn parse_simple_num_cond(s: &str) -> Result<(String, &'static str, f64)> {
     for op in [">=", "<=", "!=", "=", ">", "<"] {
         if let Some(idx) = s.find(op) {
-            let rhs: f64 = s[idx + op.len()..].trim().parse().map_err(|_| {
+            let lhs = s[..idx].trim().to_string();
+            let raw_rhs = s[idx + op.len()..].trim();
+            let compact = if let Some(rest) = raw_rhs.strip_prefix('-') {
+                format!("-{}", rest.trim())
+            } else {
+                raw_rhs.to_string()
+            };
+            let rhs: f64 = compact.parse().map_err(|_| {
                 IoTDBError::status(
                     TSStatusCode::SqlParseError,
                     format!("invalid condition threshold in '{s}'"),
                 )
             })?;
-            return Ok((op, rhs));
+            return Ok((lhs, op, rhs));
         }
     }
     Err(IoTDBError::status(

@@ -552,6 +552,7 @@ fn ldap_dn_injection_escaping_and_local_user_fallback() {
             port: 1, // unreachable closed port
             bind_dn_template: "uid={username},ou=users,dc=iotdb,dc=local".into(),
             timeout_ms: 200,
+            ..Default::default()
         }))));
 
     // Local user with valid local password succeeds via fallback; bad password fails.

@@ -1,21 +1,33 @@
 // Ported from:
 // - iotdb-core/datanode/src/main/java/org/apache/iotdb/db/queryengine/plan/relational/planner/RelationalModelPlanner.java
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    LargeStringArray, RecordBatch, StringArray, StringViewArray, TimestampMillisecondArray,
-    UInt64Array,
+    Array, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
+    UInt32Array, UInt64Array, UInt8Array,
 };
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, TimeUnit};
 use datafusion::catalog::MemorySchemaProvider;
 use datafusion::datasource::TableProvider;
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::collect as collect_physical_plan;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::StreamExt;
 use iotdb_common::{IoTDBError, Result, TSStatusCode};
+use sqlparser::ast::{
+    Expr as SpExpr, GroupByExpr, OrderByKind, SetExpr, Statement as SpStatement, TableFactor,
+    Value as SpValue,
+};
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser as SpParser;
 use tsfile::enums::TSDataType;
 use tsfile::reader::TsValue;
 use tsfile::utils::Binary;
@@ -23,9 +35,58 @@ use tsfile::utils::Binary;
 use crate::asof::resolve_and_rewrite_asof_joins;
 use crate::functions::register_iotdb_functions;
 use crate::postprocess::{apply_fill, strip_fill_clause};
-use crate::provider::{IoTDBTableProvider, IOTDB_TYPE_META_KEY};
+use crate::provider::{DescScanHint, IoTDBTableProvider, IOTDB_TYPE_META_KEY};
 use crate::signal::{fft, high_pass, low_pass, parse_signal_call, xcorr, SignalCall};
 use crate::tvf::{resolve_and_rewrite_tvfs, TvfExecConfig, TvfRegistry};
+
+/// Default DataFusion spillable memory pool budget per query (512 MiB).
+pub const DEFAULT_QUERY_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
+/// Runtime safety options for Table-model SQL query execution.
+#[derive(Clone, Debug)]
+pub struct QueryExecOptions {
+    /// Upper bound on DataFusion `FairSpillPool` memory (in bytes).
+    pub memory_limit_bytes: usize,
+    /// Optional cooperative cancellation flag (`KILL QUERY` / timeout).
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Optional per-table OOM row cap.
+    pub max_scan_rows: Option<usize>,
+}
+
+impl Default for QueryExecOptions {
+    fn default() -> Self {
+        Self {
+            memory_limit_bytes: DEFAULT_QUERY_MEMORY_LIMIT_BYTES,
+            cancel_flag: None,
+            max_scan_rows: None,
+        }
+    }
+}
+
+fn build_bounded_session_ctx(memory_limit_bytes: usize) -> Result<SessionContext> {
+    let cap = memory_limit_bytes.max(1024 * 1024);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(cap)))
+        .build_arc()
+        .map_err(df_err)?;
+    Ok(SessionContext::new_with_config_rt(
+        SessionConfig::new(),
+        runtime,
+    ))
+}
+
+fn check_cancelled(cancel_flag: &Option<Arc<AtomicBool>>) -> Result<()> {
+    if cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        return Err(IoTDBError::status(
+            TSStatusCode::QueryTimeout,
+            "query execution was cancelled",
+        ));
+    }
+    Ok(())
+}
 
 /// One materialized column in a query result set.
 #[derive(Debug, Clone)]
@@ -86,6 +147,23 @@ pub async fn execute_query_with_providers(
     .await
 }
 
+/// Execute a table-model `SELECT` SQL query with custom TVF security configuration, registry,
+/// and runtime memory/cancellation options.
+pub async fn execute_query_sql_with_options(
+    sql: &str,
+    tables: Vec<(String, Arc<IoTDBTableProvider>)>,
+    tvf_config: TvfExecConfig,
+    tvf_registry: TvfRegistry,
+    options: QueryExecOptions,
+) -> Result<QueryResultSet> {
+    let dyn_tables: Vec<(String, Arc<dyn TableProvider>)> = tables
+        .into_iter()
+        .map(|(n, p)| (n, p as Arc<dyn TableProvider>))
+        .collect();
+    execute_query_with_providers_and_options(sql, dyn_tables, tvf_config, tvf_registry, options)
+        .await
+}
+
 /// Execute a table-model `SELECT` SQL query over arbitrary DataFusion [`TableProvider`]s
 /// with explicit [`TvfExecConfig`] and [`TvfRegistry`].
 pub async fn execute_query_with_providers_and_tvf(
@@ -94,9 +172,53 @@ pub async fn execute_query_with_providers_and_tvf(
     tvf_config: TvfExecConfig,
     tvf_registry: TvfRegistry,
 ) -> Result<QueryResultSet> {
-    let ctx = SessionContext::new();
+    execute_query_with_providers_and_options(
+        sql,
+        tables,
+        tvf_config,
+        tvf_registry,
+        QueryExecOptions::default(),
+    )
+    .await
+}
+
+/// Execute a table-model `SELECT` SQL query over arbitrary DataFusion [`TableProvider`]s
+/// with explicit [`TvfExecConfig`], [`TvfRegistry`], and [`QueryExecOptions`].
+pub async fn execute_query_with_providers_and_options(
+    sql: &str,
+    tables: Vec<(String, Arc<dyn TableProvider>)>,
+    tvf_config: TvfExecConfig,
+    tvf_registry: TvfRegistry,
+    options: QueryExecOptions,
+) -> Result<QueryResultSet> {
+    check_cancelled(&options.cancel_flag)?;
+    let ctx = build_bounded_session_ctx(options.memory_limit_bytes)?;
     register_iotdb_functions(&ctx);
+
+    let (base_sql, fill_method) = strip_fill_clause(sql)?;
+    let desc_hint = detect_simple_time_desc_top_k(&base_sql);
+
     for (name, provider) in tables {
+        if let Some(iotdb_p) = provider.as_any().downcast_ref::<IoTDBTableProvider>() {
+            if fill_method.is_some() {
+                iotdb_p.set_preserve_sparse_null_rows(true);
+            }
+            if let Some(ref flag) = options.cancel_flag {
+                iotdb_p.set_cancel_flag(Some(Arc::clone(flag)));
+            }
+            if let Some(cap) = options.max_scan_rows {
+                iotdb_p.set_max_scan_rows(Some(cap));
+            }
+            if let Some((ref target_tbl, per_dev_lim)) = desc_hint {
+                let short = name.rsplit('.').next().unwrap_or(&name);
+                if name.eq_ignore_ascii_case(target_tbl) || short.eq_ignore_ascii_case(target_tbl) {
+                    iotdb_p.set_desc_hint(Some(DescScanHint {
+                        descending: true,
+                        per_device_limit: per_dev_lim,
+                    }));
+                }
+            }
+        }
         if let Some((schema_name, tbl_name)) = name.split_once('.') {
             if let Some(cat) = ctx.catalog("datafusion") {
                 if cat.schema(schema_name).is_none() {
@@ -110,13 +232,13 @@ pub async fn execute_query_with_providers_and_tvf(
         }
     }
 
-    let (base_sql, fill_method) = strip_fill_clause(sql)?;
     if let Some(mut sig_result) = try_execute_table_signal_query(&ctx, &base_sql).await? {
         if let Some(method) = fill_method {
             apply_fill(&mut sig_result, &method)?;
         }
         return Ok(sig_result);
     }
+    check_cancelled(&options.cancel_flag)?;
     let mut temp_counter = 0usize;
     let tvf_resolved = resolve_and_rewrite_tvfs(
         &ctx,
@@ -126,13 +248,21 @@ pub async fn execute_query_with_providers_and_tvf(
         &mut temp_counter,
     )
     .await?;
+    check_cancelled(&options.cancel_flag)?;
     let mut asof_counter = 0usize;
     let (asof_resolved, _asof_metrics) =
         resolve_and_rewrite_asof_joins(&ctx, &tvf_resolved, &mut asof_counter).await?;
+    check_cancelled(&options.cancel_flag)?;
     let rewritten = rewrite_iotdb_query_sql(&asof_resolved);
     let df = ctx.sql(&rewritten).await.map_err(df_err)?;
     let schema = df.schema().as_arrow().clone();
-    let batches = df.collect().await.map_err(df_err)?;
+
+    let mut stream = df.execute_stream().await.map_err(df_err)?;
+    let mut batches = Vec::new();
+    while let Some(next_batch) = stream.next().await {
+        check_cancelled(&options.cancel_flag)?;
+        batches.push(next_batch.map_err(df_err)?);
+    }
 
     let mut result = record_batches_to_result_set(&schema, &batches)?;
     if let Some(method) = fill_method {
@@ -191,7 +321,7 @@ pub async fn explain_query_sql_with_options(
     tvf_config: TvfExecConfig,
     tvf_registry: TvfRegistry,
 ) -> Result<Vec<String>> {
-    let ctx = SessionContext::new();
+    let ctx = build_bounded_session_ctx(DEFAULT_QUERY_MEMORY_LIMIT_BYTES)?;
     register_iotdb_functions(&ctx);
     for (name, provider) in tables {
         if let Some((schema_name, tbl_name)) = name.split_once('.') {
@@ -207,6 +337,15 @@ pub async fn explain_query_sql_with_options(
         }
     }
     let (base_sql, _) = strip_fill_clause(sql)?;
+
+    // Plain `EXPLAIN` (analyze == false) must NEVER materialize TVF or ASOF JOIN scans.
+    if !analyze && sql_contains_tvf_or_asof(&base_sql) {
+        return Ok(vec![
+            "LogicalPlan (deferred TVF/ASOF rewrite - not executed):".to_string(),
+            format!("  SQL: {}", base_sql.trim()),
+        ]);
+    }
+
     let mut temp_counter = 0usize;
     let tvf_resolved = resolve_and_rewrite_tvfs(
         &ctx,
@@ -656,6 +795,7 @@ fn arrow_field_to_ts_data_type(field: &Field) -> TSDataType {
                 TSDataType::Int32
             }
         }
+        DataType::Date32 | DataType::Date64 => TSDataType::Date,
         DataType::Int64 | DataType::UInt32 | DataType::UInt64 => {
             if tag == Some("TIMESTAMP") {
                 TSDataType::Timestamp
@@ -664,9 +804,12 @@ fn arrow_field_to_ts_data_type(field: &Field) -> TSDataType {
             }
         }
         DataType::Float32 => TSDataType::Float,
-        DataType::Float64 => TSDataType::Double,
+        DataType::Float64 | DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+            TSDataType::Double
+        }
         DataType::Timestamp(_, _) => TSDataType::Timestamp,
         DataType::Binary | DataType::LargeBinary => TSDataType::Blob,
+        DataType::Null => TSDataType::Text,
         _ => {
             if tag == Some("TEXT") {
                 TSDataType::Text
@@ -684,10 +827,27 @@ fn append_arrow_array(
 ) -> Result<()> {
     let n = arr.len();
     match arr.data_type() {
+        DataType::Null => {
+            for _ in 0..n {
+                out.push(None);
+            }
+        }
         DataType::Boolean => {
             let a = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
             for i in 0..n {
                 out.push((!a.is_null(i)).then(|| TsValue::Boolean(a.value(i))));
+            }
+        }
+        DataType::Int8 => {
+            let a = arr.as_any().downcast_ref::<Int8Array>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Int32(a.value(i) as i32)));
+            }
+        }
+        DataType::Int16 => {
+            let a = arr.as_any().downcast_ref::<Int16Array>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Int32(a.value(i) as i32)));
             }
         }
         DataType::Int32 => {
@@ -700,6 +860,24 @@ fn append_arrow_array(
                 } else {
                     out.push(Some(TsValue::Int32(a.value(i))));
                 }
+            }
+        }
+        DataType::UInt8 => {
+            let a = arr.as_any().downcast_ref::<UInt8Array>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Int32(a.value(i) as i32)));
+            }
+        }
+        DataType::UInt16 => {
+            let a = arr.as_any().downcast_ref::<UInt16Array>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Int32(a.value(i) as i32)));
+            }
+        }
+        DataType::UInt32 => {
+            let a = arr.as_any().downcast_ref::<UInt32Array>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Int64(a.value(i) as i64)));
             }
         }
         DataType::Int64 => {
@@ -720,17 +898,56 @@ fn append_arrow_array(
                 out.push((!a.is_null(i)).then(|| TsValue::Int64(a.value(i) as i64)));
             }
         }
-        DataType::Timestamp(_, _) => {
-            if let Some(a) = arr.as_any().downcast_ref::<TimestampMillisecondArray>() {
+        DataType::Date32 => {
+            let a = arr.as_any().downcast_ref::<Date32Array>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Date(a.value(i))));
+            }
+        }
+        DataType::Date64 => {
+            let a = arr.as_any().downcast_ref::<Date64Array>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Date((a.value(i) / 86_400_000) as i32)));
+            }
+        }
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => {
+                let a = arr.as_any().downcast_ref::<TimestampSecondArray>().unwrap();
+                for i in 0..n {
+                    out.push(
+                        (!a.is_null(i))
+                            .then(|| TsValue::Timestamp(a.value(i).saturating_mul(1000))),
+                    );
+                }
+            }
+            TimeUnit::Millisecond => {
+                let a = arr
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap();
                 for i in 0..n {
                     out.push((!a.is_null(i)).then(|| TsValue::Timestamp(a.value(i))));
                 }
-            } else {
-                for _ in 0..n {
-                    out.push(None);
+            }
+            TimeUnit::Microsecond => {
+                let a = arr
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                for i in 0..n {
+                    out.push((!a.is_null(i)).then(|| TsValue::Timestamp(a.value(i) / 1_000)));
                 }
             }
-        }
+            TimeUnit::Nanosecond => {
+                let a = arr
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .unwrap();
+                for i in 0..n {
+                    out.push((!a.is_null(i)).then(|| TsValue::Timestamp(a.value(i) / 1_000_000)));
+                }
+            }
+        },
         DataType::Float32 => {
             let a = arr.as_any().downcast_ref::<Float32Array>().unwrap();
             for i in 0..n {
@@ -741,6 +958,13 @@ fn append_arrow_array(
             let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
             for i in 0..n {
                 out.push((!a.is_null(i)).then(|| TsValue::Double(a.value(i))));
+            }
+        }
+        DataType::Decimal128(_, scale) => {
+            let a = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
+            let div = 10_f64.powi(*scale as i32);
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Double(a.value(i) as f64 / div)));
             }
         }
         DataType::Utf8 => {
@@ -784,6 +1008,12 @@ fn append_arrow_array(
                 out.push((!a.is_null(i)).then(|| TsValue::Blob(Binary::new(a.value(i).to_vec()))));
             }
         }
+        DataType::LargeBinary => {
+            let a = arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+            for i in 0..n {
+                out.push((!a.is_null(i)).then(|| TsValue::Blob(Binary::new(a.value(i).to_vec()))));
+            }
+        }
         other => {
             return Err(IoTDBError::status(
                 TSStatusCode::UnsupportedOperation,
@@ -792,6 +1022,92 @@ fn append_arrow_array(
         }
     }
     Ok(())
+}
+
+/// Detects simple single-table `SELECT ... FROM <tbl> [WHERE ...] ORDER BY time DESC [LIMIT n [OFFSET m]]`
+/// queries without `GROUP BY`, `HAVING`, `DISTINCT`, `JOIN`, or aggregate/window expressions,
+/// returning `(table_name, per_device_limit)` for reverse-time scan pushdown.
+fn detect_simple_time_desc_top_k(sql: &str) -> Option<(String, Option<usize>)> {
+    let stmts = SpParser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let SpStatement::Query(q) = stmts.first()? else {
+        return None;
+    };
+    if q.with.is_some() {
+        return None;
+    }
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return None;
+    };
+    if sel.distinct.is_some() || sel.having.is_some() || sel.qualify.is_some() {
+        return None;
+    }
+    match &sel.group_by {
+        GroupByExpr::Expressions(v, _) if v.is_empty() => {}
+        _ => return None,
+    }
+    if sel.from.len() != 1 || !sel.from[0].joins.is_empty() {
+        return None;
+    }
+    let TableFactor::Table { name, .. } = &sel.from[0].relation else {
+        return None;
+    };
+    // Ensure projection does not contain aggregate or window functions (simple scan only).
+    for item in &sel.projection {
+        let s = item.to_string().to_ascii_uppercase();
+        if s.contains('(') {
+            return None;
+        }
+    }
+    // Check `ORDER BY time DESC` as the primary sort key.
+    let order_by = q.order_by.as_ref()?;
+    let OrderByKind::Expressions(ref ob_exprs) = order_by.kind else {
+        return None;
+    };
+    let first_ob = ob_exprs.first()?;
+    if first_ob.options.asc != Some(false) {
+        return None;
+    }
+    let is_time_col = match &first_ob.expr {
+        SpExpr::Identifier(id) => id.value.eq_ignore_ascii_case("time"),
+        SpExpr::CompoundIdentifier(ids) => ids
+            .last()
+            .is_some_and(|id| id.value.eq_ignore_ascii_case("time")),
+        _ => false,
+    };
+    if !is_time_col {
+        return None;
+    }
+
+    let limit_n = q.limit.as_ref().and_then(|e| match e {
+        SpExpr::Value(v) => match &v.value {
+            SpValue::Number(n, _) => n.parse::<usize>().ok(),
+            _ => None,
+        },
+        _ => None,
+    });
+    let offset_m = q
+        .offset
+        .as_ref()
+        .and_then(|o| match &o.value {
+            SpExpr::Value(v) => match &v.value {
+                SpValue::Number(n, _) => n.parse::<usize>().ok(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or(0);
+    let per_dev = limit_n.map(|l| l.saturating_add(offset_m));
+    let raw_tbl = name.to_string().replace(['"', '`'], "");
+    Some((raw_tbl, per_dev))
+}
+
+fn sql_contains_tvf_or_asof(sql: &str) -> bool {
+    let up = sql.to_ascii_uppercase();
+    up.contains(" ASOF ")
+        || up.contains(" ASOF(")
+        || up.contains("TABLE(")
+        || up.contains("READ_TSFILE(")
+        || up.contains("FORECAST(")
 }
 
 fn df_err(e: datafusion::error::DataFusionError) -> IoTDBError {

@@ -16,7 +16,7 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 bytes.workspace = true
 clap.workspace = true
-iotdb-common.workspace = true
+iotdb-common = { workspace = true, features = ["net-security"] }
 iotdb-confignode.workspace = true
 iotdb-consensus.workspace = true
 iotdb-plan-serde.workspace = true
@@ -37,6 +37,9 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tsfile.workspace = true
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), not(target_env = "musl")))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 criterion.workspace = true

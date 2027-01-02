@@ -191,11 +191,14 @@ async fn table_provider_chunked_batches_limit_pushdown_and_oom_row_guard() {
     assert_eq!(total_rows, 3);
     assert_eq!(batches.len(), 2); // 2 + 1 rows
 
-    // 2. OOM row guard rejects 5-row scan when max_scan_rows=2.
+    // 2. OOM row guard rejects 5-row scan when max_scan_rows=2 (enforced lazily while streaming).
     let provider_guarded =
         IoTDBTableProvider::new("metrics", cols, devs, reg).with_max_scan_rows(2);
-    let err = provider_guarded
+    let guarded_plan = provider_guarded
         .scan(&ctx.state(), None, &[], None)
+        .await
+        .unwrap();
+    let err = datafusion::physical_plan::collect(guarded_plan, ctx.task_ctx())
         .await
         .unwrap_err();
     assert!(
